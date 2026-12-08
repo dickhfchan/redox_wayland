@@ -1,0 +1,76 @@
+# GPU (wgpu) rendering for libcosmic apps on Redox virgl. Source this from a
+# recipe script, then call:
+#
+#     redox_wgpu <app Cargo.toml> [libcosmic short rev]
+#
+# after the recipe has put its Cargo.lock in place and before it locks
+# (`cargo metadata`). It copies these crates from the cargo cache, patches
+# them, and points the app's Cargo.toml at the copies:
+#
+# - wgpu-hal 22 (wgpu-hal-gles-fallback.patch): Mesa offers desktop OpenGL,
+#   but virgl on a GLES-only host (ANGLE/Metal) can't do GL 3.3, and wgpu
+#   then gives up instead of using OpenGL ES 3.
+# - glyphon (glyphon-int-attribs.patch): no integer vertex attributes. They
+#   draw nothing on virgl over ANGLE/Metal, so all text was invisible.
+# - libcosmic at the given rev, for its iced (iced-wgpu.patch): device
+#   limits an ES 3.0 GPU meets, a 16-byte uniform, and a log line when the
+#   renderer falls back to tiny-skia.
+#
+# Build the app with its `wgpu` feature; iced still falls back to tiny-skia
+# when there is no GPU (ICED_BACKEND=tiny-skia forces it).
+
+REDOX_WGPU_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+redox_wgpu() {
+    local manifest="$1" rev="$2"
+    local dir="${PWD}/redox-wgpu-crates"
+    local cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+
+    cargo fetch --manifest-path "${manifest}"
+    rm -rf "${dir}"
+    mkdir -p "${dir}"
+
+    cp -r "$(ls -d "${cargo_home}"/registry/src/*/wgpu-hal-22.0.0 | head -n 1)" "${dir}/wgpu-hal"
+    patch -d "${dir}/wgpu-hal" -p1 < "${REDOX_WGPU_DIR}/wgpu-hal-gles-fallback.patch"
+    cp -r "$(ls -d "${cargo_home}"/git/checkouts/glyphon-*/6ef9d12 | head -n 1)" "${dir}/glyphon"
+    patch -d "${dir}/glyphon" -p1 < "${REDOX_WGPU_DIR}/glyphon-int-attribs.patch"
+
+    if [ -n "${rev}" ]; then
+        cp -r "$(ls -d "${cargo_home}"/git/checkouts/libcosmic-*/"${rev}" | head -n 1)" "${dir}/libcosmic"
+        patch -d "${dir}/libcosmic" -p1 < "${REDOX_WGPU_DIR}/iced-wgpu.patch"
+        # Every jackpot51/libcosmic git reference (rev or branch, as a
+        # dependency or a [patch] entry) becomes the patched copy; other keys
+        # such as features stay. The caller's lock must point at ${rev}.
+        local git_spec='git = "https://github.com/jackpot51/libcosmic", (rev|branch) = "[^"]*"'
+        sed -i -E \
+            -e "/^libcosmic = \{/s#${git_spec}#path = '${dir}/libcosmic'#" \
+            -e "/^cosmic-config = \{/s#${git_spec}#path = '${dir}/libcosmic/cosmic-config'#" \
+            "${manifest}"
+        grep -q "^libcosmic = { path = '${dir}/libcosmic'" "${manifest}" || {
+            echo "redox_wgpu: no jackpot51/libcosmic git reference in ${manifest}" >&2
+            return 1
+        }
+    fi
+
+    # cosmic-config must come from the same patched libcosmic: an upstream
+    # copy (pulled in by e.g. cosmic-settings-config) won't match its iced
+    if [ -n "${rev}" ] && ! grep -q "^cosmic-config = { path = '${dir}/libcosmic/cosmic-config'" "${manifest}"; then
+        if grep -q "^\[patch\.'https://github\.com/pop-os/libcosmic'\]" "${manifest}"; then
+            sed -i "/^\[patch\.'https:\/\/github\.com\/pop-os\/libcosmic'\]/a cosmic-config = { path = '${dir}/libcosmic/cosmic-config' }" "${manifest}"
+        else
+            printf "\n[patch.'https://github.com/pop-os/libcosmic']\ncosmic-config = { path = '%s/libcosmic/cosmic-config' }\n" "${dir}" >> "${manifest}"
+        fi
+    fi
+
+    # The entries are added once, so the manifest may be patched in place
+    if ! grep -q "^wgpu-hal = { path = '${dir}/wgpu-hal' }" "${manifest}"; then
+        if grep -q '^\[patch\.crates-io\]' "${manifest}"; then
+            sed -i "/^\[patch\.crates-io\]/a wgpu-hal = { path = '${dir}/wgpu-hal' }" "${manifest}"
+        else
+            printf "\n[patch.crates-io]\nwgpu-hal = { path = '%s/wgpu-hal' }\n" "${dir}" >> "${manifest}"
+        fi
+    fi
+    if ! grep -q "^iced_glyphon = { path = '${dir}/glyphon' }" "${manifest}"; then
+        printf "\n[patch.'https://github.com/pop-os/glyphon.git']\niced_glyphon = { path = '%s/glyphon' }\n" "${dir}" >> "${manifest}"
+    fi
+}

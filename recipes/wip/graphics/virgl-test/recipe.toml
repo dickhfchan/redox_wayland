@@ -1,0 +1,30 @@
+[package]
+description = "Smoke test for virtio-gpud's virgl (3D) ioctls: clears a texture on the host GPU and reads it back"
+
+[build]
+template = "custom"
+dependencies = ["mesa", "libdrm", "libwayland", "wayland-protocols", "dbus"]
+script = """
+DYNAMIC_INIT
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+# CC may be "sccache <compiler>": leave it unquoted
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/virgl-test" "${COOKBOOK_SOURCE}/virgl-test.c"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/virgl-gltest" "${COOKBOOK_SOURCE}/virgl-gltest.c" \
+    ${CPPFLAGS} -I"${COOKBOOK_SYSROOT}/include/libdrm" ${LDFLAGS} -lEGL -lGLESv2 -lgbm -ldrm
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/virgl-r8test" "${COOKBOOK_SOURCE}/virgl-r8test.c" \
+    ${CPPFLAGS} ${LDFLAGS} -lEGL -lGLESv2
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/poll-test" "${COOKBOOK_SOURCE}/poll-test.c" -lpthread
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-test" "${COOKBOOK_SOURCE}/spawn-test.c" -lpthread
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-test2" "${COOKBOOK_SOURCE}/spawn-test2.c" -lpthread
+# Desktop notification test client (libdbus)
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/notify-send" "${COOKBOOK_SOURCE}/notify-send.c" \\
+    ${CPPFLAGS} -I"${COOKBOOK_SYSROOT}/include/dbus-1.0" -I"${COOKBOOK_SYSROOT}/lib/dbus-1.0/include" ${LDFLAGS} -ldbus-1
+# Wayland EGL client (wayland-scanner comes from the build host)
+XDG="${COOKBOOK_SYSROOT}/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"
+[ -e "${XDG}" ] || XDG="${COOKBOOK_SYSROOT}/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"
+wayland-scanner client-header "${XDG}" xdg-shell-client-protocol.h
+wayland-scanner private-code "${XDG}" xdg-shell-protocol.c
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+${CC} -O2 -Wall -I. -o "${COOKBOOK_STAGE}/usr/bin/wl-egl-test" "${COOKBOOK_SOURCE}/wl-egl-test.c" xdg-shell-protocol.c \
+    ${CPPFLAGS} ${LDFLAGS} -lwayland-client -lwayland-egl -lEGL -lGLESv2 -lm
+"""

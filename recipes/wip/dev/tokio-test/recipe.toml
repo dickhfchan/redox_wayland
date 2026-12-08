@@ -1,0 +1,3 @@
+# Temporary: checks tokio timers on Redox
+[build]
+template = "cargo"

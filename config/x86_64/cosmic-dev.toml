@@ -1,0 +1,204 @@
+# Local COSMIC/Wayland dev config: wayland.toml, but use prebuilt packages for
+# everything except the recipes that have no published binary.
+# Build with: make all ARCH=x86_64 CONFIG_NAME=cosmic-dev REPO_BINARY=1
+
+include = ["../wayland.toml"]
+
+[general]
+filesystem_size = 4096
+
+[packages]
+# Built from source (not published on static.redox-os.org)
+cosmic-comp = "source"
+dbus = "source"
+cosmic-notifications = "source"
+pop-launcher = "source"
+cosmic-launcher = "source"
+cosmic-settings = "source"
+tokio-pipe-test = "source"
+cosmic-app-library = "source"
+libcosmic-wayland = "source"
+iced-wayland = "source"
+seatd = "source"
+cosmic-panel = "source"
+cosmic-bg = "source"
+cosmic-wallpapers = "source"
+cosmic-applets = "source"
+# Wayland-native COSMIC apps replace the Orbital-only builds
+cosmic-term = "ignore"
+cosmic-term-wayland = "source"
+cosmic-edit = "ignore"
+cosmic-edit-wayland = "source"
+cosmic-files = "ignore"
+cosmic-files-wayland = "source"
+# virgl (virtio-gpu 3D) smoke test
+virgl-test = "source"
+# Orbital terminal for the no-cosmic fallback (cosmic-term is a Wayland client now)
+orbterm = "source"
+
+# Deps of the above: force prebuilt so we don't rebuild llvm/mesa
+mesa = "source"
+wayland-protocols = "source"
+llvm21 = "binary"
+libwayland = "source"
+libxkbcommon = "binary"
+libffi = "binary"
+pixman = "binary"
+gettext = "binary"
+relibc = "source"
+base = "source"
+
+# Session: cosmic-comp nested in Orbital, logs to /tmp/wayland.log (logging to
+# the serial console at debug level starves the system and makes input look dead).
+# Touch /home/root/no-cosmic to get a plain Orbital terminal (orbterm) instead.
+[[files]]
+path = "/usr/bin/orbital-wayland"
+mode = 0o755
+data = """
+#!/usr/bin/env bash
+exec > /tmp/wayland.log 2>&1
+set -x
+unset DISPLAY
+export COSMIC_BACKEND=winit
+export HOME=/home/root
+export RUST_BACKTRACE=1
+export RUST_LOG=info
+export XCURSOR_THEME=Pop
+export XDG_RUNTIME_DIR=/tmp/run/user/0
+mkdir -p /tmp/run/user/0
+glib-compile-schemas /usr/share/glib-2.0/schemas/
+if [ -e /home/root/no-cosmic ]; then
+    exec orbterm
+fi
+cosmic-comp wayland-session
+"""
+
+[[files]]
+path = "/usr/bin/wayland-session"
+mode = 0o755
+data = """
+#!/usr/bin/env bash
+# Wayland clients only.
+# Extra environment for the panel and applets (debugging), e.g. WAYLAND_DEBUG=1
+if [ -e /home/root/panel-env ]; then
+    set -a; . /home/root/panel-env; set +a
+fi
+cosmic-bg > /tmp/cosmic-bg.log 2>&1 &
+cosmic-notifications > /tmp/cosmic-notifications.log 2>&1 &
+# Launcher in the background (as upstream cosmic-session does), so the first
+# Super press shows it instead of starting it
+cosmic-launcher > /tmp/cosmic-launcher.log 2>&1 &
+cosmic-panel > /tmp/cosmic-panel.log 2>&1 &
+wait
+"""
+
+# Minimal panel: App Library button on the left, clock in the center.
+# Other default applets need Linux services (NetworkManager, PulseAudio, ...).
+[[files]]
+path = "/home/root/.config/cosmic/com.system76.CosmicPanel/v1/entries"
+data = """["Panel", "Dock"]"""
+
+# Dock: App Library button and the app list (favorites and running windows).
+# Upstream also has launcher and workspaces buttons, not ported yet.
+[[files]]
+path = "/home/root/.config/cosmic/com.system76.CosmicPanel.Dock/v1/plugins_center"
+data = """Some(["com.system76.CosmicPanelAppButton", "com.system76.CosmicAppList"])"""
+
+# Dock favorites: only apps this image has (upstream also lists Firefox, the
+# COSMIC Store and Settings)
+[[files]]
+path = "/home/root/.config/cosmic/com.system76.CosmicAppList/v1/favorites"
+data = """[
+    "com.system76.CosmicFiles",
+    "com.system76.CosmicEdit",
+    "com.system76.CosmicTerm",
+    "com.system76.CosmicSettings",
+]"""
+
+[[files]]
+path = "/home/root/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_wings"
+data = """Some((["com.system76.CosmicPanelAppButton"], []))"""
+
+[[files]]
+path = "/home/root/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center"
+data = """Some(["com.system76.CosmicAppletTime"])"""
+
+# Commands for the compositor's system shortcuts (upstream's list comes with
+# cosmic-settings-daemon and names Linux tools): only what this image has
+[[files]]
+path = "/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/system_actions"
+data = """{
+    AppLibrary: "cosmic-app-library",
+    HomeFolder: "cosmic-files /home/root",
+    Launcher: "cosmic-launcher",
+    Terminal: "cosmic-term",
+}"""
+
+# Boot straight into cosmic-comp on the display (native Redox backend), like a
+# Wayland session on Linux. Touch /home/root/use-orbital to boot the old nested
+# setup (cosmic-comp as a window inside Orbital) instead.
+[[files]]
+path = "/usr/lib/init.d/20_orbital"
+data = """
+requires_weak 10_net.target 20_audiod.service
+nowait VT=3 cosmic-session
+"""
+
+[[files]]
+path = "/usr/bin/cosmic-session"
+mode = 0o755
+data = """
+#!/usr/bin/env bash
+if [ -e /home/root/use-orbital ]; then
+    exec orbital orbital-wayland
+fi
+exec > /tmp/wayland.log 2>&1
+set -x
+unset DISPLAY WAYLAND_DISPLAY
+export COSMIC_BACKEND=redox
+# What upstream cosmic-session sets; e.g. pop-launcher's window plugin and
+# desktop entries (OnlyShowIn) check XDG_CURRENT_DESKTOP
+export XDG_CURRENT_DESKTOP=COSMIC
+export XDG_SESSION_DESKTOP=COSMIC
+export XDG_SESSION_TYPE=wayland
+export HOME=/home/root
+export RUST_BACKTRACE=1
+export RUST_LOG="info"
+# llvmpipe's worker threads hang inside Wayland clients on Redox, so clients
+# rasterize on the calling thread. The compositor's own renderer is fine with
+# workers and needs them: a full-screen frame drops from ~850 to ~350 ms.
+export LP_NUM_THREADS=0
+export COSMIC_COMP_LP_NUM_THREADS=3
+# Log compositor frame times every 5 s; `touch /tmp/redox-screendump` writes
+# the screen to /tmp/screen.ppm (virgl displays can't be captured from the host).
+export COSMIC_COMP_FRAME_STATS=1
+# Extra environment for the compositor (debugging/tuning)
+if [ -e /home/root/session-env ]; then
+    set -a; . /home/root/session-env; set +a
+fi
+if [ -e /home/root/rust-log ]; then
+    export RUST_LOG="$(cat /home/root/rust-log)"
+fi
+export XCURSOR_THEME=Pop
+export XDG_RUNTIME_DIR=/tmp/run/user/0
+mkdir -p /tmp/run/user/0
+glib-compile-schemas /usr/share/glib-2.0/schemas/
+# D-Bus session bus (notifications, settings daemon, single-instance apps).
+# Started first so the compositor and everything it spawns get the address.
+mkdir -p /var/lib/dbus
+dbus-uuidgen --ensure
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+dbus-daemon --session --nofork --nopidfile --address="$DBUS_SESSION_BUS_ADDRESS" > /tmp/dbus-session.log 2>&1 &
+if [ -e /home/root/no-session ]; then
+    exec cosmic-comp
+fi
+exec cosmic-comp wayland-session
+"""
+
+# Don't switch the screen back to the text console after the session starts
+# (minimal.toml runs `inputd -A 2`); desktop configs override it the same way.
+[[files]]
+path = "/usr/lib/init.d/30_console_switch"
+data = """
+"""
+

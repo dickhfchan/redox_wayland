@@ -1,0 +1,180 @@
+diff --git a/src/platform/redox/epoll.rs b/src/platform/redox/epoll.rs
+index aed5939..24a9fbf 100644
+--- a/src/platform/redox/epoll.rs
++++ b/src/platform/redox/epoll.rs
+@@ -9,8 +9,95 @@ use super::{
+ use crate::{
+     error::Errno,
+     header::{bits_sigset_t::sigset_t, errno::*, fcntl::*, sys_epoll::*},
++    sync::Mutex,
+ };
++use alloc::{collections::BTreeMap, vec::Vec};
+ use core::{mem, ptr, slice};
++
++/// Level-triggered epoll emulation.
++///
++/// Redox event queues are edge-triggered: an fd is reported when it becomes
++/// ready, not again while it stays ready. Linux epoll without `EPOLLET` reports
++/// an fd on every wait as long as it is ready, and event loops rely on that
++/// (they may leave data unread, or another thread may consume the wakeup).
++/// For level-triggered registrations that were reported ready, re-register the
++/// fd before the next wait: registering makes the scheme report the fd's
++/// current readiness, so an fd that is still ready is reported again.
++struct LevelState {
++    /// fd -> (flags, data) of level-triggered registrations.
++    regs: BTreeMap<usize, (syscall::EventFlags, usize)>,
++    /// Level-triggered fds reported ready by the last wait.
++    reported: Vec<usize>,
++}
++
++static LEVEL: Mutex<BTreeMap<usize, LevelState>> = Mutex::new(BTreeMap::new());
++
++fn level_set(epfd: usize, fd: usize, reg: Option<(syscall::EventFlags, usize)>) {
++    let mut level = LEVEL.lock();
++    match reg {
++        Some(reg) => {
++            level
++                .entry(epfd)
++                .or_insert_with(|| LevelState {
++                    regs: BTreeMap::new(),
++                    reported: Vec::new(),
++                })
++                .regs
++                .insert(fd, reg);
++        }
++        None => {
++            if let Some(state) = level.get_mut(&epfd) {
++                state.regs.remove(&fd);
++                state.reported.retain(|&r| r != fd);
++                if state.regs.is_empty() {
++                    level.remove(&epfd);
++                }
++            }
++        }
++    }
++}
++
++/// Re-register the level-triggered fds that were reported ready last time.
++fn level_rearm(epfd: usize) {
++    let rearm: Vec<(usize, syscall::EventFlags, usize)> = {
++        let mut level = LEVEL.lock();
++        let Some(state) = level.get_mut(&epfd) else {
++            return;
++        };
++        let reported = mem::take(&mut state.reported);
++        reported
++            .into_iter()
++            .filter_map(|fd| state.regs.get(&fd).map(|&(flags, data)| (fd, flags, data)))
++            .collect()
++    };
++    for (fd, flags, data) in rearm {
++        let res = redox_rt::sys::posix_write(
++            epfd,
++            &Event {
++                id: fd,
++                flags,
++                data,
++            },
++        );
++        if res.is_err() {
++            // The fd is gone; forget it.
++            level_set(epfd, fd, None);
++        }
++    }
++}
++
++/// Remember which level-triggered fds a wait reported.
++fn level_reported(epfd: usize, fds: &[usize]) {
++    let mut level = LEVEL.lock();
++    let Some(state) = level.get_mut(&epfd) else {
++        return;
++    };
++    for &fd in fds {
++        if state.regs.contains_key(&fd) && !state.reported.contains(&fd) {
++            state.reported.push(fd);
++        }
++    }
++}
+ use syscall::{data::Event, flag::EVENT_READ};
+ 
+ fn epoll_to_event_flags(epoll: c_uint) -> syscall::EventFlags {
+@@ -75,16 +162,21 @@ impl Sys {
+                 let Some(event) = event else {
+                     return Err(Errno(EINVAL));
+                 };
++                let flags = epoll_to_event_flags(event.events);
++                let data: usize = event.data.into();
+                 redox_rt::sys::posix_write(
+                     epfd,
+                     &Event {
+                         id: fd as usize,
+-                        flags: epoll_to_event_flags(event.events),
+-                        data: event.data.into(),
++                        flags,
++                        data,
+                     },
+                 )?;
++                let level = event.events & (EPOLLET | EPOLLONESHOT) == 0 && !flags.is_empty();
++                level_set(epfd, fd as usize, level.then_some((flags, data)));
+             }
+             EPOLL_CTL_DEL => {
++                level_set(epfd, fd as usize, None);
+                 redox_rt::sys::posix_write(
+                     epfd,
+                     &Event {
+@@ -108,6 +200,8 @@ impl Sys {
+     ) -> Result<usize, Errno> {
+         const { assert!(mem::size_of::<epoll_event>() == mem::size_of::<Event>()) }
+ 
++        level_rearm(epfd);
++
+         if timeout != -1 {
+             register_timeout(epfd, timeout)?;
+         }
+@@ -137,6 +231,9 @@ impl Sys {
+ 
+         let events_ptr = events.as_mut_ptr();
+         let mut count = 0;
++        // (fd, index into events) of the events returned so far, to merge
++        // duplicates (re-registering can report an fd that is also queued)
++        let mut seen: Vec<(usize, usize)> = Vec::new();
+ 
+         for i in 0..read {
+             // SAFETY:
+@@ -148,13 +245,22 @@ impl Sys {
+                 if event.id == syscall::EVENT_TIMEOUT_ID {
+                     continue;
+                 }
++                if let Some(&(_, j)) = seen.iter().find(|&&(fd, _)| fd == event.id) {
++                    let prev = &mut *events_ptr.add(j);
++                    prev.events |= event_flags_to_epoll(event.flags);
++                    continue;
++                }
+                 let new_event =
+                     epoll_event::new(event_flags_to_epoll(event.flags), event.data.into());
+                 events_ptr.add(count).write(new_event);
++                seen.push((event.id, count));
+                 count += 1;
+             }
+         }
+ 
++        let fds: Vec<usize> = seen.iter().map(|&(fd, _)| fd).collect();
++        level_reported(epfd, &fds);
++
+         Ok(count)
+     }
+ }
+@@ -162,7 +268,12 @@ impl Sys {
+ impl PalEpoll for Sys {
+     fn epoll_create1(flags: c_int) -> Result<c_int, Errno> {
+         match redox_rt::sys::open("/scheme/event", (O_RDWR | flags) as usize) {
+-            Ok(fd) => Ok(fd as c_int),
++            Ok(fd) => {
++                // Drop level-triggered state left by a closed epoll fd that had
++                // the same number.
++                LEVEL.lock().remove(&fd);
++                Ok(fd as c_int)
++            }
+             Err(e) => Err(Errno::from(e)),
+         }
+     }

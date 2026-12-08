@@ -1,0 +1,3 @@
+# Test: tokio async child-process pipes (cosmic-launcher <-> pop-launcher IPC)
+[build]
+template = "cargo"

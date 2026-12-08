@@ -1,0 +1,119 @@
+diff --git a/cosmic-panel-bin/src/main.rs b/cosmic-panel-bin/src/main.rs
+index 76d3a3b..90fe556 100644
+--- a/cosmic-panel-bin/src/main.rs
++++ b/cosmic-panel-bin/src/main.rs
+@@ -1,4 +1,24 @@
+ mod config_watching;
++
++/// Compat for the Redox smithay fork, which predates `ToplevelSurface::current_state`.
++pub struct ToplevelCurrentState {
++    pub size: Option<smithay::utils::Size<i32, smithay::utils::Logical>>,
++    pub bounds: Option<smithay::utils::Size<i32, smithay::utils::Logical>>,
++}
++
++pub trait ToplevelCurrentStateExt {
++    fn current_state(&self) -> ToplevelCurrentState;
++}
++
++impl ToplevelCurrentStateExt for smithay::wayland::shell::xdg::ToplevelSurface {
++    fn current_state(&self) -> ToplevelCurrentState {
++        self.with_committed_state(|s| ToplevelCurrentState {
++            size: s.and_then(|s| s.size),
++            bounds: s.and_then(|s| s.bounds),
++        })
++    }
++}
++
+ mod iced;
+ mod minimize;
+ mod notifications;
+diff --git a/cosmic-panel-bin/src/space/layout.rs b/cosmic-panel-bin/src/space/layout.rs
+index a5a9fad..1c82727 100644
+--- a/cosmic-panel-bin/src/space/layout.rs
++++ b/cosmic-panel-bin/src/space/layout.rs
+@@ -1,3 +1,5 @@
++#[allow(unused_imports)]
++use crate::ToplevelCurrentStateExt;
+ use std::{
+     i32,
+     slice::IterMut,
+diff --git a/cosmic-panel-bin/src/space/render.rs b/cosmic-panel-bin/src/space/render.rs
+index 57c9ad0..b091a7a 100644
+--- a/cosmic-panel-bin/src/space/render.rs
++++ b/cosmic-panel-bin/src/space/render.rs
+@@ -1,3 +1,5 @@
++#[allow(unused_imports)]
++use crate::ToplevelCurrentStateExt;
+ use std::{collections::HashSet, time::Duration};
+ 
+ use crate::iced::elements::{CosmicMappedInternal, PanelSpaceElement, PopupMappedInternal};
+diff --git a/cosmic-panel-bin/src/space/wrapper_space.rs b/cosmic-panel-bin/src/space/wrapper_space.rs
+index ca7fd07..99a9b50 100644
+--- a/cosmic-panel-bin/src/space/wrapper_space.rs
++++ b/cosmic-panel-bin/src/space/wrapper_space.rs
+@@ -1,3 +1,5 @@
++#[allow(unused_imports)]
++use crate::ToplevelCurrentStateExt;
+ use std::{
+     cell::{Cell, RefCell},
+     ffi::OsString,
+diff --git a/cosmic-panel-bin/src/xdg_shell_wrapper/client/handlers/wp_security_context.rs b/cosmic-panel-bin/src/xdg_shell_wrapper/client/handlers/wp_security_context.rs
+index a6ff618..23ec7f4 100644
+--- a/cosmic-panel-bin/src/xdg_shell_wrapper/client/handlers/wp_security_context.rs
++++ b/cosmic-panel-bin/src/xdg_shell_wrapper/client/handlers/wp_security_context.rs
+@@ -1,8 +1,5 @@
+ use std::{
+-    os::{
+-        linux::net::SocketAddrExt,
+-        unix::net::{SocketAddr, UnixListener, UnixStream},
+-    },
++    os::unix::net::{UnixListener, UnixStream},
+     sync::{Arc, Mutex},
+ };
+ 
+@@ -56,19 +53,44 @@ impl SecurityContextManager {
+         &self,
+         qh: &QueueHandle<GlobalState>,
+     ) -> std::io::Result<WpSecurityContextV1> {
++        // Redox: connecting to a listener that hasn't accepted yet blocks, which
++        // would hang the panel; the security context is optional, so skip it.
++        #[cfg(not(target_os = "linux"))]
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::Unsupported,
++            "wp_security_context is not supported on this platform",
++        ));
+         // create a close fd that we can use to close the listener
++        #[allow(unreachable_code)]
+         let (close_fd_ours, close_fd) = rustix::pipe::pipe()?;
+         let s: String = Alphanumeric.sample_string(&mut rand::rng(), 50);
+-        let addr = SocketAddr::from_abstract_name(s)?;
+         // this also listens on the socket
++        #[cfg(target_os = "linux")]
++        let addr = {
++            use std::os::{linux::net::SocketAddrExt, unix::net::SocketAddr};
++            SocketAddr::from_abstract_name(s)?
++        };
++        #[cfg(target_os = "linux")]
+         let listener = UnixListener::bind_addr(&addr)?;
++        // Redox has no abstract sockets: use a filesystem path instead
++        #[cfg(not(target_os = "linux"))]
++        let addr = std::env::temp_dir().join(format!("cosmic-panel-sc-{s}"));
++        #[cfg(not(target_os = "linux"))]
++        let listener = UnixListener::bind(&addr)?;
+         let wp_security_context: WpSecurityContextV1 = self.manager.create_listener(
+             listener.as_fd(),
+             close_fd.as_fd(),
+             qh,
+             SecurityContext { conn: Arc::new(Mutex::new(None)) },
+         );
++        #[cfg(target_os = "linux")]
+         let conn = UnixStream::connect_addr(&addr)?;
++        #[cfg(not(target_os = "linux"))]
++        let conn = {
++            let conn = UnixStream::connect(&addr)?;
++            let _ = std::fs::remove_file(&addr);
++            conn
++        };
+         // XXX make sure no one else can connect to the listener
+         drop(close_fd_ours);
+ 

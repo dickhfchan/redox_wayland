@@ -5,7 +5,9 @@ tar = "https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.24.0/download
 blake3 = "8c3b2bc792e5e262e9fb821fb8222b376de6fdf5d7af9b86d46e51ecf79704b9"
 patches = [
     #FIXME: This patch is just a shim. Remove this patch
-    "redox.patch"
+    "redox.patch",
+    # Don't wait forever for another reader thread that Redox may not wake
+    "redox-reader.patch",
 ]
 [build]
 template = "meson"

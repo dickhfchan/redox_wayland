@@ -1,0 +1,75 @@
+diff --git a/iced/renderer/src/fallback.rs b/iced/renderer/src/fallback.rs
+index 9e3874c..aaaf50b 100644
+--- a/iced/renderer/src/fallback.rs
++++ b/iced/renderer/src/fallback.rs
+@@ -271,6 +271,7 @@ where
+             {
+                 Ok(compositor) => return Ok(Self::Primary(compositor)),
+                 Err(error) => {
++                    log::warn!("primary renderer failed, falling back: {error:?}");
+                     errors.push(error);
+                 }
+             }
+diff --git a/iced/wgpu/src/shader/blit.wgsl b/iced/wgpu/src/shader/blit.wgsl
+index d763380..5e600de 100644
+--- a/iced/wgpu/src/shader/blit.wgsl
++++ b/iced/wgpu/src/shader/blit.wgsl
+@@ -8,7 +8,7 @@ var<private> uvs: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
+ );
+ 
+ @group(0) @binding(0) var u_sampler: sampler;
+-@group(0) @binding(1) var<uniform> u_ratio: vec2<f32>;
++@group(0) @binding(1) var<uniform> u_ratio: vec4<f32>;
+ @group(1) @binding(0) var u_texture: texture_2d<f32>;
+ 
+ struct VertexInput {
+@@ -25,7 +25,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
+     let uv = uvs[input.vertex_index];
+ 
+     var out: VertexOutput;
+-    out.uv = uv * u_ratio;
++    out.uv = uv * u_ratio.xy;
+     out.position = vec4<f32>(uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+ 
+     return out;
+diff --git a/iced/wgpu/src/triangle/msaa.rs b/iced/wgpu/src/triangle/msaa.rs
+index ec06e74..3440490 100644
+--- a/iced/wgpu/src/triangle/msaa.rs
++++ b/iced/wgpu/src/triangle/msaa.rs
+@@ -183,6 +183,7 @@ impl Blit {
+             let ratio = Ratio {
+                 u: region_size.width as f32 / targets.size.width as f32,
+                 v: region_size.height as f32 / targets.size.height as f32,
++                _padding: [0.0; 2],
+             };
+ 
+             belt.write_buffer(
+@@ -313,4 +314,7 @@ impl Targets {
+ struct Ratio {
+     u: f32,
+     v: f32,
++    // Uniform buffers must be a multiple of 16 bytes without
++    // `DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED` (GLES).
++    _padding: [f32; 2],
+ }
+diff --git a/iced/wgpu/src/window/compositor.rs b/iced/wgpu/src/window/compositor.rs
+index 898a382..1f4a3f6 100644
+--- a/iced/wgpu/src/window/compositor.rs
++++ b/iced/wgpu/src/window/compositor.rs
+@@ -220,9 +220,14 @@ impl Compositor {
+         let limits = [wgpu::Limits::downlevel_webgl2_defaults()
+             .using_resolution(adapter.limits())];
+ 
++        // GLES 3.0 (e.g. virgl) has no storage buffers or compute shaders,
++        // so it meets neither preset: fall back to what the adapter has.
+         #[cfg(not(target_arch = "wasm32"))]
+-        let limits =
+-            [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()];
++        let limits = [
++            wgpu::Limits::default(),
++            wgpu::Limits::downlevel_defaults(),
++            adapter.limits(),
++        ];
+ 
+         let limits = limits.into_iter().map(|limits| wgpu::Limits {
+             max_bind_groups: 2,

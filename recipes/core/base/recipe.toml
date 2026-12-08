@@ -3,6 +3,17 @@ description = "Essential system components and drivers for Redox"
 
 [source]
 git = "https://gitlab.redox-os.org/redox-os/base.git"
+# Pinned to the revision the rest of this build was tested with
+rev = "17a24c0a153427e6daca8bc7bec4a4f3b1d16e6f"
+patches = [
+    # inputd: report pending input when a consumer (re-)registers for events
+    "redox-inputd-fevent.patch",
+    # virtio-gpud: virgl (3D) via Linux's virtio-gpu DRM uAPI; driver-graphics driver-ioctl hooks;
+    # local redox-ioctl copy with the virtgpu ioctl definitions
+    "redox-virgl.patch",
+    # virtio-gpud: no fence on the cursor upload (fences never retire on the macOS host)
+    "redox-cursor-nofence.patch",
+]
 
 [build]
 template = "custom"

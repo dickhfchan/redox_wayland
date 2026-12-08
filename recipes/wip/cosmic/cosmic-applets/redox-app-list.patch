@@ -1,0 +1,57 @@
+diff -ru a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-07 18:14:04
++++ b/Cargo.toml	2026-12-07 18:14:04
+@@ -53,7 +53,7 @@
+ rust-embed = "8.9.0"
+ rust-embed-utils = "8.9.0"
+ rustc-hash = "2.1"
+-rustix = { version = "1.1", features = ["fs", "process"] }
++rustix = { version = "1.1", features = ["fs", "process", "shm"] }
+ zbus = { version = "5.13.1", default-features = false, features = ["tokio"] }
+ tracing = "0.1"
+ tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
+diff -ru a/cosmic-app-list/src/wayland_handler.rs b/cosmic-app-list/src/wayland_handler.rs
+--- a/cosmic-app-list/src/wayland_handler.rs	2026-12-07 18:13:56
++++ b/cosmic-app-list/src/wayland_handler.rs	2026-12-07 18:13:56
+@@ -492,8 +492,7 @@
+             capturer: self.screencopy_state.capturer().clone(),
+         };
+         std::thread::spawn(move || {
+-            let name = c"app-list-screencopy";
+-            let Ok(fd) = rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC) else {
++            let Ok(fd) = capture_fd() else {
+                 tracing::error!("Failed to get fd for capture");
+                 return;
+             };
+@@ -724,3 +723,31 @@
+ sctk::delegate_activation!(AppData, ExecRequestData);
+ 
+ sctk::delegate_output!(AppData);
++
++/// An anonymous shared memory file for a capture buffer.
++#[cfg(not(target_os = "redox"))]
++fn capture_fd() -> rustix::io::Result<std::os::fd::OwnedFd> {
++    rustix::fs::memfd_create(c"app-list-screencopy", rustix::fs::MemfdFlags::CLOEXEC)
++}
++
++/// An anonymous shared memory file for a capture buffer. Redox has no
++/// memfd_create: open a uniquely named shm object and unlink it at once.
++#[cfg(target_os = "redox")]
++fn capture_fd() -> rustix::io::Result<std::os::fd::OwnedFd> {
++    use rustix::{fs::Mode, shm};
++    loop {
++        let name = format!("/app-list-screencopy-{}", fastrand::u64(..));
++        match shm::open(
++            name.as_str(),
++            shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
++            Mode::RUSR | Mode::WUSR,
++        ) {
++            Ok(fd) => {
++                let _ = shm::unlink(name.as_str());
++                return Ok(fd);
++            }
++            Err(rustix::io::Errno::EXIST) => continue,
++            Err(err) => return Err(err),
++        }
++    }
++}

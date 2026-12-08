@@ -1,0 +1,101 @@
+diff -ru a/src/cache.rs b/src/cache.rs
+--- a/src/cache.rs
++++ b/src/cache.rs
+@@ -58,28 +58,31 @@
+             array_stride: mem::size_of::<GlyphToRender>() as wgpu::BufferAddress,
+             step_mode: wgpu::VertexStepMode::Instance,
+             attributes: &[
++                // Integer vertex attributes draw nothing on some hosts (virgl
++                // on ANGLE/Metal), so every 32-bit integer is fetched as two
++                // normalized 16-bit halves and rebuilt exactly in the shader.
+                 wgpu::VertexAttribute {
+-                    format: VertexFormat::Sint32x2,
++                    format: VertexFormat::Unorm16x4,
+                     offset: 0,
+                     shader_location: 0,
+                 },
+                 wgpu::VertexAttribute {
+-                    format: VertexFormat::Uint32,
++                    format: VertexFormat::Unorm16x2,
+                     offset: mem::size_of::<u32>() as u64 * 2,
+                     shader_location: 1,
+                 },
+                 wgpu::VertexAttribute {
+-                    format: VertexFormat::Uint32,
++                    format: VertexFormat::Unorm16x2,
+                     offset: mem::size_of::<u32>() as u64 * 3,
+                     shader_location: 2,
+                 },
+                 wgpu::VertexAttribute {
+-                    format: VertexFormat::Uint32,
++                    format: VertexFormat::Unorm16x2,
+                     offset: mem::size_of::<u32>() as u64 * 4,
+                     shader_location: 3,
+                 },
+                 wgpu::VertexAttribute {
+-                    format: VertexFormat::Uint32,
++                    format: VertexFormat::Unorm16x2,
+                     offset: mem::size_of::<u32>() as u64 * 5,
+                     shader_location: 4,
+                 },
+diff -ru a/src/shader.wgsl b/src/shader.wgsl
+--- a/src/shader.wgsl
++++ b/src/shader.wgsl
+@@ -1,10 +1,11 @@
+ struct VertexInput {
+     @builtin(vertex_index) vertex_idx: u32,
+-    @location(0) pos: vec2<i32>,
+-    @location(1) dim: u32,
+-    @location(2) uv: u32,
+-    @location(3) color: u32,
+-    @location(4) content_type_with_srgb: u32,
++    // 32-bit integers as two normalized 16-bit halves (see cache.rs)
++    @location(0) pos: vec4<f32>,
++    @location(1) dim: vec2<f32>,
++    @location(2) uv: vec2<f32>,
++    @location(3) color: vec2<f32>,
++    @location(4) content_type_with_srgb: vec2<f32>,
+     @location(5) depth: f32,
+ }
+ 
+@@ -40,13 +41,23 @@
+     }
+ }
+ 
++fn u32_from_halves(h: vec2<f32>) -> u32 {
++    let w = vec2<u32>(round(h * 65535.0));
++    return w.x | (w.y << 16u);
++}
++
+ @vertex
+ fn vs_main(in_vert: VertexInput) -> VertexOutput {
+-    var pos = in_vert.pos;
+-    let width = in_vert.dim & 0xffffu;
+-    let height = (in_vert.dim & 0xffff0000u) >> 16u;
+-    let color = in_vert.color;
+-    var uv = vec2<u32>(in_vert.uv & 0xffffu, (in_vert.uv & 0xffff0000u) >> 16u);
++    var pos = vec2<i32>(
++        bitcast<i32>(u32_from_halves(in_vert.pos.xy)),
++        bitcast<i32>(u32_from_halves(in_vert.pos.zw)),
++    );
++    let in_dim = u32_from_halves(in_vert.dim);
++    let in_uv = u32_from_halves(in_vert.uv);
++    let width = in_dim & 0xffffu;
++    let height = (in_dim & 0xffff0000u) >> 16u;
++    let color = u32_from_halves(in_vert.color);
++    var uv = vec2<u32>(in_uv & 0xffffu, (in_uv & 0xffff0000u) >> 16u);
+     let v = in_vert.vertex_idx;
+ 
+     let corner_position = vec2<u32>(
+@@ -69,8 +80,9 @@
+ 
+     vert_output.position.y *= -1.0;
+ 
+-    let content_type = in_vert.content_type_with_srgb & 0xffffu;
+-    let srgb = (in_vert.content_type_with_srgb & 0xffff0000u) >> 16u;
++    let in_content = u32_from_halves(in_vert.content_type_with_srgb);
++    let content_type = in_content & 0xffffu;
++    let srgb = (in_content & 0xffff0000u) >> 16u;
+ 
+     switch srgb {
+         case 0u: {

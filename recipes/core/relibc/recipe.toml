@@ -3,6 +3,25 @@ description = "Redox POSIX/C Standard Library"
 
 [source]
 git = "https://gitlab.redox-os.org/redox-os/relibc.git"
+# Pinned to the revision the patches were made against
+rev = "e42acb97737f0f29d907a9b0f4a1d68ff61c8cf9"
+patches = [
+    # Lock the allocator (and file table) only around fork's address space snapshot,
+    # so forked children never inherit them locked by another thread
+    "redox-fork-malloc.patch",
+    # Level-triggered epoll semantics (re-report fds that stay ready), like Linux
+    "redox-epoll-level.patch",
+    # virtio-gpu DRM ioctls (virgl) and GEM_CLOSE: redox-ioctl definitions + ioctl routing
+    "redox-virtgpu-ioctl.patch",
+    # poll/ppoll: wait again after a wake-up left over from an earlier call
+    # (instead of returning 0 early, which libwayland asserts never happens)
+    "redox-poll-spurious.patch",
+    # exec: if the kernel rejects the batch close of CLOEXEC fds (it closes all or
+    # none), close them one by one instead of leaving them all open
+    "redox-exec-cloexec.patch",
+    # connect(AF_UNIX): accept a path without NUL inside addrlen (libdbus)
+    "redox-unix-connect-len.patch",
+]
 
 [build]
 template = "custom"

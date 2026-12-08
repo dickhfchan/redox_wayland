@@ -1,0 +1,60 @@
+diff --git a/src/app.rs b/src/app.rs
+index 00c6125..b2e291d 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -175,14 +175,22 @@ pub fn run() -> cosmic::iced::Result {
+         .no_main_window(true)
+         .exit_on_close(false);
+ 
+-    // Use standalone run if requested, otherwise use single-instance
+-    if matches!(args.subcommand, Some(ApplicationsTasks::Run)) {
++    // Use standalone run if requested, otherwise use single-instance.
++    // Redox has no D-Bus, so single-instance activation can never arrive there.
++    if standalone(&args) {
+         cosmic::app::run::<CosmicAppLibrary>(settings, args)
+     } else {
+         cosmic::app::run_single_instance::<CosmicAppLibrary>(settings, args)
+     }
+ }
+ 
++/// Standalone instances open immediately and exit when hidden.
++fn standalone(args: &Args) -> bool {
++    cfg!(target_os = "redox") || matches!(args.subcommand, Some(ApplicationsTasks::Run))
++}
++
++static STANDALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
+ pub struct AppSource(PathSource);
+ 
+ impl AppSource {
+@@ -565,13 +573,18 @@ impl CosmicAppLibrary {
+         self.surface_state = SurfaceState::Hidden;
+         self.hand_over.clear();
+ 
+-        iced::Task::batch(vec![
++        let mut tasks = vec![
+             text_input::focus(SEARCH_ID.clone()),
+             destroy_popup(*MENU_ID),
+             destroy_layer_surface(*NEW_GROUP_WINDOW_ID),
+             destroy_layer_surface(*DELETE_GROUP_WINDOW_ID),
+             destroy_layer_surface(*WINDOW_ID),
+-        ])
++        ];
++        if STANDALONE.load(std::sync::atomic::Ordering::Relaxed) {
++            // Nothing can re-activate a standalone instance; launch a new one instead.
++            tasks.push(iced::exit());
++        }
++        iced::Task::batch(tasks)
+     }
+ 
+     fn activate_app(
+@@ -1771,7 +1784,8 @@ impl cosmic::Application for CosmicAppLibrary {
+         };
+ 
+         // Auto-activate when running in standalone mode
+-        let task = if matches!(flags.subcommand, Some(ApplicationsTasks::Run)) {
++        let task = if standalone(&flags) {
++            STANDALONE.store(true, std::sync::atomic::Ordering::Relaxed);
+             Task::done(cosmic::Action::App(Message::Activate))
+         } else {
+             Task::none()

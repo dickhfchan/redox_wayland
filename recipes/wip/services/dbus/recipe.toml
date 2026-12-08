@@ -8,16 +8,21 @@ patches = [
 [build]
 dependencies = [
     "expat",
-    "libpthread-stubs",
-    "libx11",
-    "libxau",
-    "libxcb",
-    "x11proto",
 ]
 template = "meson"
 mesonflags = [
     #TODO: why does this require Linux?
     "-Depoll=enabled",
-    "-Dx11_autolaunch=enabled",
+    # Wayland session: the bus is started by the session script, no X11 autolaunch
+    "-Dx11_autolaunch=disabled",
+    "-Dsystemd=disabled",
+    "-Dselinux=disabled",
+    "-Dapparmor=disabled",
+    "-Dlibaudit=disabled",
+    "-Dmodular_tests=disabled",
+    "-Ddoxygen_docs=disabled",
+    "-Dducktype_docs=disabled",
+    "-Dxml_docs=disabled",
+    "-Dqt_help=disabled",
     "-Dverbose_mode=true",
 ]

@@ -1,10 +1,67 @@
-#TODO compile and test
+# COSMIC notification daemon (org.freedesktop.Notifications on the session bus)
+# Pinned to the revision matching the cosmic-applets pin (same libcosmic era),
+# since the Redox libcosmic fork is older than upstream main.
 [source]
 git = "https://github.com/pop-os/cosmic-notifications"
-shallow_clone = true
+rev = "b58fb29bd7e5898e4252ecb45d5bebfdecdf7cca"
+
 [build]
-template = "cargo"
-cargoflags = ["--no-default-features"]
+template = "custom"
 dependencies = [
+    "libwayland",
     "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+# Build from a copy with Redox patches appended to the manifest
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+python3 - ./src/Cargo.toml <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+# Render on the GPU with wgpu (see ../redox-wgpu/redox-wgpu.sh)
+a = 'libcosmic = { git = "https://github.com/pop-os/libcosmic", default-features = false, features = ['
+assert s.count(a) == 1
+s = s.replace(a, a + ' "wgpu",')
+open(p, 'w').write(s)
+PY
+cat >> ./src/Cargo.toml <<'PATCH'
+
+[patch.'https://github.com/pop-os/libcosmic']
+libcosmic = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+cosmic-config = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+
+[patch.'https://github.com/pop-os/winit']
+winit = { git = "https://github.com/jackpot51/winit", branch = "redox-wayland-pop" }
+
+[patch.crates-io]
+rustix = { git = "https://github.com/bytecodealliance/rustix.git" }
+zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+wayland-backend = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-client = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-cursor = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-egl = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-misc = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-wlr = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-server = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+PATCH
+# Seed the lockfile with a known-good crate set for the Redox libcosmic fork
+cp -v "${COOKBOOK_RECIPE}/redox-Cargo.lock" ./src/Cargo.lock
+. "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
+redox_wgpu ./src/Cargo.toml 8c5f2d3
+cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+COOKBOOK_SOURCE="${PWD}/src"
+# Without "systemd" (journald logging)
+cookbook_cargo --no-default-features
+
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications"
+cp -v src/data/*.desktop "${COOKBOOK_STAGE}/usr/share/applications/"
+"""
+
+[package]
+dependencies = [
+    "libwayland",
+    "libxkbcommon",
+    "mesa",
 ]

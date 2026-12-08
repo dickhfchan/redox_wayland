@@ -1,0 +1,31 @@
+diff --git a/drivers/inputd/src/main.rs b/drivers/inputd/src/main.rs
+index 4d849c8..8e2ebcc 100644
+--- a/drivers/inputd/src/main.rs
++++ b/drivers/inputd/src/main.rs
+@@ -568,11 +568,24 @@ impl SchemeSync for InputScheme<'_> {
+             Handle::Consumer {
+                 ref mut events,
+                 ref mut notified,
++                ref pending,
++                needs_handoff,
+                 ..
+             } => {
+                 *events = flags;
+-                *notified = false;
+-                Ok(EventFlags::empty())
++                // Report events that are already waiting, like a level-triggered
++                // poll on Linux: an event loop re-registers after each wakeup, and
++                // input that arrived in between would otherwise go unnoticed until
++                // the next input event (e.g. a late key release -> key repeat).
++                if flags.contains(EventFlags::EVENT_READ)
++                    && (*needs_handoff || !pending.is_empty())
++                {
++                    *notified = true;
++                    Ok(EventFlags::EVENT_READ)
++                } else {
++                    *notified = false;
++                    Ok(EventFlags::empty())
++                }
+             }
+             Handle::Display { ref mut events, .. } => {
+                 *events = flags;

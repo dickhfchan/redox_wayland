@@ -1,0 +1,198 @@
+diff --git a/redox-rt/src/arch/aarch64.rs b/redox-rt/src/arch/aarch64.rs
+index 304fc3e..94b7f7a 100644
+--- a/redox-rt/src/arch/aarch64.rs
++++ b/redox-rt/src/arch/aarch64.rs
+@@ -94,6 +94,8 @@ unsafe extern "C" fn fork_impl(args: &ForkArgs, initial_rsp: *mut usize) -> usiz
+ 
+ unsafe extern "C" fn child_hook(scratchpad: &ForkScratchpad) {
+     //let _ = syscall::write(1, alloc::format!("CUR{cur_filetable_fd}PROC{new_proc_fd}THR{new_thr_fd}\n").as_bytes());
++    // Before anything touches the file table or allocates.
++    unsafe { crate::proc::fork_child_release_locks() };
+     let _ = crate::sys::close(scratchpad.cur_filetable_fd);
+     unsafe {
+         crate::child_hook_common(crate::ChildHookCommonArgs {
+diff --git a/redox-rt/src/arch/i686.rs b/redox-rt/src/arch/i686.rs
+index d14389c..7c86029 100644
+--- a/redox-rt/src/arch/i686.rs
++++ b/redox-rt/src/arch/i686.rs
+@@ -85,6 +85,8 @@ unsafe extern "fastcall" fn fork_impl(args: &ForkArgs, initial_rsp: *mut usize)
+ 
+ // TODO: duplicate code with x86_64
+ unsafe extern "cdecl" fn child_hook(scratchpad: ForkScratchpad) {
++    // Before anything touches the file table or allocates.
++    unsafe { crate::proc::fork_child_release_locks() };
+     let _ = crate::sys::close(scratchpad.cur_filetable_fd);
+     unsafe {
+         crate::child_hook_common(crate::ChildHookCommonArgs {
+diff --git a/redox-rt/src/arch/riscv64.rs b/redox-rt/src/arch/riscv64.rs
+index 281955b..98b1f15 100644
+--- a/redox-rt/src/arch/riscv64.rs
++++ b/redox-rt/src/arch/riscv64.rs
+@@ -69,6 +69,8 @@ unsafe extern "C" fn fork_impl(args: &ForkArgs, initial_rsp: *mut usize) -> usiz
+ }
+ 
+ unsafe extern "C" fn child_hook(scratchpad: &ForkScratchpad) {
++    // Before anything touches the file table or allocates.
++    unsafe { crate::proc::fork_child_release_locks() };
+     let _ = crate::sys::close(scratchpad.cur_filetable_fd);
+     unsafe {
+         crate::child_hook_common(crate::ChildHookCommonArgs {
+diff --git a/redox-rt/src/arch/x86_64.rs b/redox-rt/src/arch/x86_64.rs
+index 1b29cbf..36272d2 100644
+--- a/redox-rt/src/arch/x86_64.rs
++++ b/redox-rt/src/arch/x86_64.rs
+@@ -111,6 +111,8 @@ unsafe extern "sysv64" fn fork_impl(args: &ForkArgs, initial_rsp: *mut usize) ->
+ 
+ #[allow(unsafe_op_in_unsafe_fn)]
+ unsafe extern "sysv64" fn child_hook(scratchpad: &ForkScratchpad) {
++    // Before anything touches the file table or allocates.
++    unsafe { crate::proc::fork_child_release_locks() };
+     let _ = crate::sys::close(scratchpad.cur_filetable_fd);
+     crate::child_hook_common(crate::ChildHookCommonArgs {
+         new_thr_fd: FdGuard::new(scratchpad.new_thr_fd),
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index 3fb375f..53f87df 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -979,6 +979,65 @@ pub enum ForkArgs<'a> {
+     Managed,
+ }
+ 
++/// Hook relibc registers to lock (`true`) / unlock (`false`) its allocator around the
++/// address space snapshot in fork, so the child never inherits the allocator locked
++/// by another thread. Stored as a `fn(bool)` pointer.
++pub static FORK_ALLOC_HOOK: core::sync::atomic::AtomicUsize =
++    core::sync::atomic::AtomicUsize::new(0);
++
++fn fork_alloc_hook(lock: bool) {
++    let f = FORK_ALLOC_HOOK.load(core::sync::atomic::Ordering::Acquire);
++    if f != 0 {
++        let f: fn(bool) = unsafe { core::mem::transmute(f) };
++        f(lock);
++    }
++}
++
++/// CoW-duplicate the current address space (the moment the child's memory is
++/// snapshotted). The file table locks and the allocator are held across the snapshot,
++/// in the same order the rest of relibc takes them (file table, then allocator), and
++/// nothing allocates while the allocator is held. The child releases its inherited
++/// copies of these locks (`child_hook_common` and relibc's `fork`).
++fn snapshot_addr_space(cur_addr_space_fd: &FdGuardUpper) -> Result<FdGuardUpper> {
++    let _siglock = crate::signal::tmp_disable_signals();
++    let filetable = crate::current_filetable();
++    let mut inner = filetable.inner.lock();
++    let sync_fd = filetable.fd.lock();
++    // May grow the table, so do it before taking the allocator.
++    let out = inner.insert_upper(0, sync_fd.as_ref())? | syscall::UPPER_FDTBL_TAG;
++
++    let name = b"exclusive";
++    fork_alloc_hook(true);
++    let res = unsafe {
++        syscall::syscall4(
++            syscall::SYS_DUP_INTO,
++            cur_addr_space_fd.as_raw_fd(),
++            name.as_ptr() as usize,
++            name.len(),
++            out,
++        )
++    };
++    fork_alloc_hook(false);
++
++    drop(sync_fd);
++    if let Err(err) = res {
++        let _ = inner.remove(out);
++        return Err(err);
++    }
++    drop(inner);
++    FdGuard::new(out).to_upper()
++}
++
++/// Called first thing in a forked child: the parent held the file table spinlocks and
++/// the allocator while the child's memory was snapshotted, so the child's copies are
++/// locked. Release them before the child hook touches either.
++pub(crate) unsafe fn fork_child_release_locks() {
++    let filetable = crate::current_filetable();
++    filetable.inner.lockword.store(0, core::sync::atomic::Ordering::Release);
++    filetable.fd.lockword.store(0, core::sync::atomic::Ordering::Release);
++    fork_alloc_hook(false);
++}
++
+ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
+     let (cur_filetable_fd, new_filetable_fd, new_proc_fd, new_thr_fd, new_pid);
+ 
+@@ -1033,7 +1092,7 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
+             let new_addr_space_sel_fd = new_thr_fd.dup_into_upper(b"current-addrspace")?;
+ 
+             let cur_addr_space_fd = cur_thr_fd.dup_into_upper(b"addrspace")?;
+-            let new_addr_space_fd = cur_addr_space_fd.dup_into_upper(b"exclusive")?;
++            let new_addr_space_fd = snapshot_addr_space(&cur_addr_space_fd)?;
+ 
+             let mut grant_desc_buf = [GrantDesc::default(); 16];
+             loop {
+@@ -1059,24 +1118,20 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
+                         continue;
+                     }
+ 
+-                    let buf;
+-
+-                    // TODO: write! using some #![no_std] Cursor type (tracking the length)?
+-                    #[cfg(target_pointer_width = "64")]
+-                    {
+-                        //buf = *b"grant-fd-AAAABBBBCCCCDDDD";
+-                        //write!(&mut buf, "grant-fd-{:>016x}", grant.base).unwrap();
+-                        buf = alloc::format!("grant-fd-{:>016x}", grant.base).into_bytes();
+-                    }
+-
+-                    #[cfg(target_pointer_width = "32")]
+-                    {
+-                        //buf = *b"grant-fd-AAAABBBB";
+-                        //write!(&mut buf[..], "grant-fd-{:>08x}", grant.base).unwrap();
+-                        buf = alloc::format!("grant-fd-{:>08x}", grant.base).into_bytes();
++                    // Format "grant-fd-<zero-padded hex base>" on the stack: fork() holds
++                    // the allocator lock (so a forked child can't inherit it locked
++                    // by another thread), so nothing here may allocate.
++                    const PREFIX: &[u8] = b"grant-fd-";
++                    const DIGITS: usize = 2 * size_of::<usize>();
++                    let mut name = [0u8; PREFIX.len() + DIGITS];
++                    name[..PREFIX.len()].copy_from_slice(PREFIX);
++                    for i in 0..DIGITS {
++                        let nibble = (grant.base >> (4 * (DIGITS - 1 - i))) & 0xf;
++                        name[PREFIX.len() + i] = b"0123456789abcdef"[nibble];
+                     }
++                    let buf = &name[..];
+ 
+-                    let grant_fd = cur_addr_space_fd.dup_into_upper(&buf)?;
++                    let grant_fd = cur_addr_space_fd.dup_into_upper(buf)?;
+ 
+                     let mut flags = MAP_SHARED | MAP_FIXED_NOREPLACE;
+ 
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index c459e63..ca2b18b 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -479,6 +479,25 @@ impl Pal for Sys {
+         // TODO: Find way to avoid lock.
+         let _guard = CLONE_LOCK.write();
+ 
++        // The allocator is locked only around the address space snapshot inside fork
++        // (see redox_rt::proc::snapshot_addr_space), so the child never inherits it
++        // locked by another thread. Holding it across all of fork deadlocked: fork's
++        // file table operations can allocate.
++        fn alloc_hook(lock: bool) {
++            unsafe {
++                if lock {
++                    (*crate::ALLOCATOR.get()).manual_lock();
++                } else {
++                    (*crate::ALLOCATOR.get()).manual_unlock();
++                }
++            }
++        }
++        redox_rt::proc::FORK_ALLOC_HOOK.store(
++            alloc_hook as fn(bool) as usize,
++            core::sync::atomic::Ordering::Release,
++        );
++        // The forked child releases its (locked) copy itself, first thing in redox-rt's
++        // child hook.
+         let r = redox_rt::proc::fork_impl(&redox_rt::proc::ForkArgs::Managed);
+ 
+         #[cfg(not(feature = "no_trace"))]

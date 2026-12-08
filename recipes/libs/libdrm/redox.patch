@@ -1,6 +1,5 @@
-diff -ruwN source-old/include/drm/drm.h source/include/drm/drm.h
---- source-old/include/drm/drm.h	2025-06-08 06:27:53.000000000 -0600
-+++ source/include/drm/drm.h	2025-10-30 17:17:33.654234959 -0600
+--- source-old/include/drm/drm.h	2025-06-08 05:27:53
++++ source/include/drm/drm.h	2026-12-05 23:19:24
 @@ -44,7 +44,11 @@
  #else /* One of the BSDs */
  
@@ -13,9 +12,8 @@ diff -ruwN source-old/include/drm/drm.h source/include/drm/drm.h
  #include <sys/types.h>
  typedef int8_t   __s8;
  typedef uint8_t  __u8;
-diff -ruwN source-old/xf86drm.c source/xf86drm.c
---- source-old/xf86drm.c	2025-06-08 06:27:53.000000000 -0600
-+++ source/xf86drm.c	2025-10-30 17:18:58.374958567 -0600
+--- source-old/xf86drm.c	2025-06-08 05:27:53
++++ source/xf86drm.c	2026-12-06 03:08:22
 @@ -57,6 +57,19 @@
  #ifdef MAJOR_IN_SYSMACROS
  #include <sys/sysmacros.h>
@@ -66,7 +64,7 @@ diff -ruwN source-old/xf86drm.c source/xf86drm.c
  
      switch (tile_version) {
      case AMD_FMT_MOD_TILE_VER_GFX9:
-@@ -3657,7 +3657,7 @@ static int drmParseSubsystemType(int maj, int min)
+@@ -3634,7 +3657,7 @@
              return DRM_BUS_VIRTIO;
       }
      return subsystem_type;
@@ -75,7 +73,7 @@ diff -ruwN source-old/xf86drm.c source/xf86drm.c
      return DRM_BUS_PCI;
  #else
  #warning "Missing implementation of drmParseSubsystemType"
-@@ -3791,6 +3791,8 @@ static int drmParsePciBusInfo(int maj, int min, drmPciBusInfoPtr info)
+@@ -3768,6 +3791,8 @@
      return 0;
  #elif defined(__FreeBSD__)
      return get_sysctl_pci_bus_info(maj, min, info);
@@ -84,7 +82,7 @@ diff -ruwN source-old/xf86drm.c source/xf86drm.c
  #else
  #warning "Missing implementation of drmParsePciBusInfo"
      return -EINVAL;
-@@ -4000,6 +4002,8 @@ static int drmParsePciDeviceInfo(int maj, int min,
+@@ -3977,6 +4002,8 @@
      device->revision_id = results[0].pc_revid;
  
      return 0;
@@ -93,7 +91,7 @@ diff -ruwN source-old/xf86drm.c source/xf86drm.c
  #else
  #warning "Missing implementation of drmParsePciDeviceInfo"
      return -EINVAL;
-@@ -4511,8 +4515,11 @@ process_device(drmDevicePtr *device, const char *d_name,
+@@ -4488,8 +4515,11 @@
      maj = major(sbuf.st_rdev);
      min = minor(sbuf.st_rdev);
  
@@ -105,9 +103,175 @@ diff -ruwN source-old/xf86drm.c source/xf86drm.c
  
      subsystem_type = drmParseSubsystemType(maj, min);
      if (req_subsystem_type != -1 && req_subsystem_type != subsystem_type)
-diff -ruwN source-old/xf86drm.h source/xf86drm.h
---- source-old/xf86drm.h	2025-06-08 06:27:53.000000000 -0600
-+++ source/xf86drm.h	2025-10-30 17:17:33.655115281 -0600
+@@ -4575,8 +4605,39 @@
+  *
+  * \return zero on success, negative error code otherwise.
+  */
++#ifdef __redox__
++static int drmGetDevicesRedox(drmDevicePtr devices[], int max_devices);
++#endif
++
+ drm_public int drmGetDeviceFromDevId(dev_t find_rdev, uint32_t flags, drmDevicePtr *device)
+ {
++#ifdef __redox__
++    /* Each display scheme reports its own device number (major 226, a render minor):
++     * find the scheme whose node has this one. */
++    {
++        drmDevicePtr devs[16];
++        struct stat st;
++        int n, i, found = -1;
++
++        if (device == NULL || drm_device_validate_flags(flags))
++            return -EINVAL;
++        n = drmGetDevicesRedox(devs, 16);
++        if (n < 0)
++            return n;
++        for (i = 0; i < n; i++) {
++            if (found < 0 && stat(devs[i]->nodes[DRM_NODE_RENDER], &st) == 0 &&
++                S_ISCHR(st.st_mode) && st.st_rdev == find_rdev)
++                found = i;
++        }
++        for (i = 0; i < n; i++)
++            if (i != found)
++                drmFreeDevice(&devs[i]);
++        if (found < 0)
++            return -ENODEV;
++        *device = devs[found];
++        return 0;
++    }
++#endif
+ #ifdef __OpenBSD__
+     /*
+      * DRI device nodes on OpenBSD are not in their own directory, they reside
+@@ -4727,12 +4788,115 @@
+  * \note Unlike drmGetDevice it does not retrieve the pci device revision field
+  * unless the DRM_DEVICE_GET_PCI_REVISION \p flag is set.
+  */
++#ifdef __redox__
++extern ssize_t redox_fpath(int fd, void *buf, size_t count);
++
++#define REDOX_DRM_NODE_LEN 256
++
++/* VT used for the device nodes of enumerated displays (drmGetDevices2). Any VT works for
++ * rendering; this one is only ever used by render clients. */
++#define REDOX_DRM_RENDER_VT 63
++
++/*
++ * Redox has no sysfs or device numbers to identify DRM devices by. A display handle is
++ * /scheme/display.<driver>/<vt>, and it accepts both KMS and render ioctls: describe it as a
++ * platform device named after its scheme, with that path as primary and render node.
++ */
++static int drmGetDeviceRedoxPath(const char *path, drmDevicePtr *device)
++{
++    const char *scheme;
++    const char *end;
++    drmDevicePtr dev;
++    char *ptr;
++    int i;
++
++    /* "/scheme/display.virtio-gpu/9" or "display.virtio-gpu:/9" */
++    scheme = strstr(path, "display.");
++    if (!scheme)
++        return -ENODEV;
++    end = scheme + strcspn(scheme, "/:");
++
++    dev = calloc(1, sizeof(*dev) + DRM_NODE_MAX * (sizeof(char *) + REDOX_DRM_NODE_LEN) +
++                    sizeof(drmPlatformBusInfo));
++    if (!dev)
++        return -ENOMEM;
++
++    ptr = (char *)dev + sizeof(*dev);
++    dev->nodes = (char **)ptr;
++    ptr += DRM_NODE_MAX * sizeof(char *);
++    for (i = 0; i < DRM_NODE_MAX; i++) {
++        dev->nodes[i] = ptr;
++        ptr += REDOX_DRM_NODE_LEN;
++    }
++    snprintf(dev->nodes[DRM_NODE_PRIMARY], REDOX_DRM_NODE_LEN, "%s", path);
++    snprintf(dev->nodes[DRM_NODE_RENDER], REDOX_DRM_NODE_LEN, "%s", path);
++    dev->available_nodes = (1 << DRM_NODE_PRIMARY) | (1 << DRM_NODE_RENDER);
++
++    dev->bustype = DRM_BUS_PLATFORM;
++    dev->businfo.platform = (drmPlatformBusInfoPtr)ptr;
++    snprintf(dev->businfo.platform->fullname, sizeof(dev->businfo.platform->fullname),
++             "%.*s", (int)(end - scheme), scheme);
++    dev->deviceinfo.platform = NULL;
++
++    *device = dev;
++    return 0;
++}
++
++static int drmGetDeviceRedox(int fd, drmDevicePtr *device)
++{
++    char path[REDOX_DRM_NODE_LEN];
++    ssize_t len;
++
++    len = redox_fpath(fd, path, sizeof(path) - 1);
++    if (len < 0)
++        return -errno;
++    path[len] = '\0';
++    return drmGetDeviceRedoxPath(path, device);
++}
++
++/* All display schemes, like drmGetDevices2 lists /dev/dri. */
++static int drmGetDevicesRedox(drmDevicePtr devices[], int max_devices)
++{
++    char path[REDOX_DRM_NODE_LEN];
++    struct dirent *dent;
++    drmDevicePtr device;
++    DIR *dir;
++    int count = 0;
++
++    dir = opendir("/scheme");
++    if (!dir)
++        return -errno;
++    while ((dent = readdir(dir))) {
++        if (strncmp(dent->d_name, "display.", strlen("display.")) != 0)
++            continue;
++        snprintf(path, sizeof(path), "/scheme/%s/%d", dent->d_name, REDOX_DRM_RENDER_VT);
++        if (drmGetDeviceRedoxPath(path, &device) != 0)
++            continue;
++        if (devices != NULL && count < max_devices)
++            devices[count] = device;
++        else
++            drmFreeDevice(&device);
++        count++;
++    }
++    closedir(dir);
++    if (devices != NULL && count > max_devices)
++        count = max_devices;
++    return count;
++}
++#endif
++
+ drm_public int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+ {
+     struct stat sbuf;
+ 
+     if (fd == -1)
+         return -EINVAL;
++
++#ifdef __redox__
++    if (drm_device_validate_flags(flags))
++        return -EINVAL;
++    return drmGetDeviceRedox(fd, device);
++#endif
+ 
+     if (fstat(fd, &sbuf))
+         return -errno;
+@@ -4784,6 +4948,10 @@
+ 
+     if (drm_device_validate_flags(flags))
+         return -EINVAL;
++
++#ifdef __redox__
++    return drmGetDevicesRedox(devices, max_devices);
++#endif
+ 
+     sysdir = opendir(DRM_DIR_NAME);
+     if (!sysdir)
+--- source-old/xf86drm.h	2025-06-08 05:27:53
++++ source/xf86drm.h	2026-12-05 23:19:24
 @@ -47,7 +47,7 @@
  #define DRM_MAX_MINOR   64 /* deprecated */
  #endif

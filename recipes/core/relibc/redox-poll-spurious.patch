@@ -1,0 +1,90 @@
+diff --git a/src/platform/redox/poll.rs b/src/platform/redox/poll.rs
+index 60c5a6e4..48ce03b3 100644
+--- a/src/platform/redox/poll.rs
++++ b/src/platform/redox/poll.rs
+@@ -12,12 +12,49 @@ use syscall::{Event, EventFlags, O_NONBLOCK};
+ #[thread_local]
+ static CACHED_EVENT_FD: Cell<Option<usize>> = Cell::new(None);
+ 
++fn monotonic_ms() -> i64 {
++    let mut now = syscall::TimeSpec::default();
++    // CLOCK_MONOTONIC
++    match syscall::clock_gettime(4, &mut now) {
++        Ok(_) => now.tv_sec * 1000 + i64::from(now.tv_nsec) / 1_000_000,
++        Err(_) => 0,
++    }
++}
++
+ impl Sys {
+     /// Wrapper to use epoll for poll
++    ///
++    /// The event queue is reused between calls, and a wait can end on an event
++    /// that belongs to an earlier call: the timer of a poll that returned before
++    /// its timeout, or an fd event queued just before that poll unsubscribed.
++    /// Those wake-ups report nothing for this call's fds, so wait again (with
++    /// the time left) instead of returning 0 before the timeout has passed.
+     pub(crate) fn redox_poll(
+         fds: &mut [poll::pollfd],
+         timeout: c_int,
+         sigmask: Option<&sigset_t>,
++    ) -> Result<c_int> {
++        let deadline = (timeout > 0).then(|| monotonic_ms() + i64::from(timeout));
++        let mut wait = timeout;
++        loop {
++            let count = Self::redox_poll_once(fds, wait, sigmask)?;
++            if count > 0 || timeout == 0 {
++                return Ok(count);
++            }
++            if let Some(deadline) = deadline {
++                let left = deadline - monotonic_ms();
++                if left <= 0 {
++                    return Ok(0);
++                }
++                wait = c_int::try_from(left).unwrap_or(c_int::MAX);
++            }
++        }
++    }
++
++    fn redox_poll_once(
++        fds: &mut [poll::pollfd],
++        timeout: c_int,
++        sigmask: Option<&sigset_t>,
+     ) -> Result<c_int> {
+         let event_map = [
+             (poll::POLLIN, EventFlags::EVENT_READ),
+@@ -122,27 +159,28 @@ impl Sys {
+ 
+         let event_read = bytes_read / size_of::<Event>();
+         let event_buf = &buf_slice[input_idx..input_idx + event_read];
+-        let mut count = 0;
+-
+         for event in event_buf {
+             if event.id == syscall::EVENT_TIMEOUT_ID {
+                 continue;
+             }
+ 
+             let original_idx = event.data;
+-            if let Some(pfd) = fds.get_mut(original_idx) {
++            // A stale event from an earlier call can carry an index that now
++            // names another fd (or none): only trust it if the fd matches.
++            if let Some(pfd) = fds
++                .get_mut(original_idx)
++                .filter(|pfd| pfd.fd >= 0 && pfd.fd as usize == event.id)
++            {
+                 for (p, ep) in &event_map {
+                     if event.flags.contains(*ep) {
+                         pfd.revents |= *p;
+                     }
+                 }
+-
+-                if pfd.revents > 0 {
+-                    count += 1;
+-                }
+             }
+         }
+ 
++        // poll returns the number of fds with events, each counted once
++        let count = fds.iter().filter(|pfd| pfd.revents != 0).count();
+         Ok(count as c_int)
+     }
+ }

@@ -18,6 +18,25 @@ dependencies = [
 script = """
 DYNAMIC_INIT
 export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
-COOKBOOK_SOURCE="${COOKBOOK_SOURCE}/cosmic-panel-bin"
+DATA="${COOKBOOK_SOURCE}/data/default_schema"
+# Build from a copy with zbus redirected to the Redox fork (upstream zbus needs
+# Unix socket ancillary data APIs that Redox's nix does not provide)
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+# smithay-fork API compat + no abstract sockets on Redox
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-build.patch"
+# Log applet process starts (failures were silently ignored)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-spawn-log.patch"
+python3 - ./src/Cargo.toml <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+s = s.replace("[patch.crates-io]", '[patch.crates-io]' + chr(10) + 'zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }', 1)
+open(p, 'w').write(s)
+PY
+# Re-resolve only zbus; cargo install ignores the lockfile without --locked,
+# which would pull an incompatible upstream libcosmic
+cargo update --manifest-path ./src/Cargo.toml -p zbus@5.12.0
+COOKBOOK_SOURCE="${PWD}/src/cosmic-panel-bin"
 cookbook_cargo --no-default-features
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/cosmic"
+cp -rv "${DATA}/." "${COOKBOOK_STAGE}/usr/share/cosmic/"
 """

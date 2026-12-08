@@ -1,0 +1,85 @@
+# COSMIC Terminal as a native Wayland client (for cosmic-comp on Redox).
+# Pinned to the revision whose libcosmic/winit match the Redox Wayland forks the
+# panel and app library build against (libcosmic 8c5f2d3 / winit redox-wayland-pop).
+# Installs /usr/bin/cosmic-term, so it replaces the Orbital cosmic-term package.
+[source]
+git = "https://github.com/pop-os/cosmic-term.git"
+rev = "daed262"
+
+[build]
+template = "custom"
+dependencies = [
+    "gettext",
+    "libwayland",
+    "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
+
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+# cosmic-files, patched: jackpot51/trash-rs no longer exists (later cosmic-files
+# uses the crates.io release), and the Redox libcosmic fork's iced Text has an
+# ellipsize field added just after this revision
+if [ ! -d cosmic-files ]; then
+    git clone https://github.com/pop-os/cosmic-files.git cosmic-files
+fi
+git -C cosmic-files checkout -f f1a8e4ea192ce82b848f947e776935081b460379
+patch -d cosmic-files -p1 < "${COOKBOOK_RECIPE}/cosmic-files-redox.patch"
+cat >> ./src/Cargo.toml <<'PATCH'
+
+[patch.'https://github.com/pop-os/libcosmic']
+libcosmic = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+cosmic-config = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+
+[patch.'https://github.com/pop-os/dbus-settings-bindings']
+cosmic-settings-daemon = { git = "https://github.com/pop-os/dbus-settings-bindings//", rev = "87c3c35666b926a24a1e8045fd70be2db1145e34" }
+
+# cosmic-files at the revision this cosmic-term was released with (newer ones
+# need a newer libcosmic), using the patched copy
+[patch.'https://github.com/pop-os/cosmic-files.git']
+cosmic-files = { path = "../cosmic-files" }
+
+[patch.'https://github.com/pop-os/winit']
+winit = { git = "https://github.com/jackpot51/winit", branch = "redox-wayland-pop" }
+
+[patch.crates-io]
+rustix = { git = "https://github.com/bytecodealliance/rustix.git" }
+zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+wayland-backend = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-client = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-cursor = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-egl = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-misc = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-wlr = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-server = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+PATCH
+# Seed the lockfile from cosmic-app-library, a known-good set of crates for the
+# Redox libcosmic fork; cargo adds the terminal's own crates
+cp -v "${COOKBOOK_RECIPE}/redox-Cargo.lock" ./src/Cargo.lock
+# Render on the GPU with wgpu (see ../redox-wgpu/redox-wgpu.sh)
+. "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
+redox_wgpu ./src/Cargo.toml 8c5f2d3
+# Let cargo add only what's missing from the seeded lock, then build with it
+# (cargo install ignores Cargo.lock without --locked)
+cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+COOKBOOK_SOURCE="${PWD}/src"
+cookbook_cargo --no-default-features --features wayland,wgpu
+
+APPID="com.system76.CosmicTerm"
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications/" "${COOKBOOK_STAGE}/usr/share/metainfo/" "${COOKBOOK_STAGE}/usr/share/icons/"
+cp -v "${COOKBOOK_SOURCE}/res/${APPID}.desktop" "${COOKBOOK_STAGE}/usr/share/applications/"
+cp -v "${COOKBOOK_SOURCE}/res/${APPID}.metainfo.xml" "${COOKBOOK_STAGE}/usr/share/metainfo/"
+cp -rv "${COOKBOOK_SOURCE}/res/icons/hicolor/" "${COOKBOOK_STAGE}/usr/share/icons/"
+"""
+
+[package]
+description = "Graphical terminal emulator from COSMIC desktop (Wayland)"
+dependencies = [
+    # libEGL/libGLESv2 for wgpu (loaded at run time)
+    "mesa",
+    "libwayland",
+    "libxkbcommon",
+]

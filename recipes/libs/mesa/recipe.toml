@@ -6,13 +6,16 @@ git = "https://gitlab.redox-os.org/redox-os/mesa.git"
 upstream = "https://gitlab.freedesktop.org/mesa/mesa"
 branch = "redox-24.0"
 shallow_clone = true
+patches = ["redox-dmabuf.patch"]
 [build]
 template = "custom"
 dependencies = [
     "expat",
     "libdrm",
     "liborbital",
+    "libwayland",
     "llvm21",
+    "wayland-protocols",
     "zlib",
     # disabled, see https://gitlab.redox-os.org/redox-os/redox/-/work_items/1883
     # "libglvnd",
@@ -29,8 +32,9 @@ export LLVM_CONFIG="${TARGET}-llvm-config"
 export LDFLAGS+=" -lorbital"
 
 if [ "${COOKBOOK_DYNAMIC}" = "1" ]; then
-    # TODO: Fix wayland-scanner and enable wayland platform
-    COOKBOOK_MESON_FLAGS+=(-Dshared-llvm=enabled -Degl=enabled -Dplatforms=redox -Dvulkan-drivers=swrast)
+    # wayland: EGL for Wayland clients (wl_egl_window, swrast over wl_shm).
+    # wayland-scanner comes from the build host (libwayland-bin).
+    COOKBOOK_MESON_FLAGS+=(-Dshared-llvm=enabled -Degl=enabled -Dplatforms=redox,wayland -Dvulkan-drivers=swrast)
 else
     # No vulkan, lavapipe or EGL which is strictly requires shared library support
     COOKBOOK_MESON_FLAGS+=(-Dshared-llvm=disabled -Dshared-glapi=disabled -Dgbm=disabled -Dplatforms=)
@@ -42,7 +46,19 @@ cookbook_meson \
     -Dllvm=enabled \
     -Dosmesa=true \
     -Dshader-cache=disabled \
-    -Dgallium-drivers=swrast
+    -Dgallium-drivers=swrast,virgl
+
+# install_megadrivers hardlinks the DRI drivers; strip fails on hardlinks on
+# the podman shared mount, so use a symlink instead.
+DRI="${COOKBOOK_STAGE}/usr/lib/dri"
+if [ -e "${DRI}/swrast_dri.so" ]; then
+    cp "${DRI}/swrast_dri.so" "${DRI}/swrast_dri.so.new"
+    rm -f "${DRI}/swrast_dri.so" "${DRI}/kms_swrast_dri.so" "${DRI}/virtio_gpu_dri.so"
+    mv "${DRI}/swrast_dri.so.new" "${DRI}/swrast_dri.so"
+    ln -s swrast_dri.so "${DRI}/kms_swrast_dri.so"
+    # virgl (virtio-gpu 3D, driver name "virtio_gpu") lives in the same megadriver
+    ln -s swrast_dri.so "${DRI}/virtio_gpu_dri.so"
+fi
 
 # Hack to add LLVM libs, the list can be seen from meson log and check for matches $("${LLVM_CONFIG}" --libs)
 LLVMLIBS="-lLLVMBitReader -lLLVMCore -lLLVMExecutionEngine -lLLVMInstCombine -lLLVMMCDisassembler" 

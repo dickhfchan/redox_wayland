@@ -1,0 +1,25 @@
+--- a/src/gles/egl.rs
++++ b/src/gles/egl.rs
+@@ -608,6 +608,22 @@
+         context_attributes.push(khronos_egl::NONE);
+         let context = match egl.create_context(display, config, None, &context_attributes) {
+             Ok(context) => context,
++            // The display offers desktop OpenGL but not 3.3 (e.g. virgl on a
++            // GLES-only host): fall back to OpenGL ES 3.
++            Err(e) if supports_opengl => {
++                log::warn!("\tEGL context: desktop OpenGL 3.3 failed ({e:?}), trying GLES 3");
++                egl.bind_api(khronos_egl::OPENGL_ES_API).unwrap();
++                let es_attributes = [khronos_egl::CONTEXT_MAJOR_VERSION, 3, khronos_egl::NONE];
++                match egl.create_context(display, config, None, &es_attributes) {
++                    Ok(context) => context,
++                    Err(e) => {
++                        return Err(crate::InstanceError::with_source(
++                            String::from("unable to create GLES 3.x context"),
++                            e,
++                        ));
++                    }
++                }
++            }
+             Err(e) => {
+                 return Err(crate::InstanceError::with_source(
+                     String::from("unable to create GLES 3.x context"),

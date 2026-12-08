@@ -1,0 +1,47 @@
+diff --git a/bin/src/main.rs b/bin/src/main.rs
+index 1d786d8..9711145 100644
+--- a/bin/src/main.rs
++++ b/bin/src/main.rs
+@@ -27,6 +27,7 @@ async fn main() {
+             "files" => plugins::files::main().await,
+             "pop-launcher" => service::main().await,
+             "pop-shell" => plugins::pop_shell::main().await,
++            #[cfg(not(target_os = "redox"))]
+             "pulse" => plugins::pulse::main().await,
+             "recent" => plugins::recent::main().await,
+             "scripts" => plugins::scripts::main().await,
+diff --git a/plugins/Cargo.toml b/plugins/Cargo.toml
+index a9b9d1a..bdf974c 100644
+--- a/plugins/Cargo.toml
++++ b/plugins/Cargo.toml
+@@ -7,7 +7,6 @@ edition.workspace = true
+ publish = false
+ 
+ [dependencies]
+-async-pidfd = "0.1.5"
+ fork = "0.2.0"
+ freedesktop-desktop-entry = "0.7.19"
+ human_format = "1.1.0"
+@@ -41,6 +40,9 @@ sctk = { package = "smithay-client-toolkit", version = "0.20.0", features = [
+ # dependencies desktop entries
+ switcheroo-control = { git = "https://github.com/pop-os/dbus-settings-bindings" }
+ 
++[target.'cfg(not(target_os = "redox"))'.dependencies]
++async-pidfd = "0.1.5"
++
+ [dependencies.reqwest]
+ version = "0.12.23"
+ default-features = false
+diff --git a/plugins/src/lib.rs b/plugins/src/lib.rs
+index dd26932..611242c 100644
+--- a/plugins/src/lib.rs
++++ b/plugins/src/lib.rs
+@@ -7,6 +7,8 @@ pub mod desktop_entries;
+ pub mod files;
+ pub mod find;
+ pub mod pop_shell;
++// PulseAudio plugin: pidfd (Linux only)
++#[cfg(not(target_os = "redox"))]
+ pub mod pulse;
+ pub mod recent;
+ pub mod scripts;

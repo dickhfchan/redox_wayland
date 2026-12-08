@@ -1,0 +1,1637 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4d554e5..8932b54 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -117,6 +117,9 @@ version = "0.2.0"
+ features = ["svg"]
+ optional = true
+ 
++[target.'cfg(target_os = "redox")'.dependencies]
++libredox = "0.1"
++
+ [features]
+ debug = ["egui", "egui_plot", "smithay-egui", "anyhow/backtrace"]
+ default = ["libdisplay-info", "libinput", "systemd", "udev"]
+diff --git a/src/backend/kms/mod.rs b/src/backend/kms/mod.rs
+index 71549ff..57ffd24 100644
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -290,7 +290,7 @@ fn determine_primary_gpu(
+ }
+ 
+ /// Create `GlowRenderer` for `EGL_MESA_device_software` device, if present
+-fn software_renderer() -> anyhow::Result<GlowRenderer> {
++pub(crate) fn software_renderer() -> anyhow::Result<GlowRenderer> {
+     let mut devices = EGLDevice::enumerate()?;
+     let device = devices
+         .find(|device| {
+diff --git a/src/backend/mod.rs b/src/backend/mod.rs
+index 58526b2..c12be06 100644
+--- a/src/backend/mod.rs
++++ b/src/backend/mod.rs
+@@ -12,6 +12,8 @@ use tracing::{info, warn};
+ pub mod render;
+ 
+ pub mod kms;
++#[cfg(target_os = "redox")]
++pub mod redox;
+ pub mod winit;
+ pub mod x11;
+ // TODO
+@@ -26,6 +28,8 @@ pub fn init_backend_auto(
+         Ok(x) if x == "x11" => x11::init_backend(dh, event_loop, state),
+         Ok(x) if x == "winit" => winit::init_backend(dh, event_loop, state),
+         Ok(x) if x == "kms" => kms::init_backend(dh, event_loop, state),
++        #[cfg(target_os = "redox")]
++        Ok(x) if x == "redox" => redox::init_backend(dh, event_loop, state),
+         Ok(_) => unimplemented!("There is no backend with this identifier"),
+         Err(_) => {
+             if std::env::var_os("DISPLAY").is_some()
+@@ -40,7 +44,14 @@ pub fn init_backend_auto(
+                     }
+                 }
+             } else {
+-                kms::init_backend(dh, event_loop, state)
++                #[cfg(target_os = "redox")]
++                {
++                    redox::init_backend(dh, event_loop, state)
++                }
++                #[cfg(not(target_os = "redox"))]
++                {
++                    kms::init_backend(dh, event_loop, state)
++                }
+             }
+         }
+     };
+diff --git a/src/backend/redox.rs b/src/backend/redox.rs
+new file mode 100644
+index 0000000..c0ae7f2
+--- /dev/null
++++ b/src/backend/redox.rs
+@@ -0,0 +1,1338 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! Native Redox OS backend.
++//!
++//! cosmic-comp owns the display and input directly, like the KMS backend on
++//! Linux, instead of running as a window inside Orbital:
++//!
++//! - `inputd` (`/scheme/input/consumer`) is the session/seat: it hands out the
++//!   display (a DRM device speaking the Linux KMS ioctls) and the input events.
++//! - Frames are rendered with the software GL renderer into an offscreen
++//!   texture, read back and copied into a CPU-mapped dumb buffer, which is
++//!   flushed to the screen with `dirty_framebuffer`.
++//! - Input arrives as `orbclient` events and is translated into smithay input
++//!   events (keycodes into evdev numbering).
++
++use crate::{
++    backend::render,
++    config::ScreenFilter,
++    state::{BackendData, Common},
++    utils::prelude::*,
++};
++use anyhow::{Context, Result, anyhow};
++use cosmic_comp_config::output::comp::{OutputConfig, TransformDef};
++use smithay::{
++    backend::{
++        allocator::{
++            Fourcc,
++            dmabuf::{AsDmabuf, Dmabuf},
++            gbm::{GbmBuffer, GbmBufferFlags, GbmDevice},
++        },
++        input::{
++            AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Device,
++            DeviceCapability, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
++            Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent,
++            PointerMotionEvent, UnusedEvent,
++        },
++        renderer::{
++            Bind, ExportMem, Offscreen, TextureMapping,
++            damage::{OutputDamageTracker, RenderOutputResult},
++            gles::{GlesRenderer, GlesTexture},
++            glow::GlowRenderer,
++        },
++    },
++    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
++    reexports::{
++        calloop::{
++            EventLoop, Interest, Mode as CalloopMode, PostAction,
++            generic::Generic,
++            timer::{TimeoutAction, Timer},
++        },
++        drm::{
++            self,
++            buffer::{Buffer as _, DrmFourcc},
++            control::{
++                ClipRect, Device as ControlDevice, connector, crtc,
++                dumbbuffer::{DumbBuffer, DumbMapping},
++                framebuffer,
++            },
++        },
++        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
++        wayland_server::DisplayHandle,
++    },
++    utils::{Buffer as BufferCoords, Rectangle, Size, Transform},
++    wayland::presentation::Refresh,
++};
++use std::{
++    cell::RefCell,
++    fs::{File, OpenOptions},
++    io,
++    os::{
++        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd},
++        unix::fs::OpenOptionsExt,
++    },
++    path::PathBuf,
++    sync::atomic::{AtomicU64, Ordering},
++    time::{Duration, Instant},
++};
++use tracing::{error, info, warn};
++
++use super::render::{CursorMode, ScreenFilterStorage, init_shaders};
++use super::render::cursor::CursorState;
++use smithay::input::pointer::CursorImageStatus;
++
++// ---------------------------------------------------------------------------
++// Session: inputd consumer handle + DRM display
++// ---------------------------------------------------------------------------
++
++/// The display handed out by inputd; speaks the Linux DRM/KMS ioctls.
++#[derive(Debug)]
++pub struct RedoxDrm(File);
++
++impl AsFd for RedoxDrm {
++    fn as_fd(&self) -> BorrowedFd<'_> {
++        self.0.as_fd()
++    }
++}
++impl drm::Device for RedoxDrm {}
++
++impl RedoxDrm {
++    /// The display scheme this handle belongs to, e.g. `display.virtio-gpu`.
++    fn scheme(&self) -> Option<String> {
++        unsafe extern "C" {
++            fn redox_fpath(fd: i32, buf: *mut u8, count: usize) -> isize;
++        }
++        let mut buf = [0u8; 256];
++        let len = unsafe { redox_fpath(self.0.as_raw_fd(), buf.as_mut_ptr(), buf.len()) };
++        let path = std::str::from_utf8(buf.get(..usize::try_from(len).ok()?)?).ok()?;
++        display_scheme(path).map(str::to_owned)
++    }
++}
++
++/// `display.<driver>` out of `/scheme/display.<driver>/<vt>` or `display.<driver>:/<vt>`.
++fn display_scheme(path: &str) -> Option<&str> {
++    let start = path.find("display.")?;
++    let rest = &path[start..];
++    Some(&rest[..rest.find(['/', ':']).unwrap_or(rest.len())])
++}
++impl ControlDevice for RedoxDrm {}
++
++#[derive(Debug)]
++struct Consumer(File);
++
++impl Consumer {
++    fn open() -> io::Result<Self> {
++        let file = OpenOptions::new()
++            .read(true)
++            .custom_flags(libredox::flag::O_NONBLOCK as i32)
++            .open("/scheme/input/consumer")?;
++        Ok(Self(file))
++    }
++
++    fn open_display(&self) -> io::Result<File> {
++        let fd = libredox::call::openat(
++            self.0.as_raw_fd() as usize,
++            "display",
++            (libredox::flag::O_CLOEXEC | libredox::flag::O_NONBLOCK | libredox::flag::O_RDWR)
++                as i32,
++            0,
++        )?;
++        Ok(unsafe { File::from_raw_fd(fd as RawFd) })
++    }
++
++    /// The VT inputd assigned to this consumer; its fpath ends in the VT number.
++    fn vt(&self) -> Option<usize> {
++        let mut buf = [0u8; 256];
++        let len = libredox::call::fpath(self.0.as_raw_fd() as usize, &mut buf).ok()?;
++        let path = std::str::from_utf8(&buf[..len]).ok()?;
++        path.rsplit(|c| c == '/' || c == ':').next()?.parse().ok()
++    }
++
++    /// Read pending events. Returns `Ok(None)` on a VT handoff.
++    fn read_events(&self, buf: &mut [OrbEvent]) -> io::Result<Option<usize>> {
++        let bytes = unsafe {
++            std::slice::from_raw_parts_mut(
++                buf.as_mut_ptr() as *mut u8,
++                std::mem::size_of_val(buf),
++            )
++        };
++        match libredox::call::read(self.0.as_raw_fd() as usize, bytes) {
++            Ok(n) => Ok(Some(n / std::mem::size_of::<OrbEvent>())),
++            Err(err) if err.errno() == libredox::errno::ESTALE => Ok(None),
++            Err(err) if err.errno() == libredox::errno::EAGAIN => Ok(Some(0)),
++            Err(err) => Err(err.into()),
++        }
++    }
++}
++
++/// `orbclient::Event`
++#[derive(Debug, Default, Clone, Copy)]
++#[repr(C, packed)]
++struct OrbEvent {
++    code: i64,
++    a: i64,
++    b: i64,
++}
++
++const EVENT_KEY: i64 = 1;
++const EVENT_MOUSE: i64 = 2;
++const EVENT_BUTTON: i64 = 3;
++const EVENT_SCROLL: i64 = 4;
++const EVENT_MOUSE_RELATIVE: i64 = 11;
++
++// ---------------------------------------------------------------------------
++// Display output: one connector, scanned out from a CPU-mapped dumb buffer
++// ---------------------------------------------------------------------------
++
++struct Scanout {
++    drm: RedoxDrm,
++    connector: connector::Handle,
++    crtc: crtc::Handle,
++    fb: framebuffer::Handle,
++    buffer: DumbBuffer,
++    map: DumbMapping<'static>,
++    size: (u32, u32),
++    refresh_mhz: u32,
++    mode: drm::control::Mode,
++}
++
++impl std::fmt::Debug for Scanout {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("Scanout").field("size", &self.size).finish()
++    }
++}
++
++impl Scanout {
++    fn new(drm: RedoxDrm) -> Result<Self> {
++        let res = drm
++            .resource_handles()
++            .context("Failed to get DRM resources")?;
++        let (connector, info) = res
++            .connectors()
++            .iter()
++            .filter_map(|c| drm.get_connector(*c, true).ok().map(|info| (*c, info)))
++            .find(|(_, info)| info.state() == connector::State::Connected && !info.modes().is_empty())
++            .ok_or_else(|| anyhow!("No connected display found"))?;
++        let mode = info.modes()[0];
++        let (w, h) = mode.size();
++        let encoder = drm
++            .get_encoder(
++                *info
++                    .encoders()
++                    .first()
++                    .ok_or_else(|| anyhow!("Connector has no encoder"))?,
++            )
++            .context("Failed to get encoder")?;
++        let crtc = *res
++            .filter_crtcs(encoder.possible_crtcs())
++            .first()
++            .ok_or_else(|| anyhow!("No CRTC available"))?;
++
++        let mut buffer = drm
++            .create_dumb_buffer((w.into(), h.into()), DrmFourcc::Argb8888, 32)
++            .context("Failed to create dumb buffer")?;
++        let map = drm
++            .map_dumb_buffer(&mut buffer)
++            .context("Failed to map dumb buffer")?;
++        // The mapping is a separate mmap that outlives the borrow of `buffer`.
++        let map = unsafe { std::mem::transmute::<DumbMapping<'_>, DumbMapping<'static>>(map) };
++        let fb = drm
++            .add_framebuffer(&buffer, 32, 32)
++            .context("Failed to add framebuffer")?;
++        drm.set_crtc(crtc, Some(fb), (0, 0), &[connector], Some(mode))
++            .context("Failed to set CRTC")?;
++
++        let refresh_mhz = match mode.vrefresh() {
++            0 => 60_000,
++            r => r * 1000,
++        };
++        info!(
++            "Redox display: {}x{}@{}Hz on {:?}",
++            w,
++            h,
++            refresh_mhz / 1000,
++            info.interface()
++        );
++
++        Ok(Self {
++            drm,
++            connector,
++            crtc,
++            fb,
++            buffer,
++            map,
++            size: (w.into(), h.into()),
++            refresh_mhz,
++            mode,
++        })
++    }
++
++    /// Write the scanout buffer to `path` as a binary PPM, downscaled by
++    /// `step`. For checking what is on screen where the host can't capture it
++    /// (virgl displays have no QEMU surface).
++    fn dump(&self, path: &str, step: usize) -> io::Result<()> {
++        let pitch = self.buffer.pitch() as usize;
++        let (w, h) = (self.size.0 as usize / step, self.size.1 as usize / step);
++        let src: &[u8] = &self.map;
++        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
++        out.reserve(w * h * 3);
++        for y in 0..h {
++            for x in 0..w {
++                let p = y * step * pitch + x * step * 4;
++                out.extend_from_slice(&[src[p + 2], src[p + 1], src[p]]);
++            }
++        }
++        std::fs::write(path, out)
++    }
++
++    /// Copy RGBA rows (`Abgr8888`) for `rect` into the ARGB scanout buffer
++    /// and flush that region to the display.
++    fn present(&mut self, rect: Rectangle<i32, BufferCoords>, rgba: &[u8]) {
++        self.copy_in(rect, rgba);
++        let clip = ClipRect::new(
++            rect.loc.x as u16,
++            rect.loc.y as u16,
++            (rect.loc.x + rect.size.w) as u16,
++            (rect.loc.y + rect.size.h) as u16,
++        );
++        if let Err(err) = self.drm.dirty_framebuffer(self.fb, &[clip]) {
++            warn!(?err, "dirty_framebuffer failed");
++        }
++    }
++
++    /// Copy RGBA rows (`Abgr8888`) for `rect` into the dumb buffer only.
++    fn copy_in(&mut self, rect: Rectangle<i32, BufferCoords>, rgba: &[u8]) {
++        let pitch = self.buffer.pitch() as usize;
++        let (x0, y0) = (rect.loc.x as usize, rect.loc.y as usize);
++        let (w, h) = (rect.size.w as usize, rect.size.h as usize);
++        let dst: &mut [u8] = &mut self.map;
++        for row in 0..h {
++            // Offscreen readback is top-down, like image_copy_capture uses it.
++            let src = &rgba[row * w * 4..(row + 1) * w * 4];
++            let start = (y0 + row) * pitch + x0 * 4;
++            let dst_row = &mut dst[start..start + w * 4];
++            for (d, s) in dst_row.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
++                // RGBA -> BGRA (little-endian ARGB8888), opaque
++                d[0] = s[2];
++                d[1] = s[1];
++                d[2] = s[0];
++                d[3] = 0xff;
++            }
++        }
++    }
++
++    /// Scan out a GPU buffer instead of the dumb buffer: the renderer draws
++    /// straight into it (a virgl resource shared through a dmabuf), so frames
++    /// no longer go through the CPU.
++    fn gpu_scanout(&self, renderer: &mut GlowRenderer) -> Result<GpuScanout> {
++        let gbm = GbmDevice::new(RedoxDrm(self.drm.0.try_clone()?))
++            .context("Failed to open GBM device")?;
++        let bo = gbm
++            .create_buffer_object::<()>(
++                self.size.0,
++                self.size.1,
++                Fourcc::Xrgb8888,
++                GbmBufferFlags::SCANOUT | GbmBufferFlags::RENDERING,
++            )
++            .context("Failed to allocate scanout buffer")?;
++        let bo = GbmBuffer::from_bo(bo, true);
++        let mut dmabuf = bo.export().context("Failed to export scanout buffer")?;
++        // Make sure we can draw into it before switching the display over.
++        renderer
++            .bind(&mut dmabuf)
++            .context("Failed to bind scanout buffer")?;
++        let fb = self
++            .drm
++            .add_framebuffer(&bo, 24, 32)
++            .context("Failed to add GPU framebuffer")?;
++        self.drm
++            .set_crtc(self.crtc, Some(fb), (0, 0), &[self.connector], Some(self.mode))
++            .context("Failed to scan out GPU framebuffer")?;
++        Ok(GpuScanout {
++            _gbm: gbm,
++            _bo: bo,
++            dmabuf,
++            fb,
++        })
++    }
++}
++
++/// The GPU buffer on screen (see [`Scanout::gpu_scanout`]). Single-buffered:
++/// virtio-gpu only shows new contents on a flush, after the frame is done.
++struct GpuScanout {
++    _gbm: GbmDevice<RedoxDrm>,
++    _bo: GbmBuffer,
++    dmabuf: Dmabuf,
++    fb: framebuffer::Handle,
++}
++
++impl std::fmt::Debug for GpuScanout {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("GpuScanout").field("fb", &self.fb).finish()
++    }
++}
++
++/// Switch the screen to our VT (what orbital does with `inputd -A $VT`).
++fn activate_vt(consumer: &Consumer) {
++    // Prefer the VT inputd gave our consumer handle; fall back to $VT.
++    let Some(vt) = consumer.vt().or_else(|| std::env::var("VT").ok()?.parse().ok()) else {
++        warn!("Could not determine our VT; not activating it");
++        return;
++    };
++    info!(vt, "Activating VT");
++    // inputd::ControlEvent { kind: 1 (VtActivate), data: vt }
++    let cmd: [usize; 2] = [1, vt];
++    let bytes = unsafe {
++        std::slice::from_raw_parts(cmd.as_ptr() as *const u8, std::mem::size_of_val(&cmd))
++    };
++    // Opened like inputd::ControlHandle::new() does.
++    match File::open("/scheme/input/control") {
++        Ok(mut control) => {
++            use std::io::Write;
++            if let Err(err) = control.write(bytes) {
++                warn!(?err, vt, "Failed to activate VT");
++            }
++        }
++        Err(err) => warn!(?err, "Failed to open inputd control handle"),
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Backend state
++// ---------------------------------------------------------------------------
++
++#[derive(Debug)]
++pub struct RedoxState {
++    pub renderer: GlowRenderer,
++    scanout: Scanout,
++    gpu: Option<GpuScanout>,
++    offscreen: GlesTexture,
++    rendered_once: bool,
++    stats: FrameStats,
++    output: Output,
++    damage_tracker: OutputDamageTracker,
++    screen_filter_state: ScreenFilterStorage,
++    consumer: std::rc::Rc<Consumer>,
++    hw_cursor: Option<HwCursor>,
++}
++
++/// The pointer on the hardware cursor plane: virtio-gpu hands it to the host,
++/// which draws it over the guest's frames. It then follows the mouse as soon
++/// as an input event arrives, instead of at the next composited frame.
++#[derive(Debug)]
++struct HwCursor {
++    buffer: DumbBuffer,
++    /// The cursor image last uploaded, if it is showing
++    image: Option<xcursor::parser::Image>,
++    pos: Option<(i32, i32)>,
++}
++
++/// Largest cursor image the plane takes (virtio-gpu: 64x64)
++const HW_CURSOR_SIZE: u32 = 64;
++
++/// Frame time stats, logged every few seconds at info level
++/// (`COSMIC_COMP_FRAME_STATS`): release builds compile out debug logs.
++#[derive(Debug, Default)]
++struct FrameStats {
++    enabled: Option<bool>,
++    since: Option<Instant>,
++    ticks: u32,
++    frames: u32,
++    total: Duration,
++    max: Duration,
++    /// Time in the scene render, GL finish and display flush (GPU scanout).
++    phases: [Duration; 3],
++}
++
++impl FrameStats {
++    fn frame(&mut self, took: Duration) {
++        if !*self.enabled.get_or_insert_with(|| std::env::var_os("COSMIC_COMP_FRAME_STATS").is_some()) {
++            return;
++        }
++        self.frames += 1;
++        self.total += took;
++        self.max = self.max.max(took);
++    }
++
++    fn phases(&mut self, phases: [Duration; 3]) {
++        for (sum, phase) in self.phases.iter_mut().zip(phases) {
++            *sum += phase;
++        }
++    }
++
++    fn tick(&mut self) {
++        let since = *self.since.get_or_insert_with(Instant::now);
++        if since.elapsed() < Duration::from_secs(5) {
++            return;
++        }
++        if self.frames > 0 {
++            info!(
++                "redox: {} frames in {:.1}s, avg {:.1} ms, max {:.1} ms",
++                self.frames,
++                since.elapsed().as_secs_f64(),
++                self.total.as_secs_f64() * 1000.0 / self.frames as f64,
++                self.max.as_secs_f64() * 1000.0,
++            );
++            let ms = |d: Duration| d.as_secs_f64() * 1000.0 / self.frames as f64;
++            if self.phases.iter().any(|p| !p.is_zero()) {
++                info!(
++                    "redox: per frame: render {:.1} ms, finish {:.1} ms, flush {:.1} ms",
++                    ms(self.phases[0]),
++                    ms(self.phases[1]),
++                    ms(self.phases[2]),
++                );
++            }
++        }
++        *self = FrameStats { enabled: self.enabled, ..Default::default() };
++        self.since = Some(Instant::now());
++    }
++}
++
++impl RedoxState {
++    /// Show the pointer on the hardware cursor plane if it can be (a named
++    /// cursor that fits), returning whether it is there. Otherwise the plane
++    /// is cleared and the composited frame has to draw the cursor.
++    pub fn update_hw_cursor(&mut self, common: &Common) -> bool {
++        let Some(hw) = self.hw_cursor.as_mut() else {
++            return false;
++        };
++        let drm = &self.scanout.drm;
++        let crtc = self.scanout.crtc;
++
++        let seat = common.shell.read().seats.last_active().clone();
++        let Some(pointer) = seat.get_pointer() else {
++            return false;
++        };
++        let location = pointer.current_location() - self.output.current_location().to_f64();
++
++        let frame = {
++            let status = seat.cursor_image_status();
++            let mut cursor_state = seat.user_data().get::<CursorState>().unwrap().lock().unwrap();
++            let named = cursor_state.current_cursor().or(match status {
++                CursorImageStatus::Named(icon) => Some(icon),
++                _ => None,
++            });
++            match (named, status) {
++                (Some(icon), _) => Some(
++                    cursor_state
++                        .get_named_cursor(icon)
++                        .get_image(1, common.clock.now().as_millis()),
++                ),
++                (None, CursorImageStatus::Hidden) => None,
++                // A client-drawn cursor surface: the frame draws it
++                (None, _) => {
++                    Self::hide_hw_cursor(drm, crtc, hw);
++                    return false;
++                }
++            }
++        };
++        let Some(frame) = frame else {
++            Self::hide_hw_cursor(drm, crtc, hw);
++            return true;
++        };
++        if frame.width > HW_CURSOR_SIZE || frame.height > HW_CURSOR_SIZE {
++            Self::hide_hw_cursor(drm, crtc, hw);
++            return false;
++        }
++
++        let hotspot = (frame.xhot as i32, frame.yhot as i32);
++        if hw.image.as_ref() != Some(&frame) {
++            let uploaded = (|| -> std::io::Result<()> {
++                let mut map = drm.map_dumb_buffer(&mut hw.buffer)?;
++                let pixels = map.as_mut();
++                pixels.fill(0);
++                let stride = (HW_CURSOR_SIZE * 4) as usize;
++                let row = (frame.width * 4) as usize;
++                for (y, src) in frame.pixels_rgba.chunks_exact(row).enumerate() {
++                    pixels[y * stride..y * stride + row].copy_from_slice(src);
++                }
++                drop(map);
++                #[allow(deprecated)]
++                drm.set_cursor2(crtc, Some(&hw.buffer), hotspot)
++            })();
++            if let Err(err) = uploaded {
++                warn!(?err, "redox: hardware cursor failed, drawing the cursor in frames");
++                self.hw_cursor = None;
++                return false;
++            }
++            hw.image = Some(frame);
++            hw.pos = None;
++        }
++
++        // The plane is placed by its top-left corner
++        let pos = (
++            location.x.round() as i32 - hotspot.0,
++            location.y.round() as i32 - hotspot.1,
++        );
++        if hw.pos != Some(pos) {
++            #[allow(deprecated)]
++            if let Err(err) = drm.move_cursor(crtc, pos) {
++                warn!(?err, "redox: hardware cursor move failed");
++            }
++            hw.pos = Some(pos);
++        }
++        true
++    }
++
++    fn hide_hw_cursor(drm: &RedoxDrm, crtc: crtc::Handle, hw: &mut HwCursor) {
++        if hw.image.take().is_some() {
++            #[allow(deprecated)]
++            if let Err(err) = drm.set_cursor2::<DumbBuffer>(crtc, None, (0, 0)) {
++                warn!(?err, "redox: hiding the hardware cursor failed");
++            }
++            hw.pos = None;
++        }
++    }
++
++    #[profiling::function]
++    pub fn render_output(&mut self, state: &mut Common) -> Result<()> {
++        tracing::trace!("redox: render begin");
++        let started = Instant::now();
++        let hw_cursor = self.update_hw_cursor(state);
++        self.stats.tick();
++        // `touch /tmp/redox-screendump` -> /tmp/screen.ppm (quarter size)
++        self.stats.ticks = self.stats.ticks.wrapping_add(1);
++        let dump = self.stats.ticks % 30 == 0
++            && std::fs::remove_file("/tmp/redox-screendump").is_ok();
++        let age = if self.rendered_once { 1 } else { 0 };
++        let gpu_fb = self.gpu.as_ref().map(|gpu| gpu.fb);
++        let mut fb = match &mut self.gpu {
++            Some(gpu) => self
++                .renderer
++                .bind(&mut gpu.dmabuf)
++                .with_context(|| "Failed to bind scanout buffer")?,
++            None => self
++                .renderer
++                .bind(&mut self.offscreen)
++                .with_context(|| "Failed to bind offscreen texture")?,
++        };
++        let render_start = Instant::now();
++        let cursor_mode = if hw_cursor { CursorMode::None } else { CursorMode::All };
++        let result = render::render_output(
++            None,
++            &mut self.renderer,
++            &mut fb,
++            &mut self.damage_tracker,
++            age,
++            &state.shell,
++            state.clock.now(),
++            &self.output,
++            cursor_mode,
++            &mut self.screen_filter_state,
++            &state.event_loop_handle,
++        );
++        match result {
++            Ok(RenderOutputResult { damage, states, .. }) => {
++                let rendered = render_start.elapsed();
++                let damage = damage.cloned();
++                if let Some(damage) = damage.as_ref().filter(|d| !d.is_empty()) {
++                    // Copy the bounding box of the damage back to the CPU.
++                    let (w, h) = (self.scanout.size.0 as i32, self.scanout.size.1 as i32);
++                    let full = Rectangle::<i32, BufferCoords>::from_size((w, h).into());
++                    let bbox = damage
++                        .iter()
++                        .map(|r| Rectangle::<i32, BufferCoords>::new((r.loc.x, r.loc.y).into(), (r.size.w, r.size.h).into()))
++                        .reduce(|a, b| a.merge(b))
++                        .and_then(|r| r.intersection(full))
++                        .unwrap_or(full);
++                    if let Some(gpu_fb) = gpu_fb.filter(|_| !bbox.is_empty()) {
++                        // Finish drawing before the flush shows the buffer.
++                        let finish_start = Instant::now();
++                        std::borrow::BorrowMut::<GlesRenderer>::borrow_mut(&mut self.renderer)
++                            .with_context(|gl| unsafe { gl.Finish() })
++                            .with_context(|| "Failed to finish frame")?;
++                        let finished = finish_start.elapsed();
++                        let flush_start = Instant::now();
++                        let clips: Vec<ClipRect> = damage
++                            .iter()
++                            .filter_map(|r| {
++                                Rectangle::<i32, BufferCoords>::new(
++                                    (r.loc.x, r.loc.y).into(),
++                                    (r.size.w, r.size.h).into(),
++                                )
++                                .intersection(full)
++                            })
++                            .map(|r| {
++                                ClipRect::new(
++                                    r.loc.x as u16,
++                                    r.loc.y as u16,
++                                    (r.loc.x + r.size.w) as u16,
++                                    (r.loc.y + r.size.h) as u16,
++                                )
++                            })
++                            .collect();
++                        if let Err(err) = self.scanout.drm.dirty_framebuffer(gpu_fb, &clips) {
++                            warn!(?err, "dirty_framebuffer failed");
++                        }
++                        self.stats.phases([rendered, finished, flush_start.elapsed()]);
++                        self.stats.frame(started.elapsed());
++                    } else if !bbox.is_empty() {
++                        let mapping = self
++                            .renderer
++                            .copy_framebuffer(&fb, bbox, Fourcc::Abgr8888)
++                            .with_context(|| "Failed to read back frame")?;
++                        let pixels = self
++                            .renderer
++                            .map_texture(&mapping)
++                            .with_context(|| "Failed to map frame")?;
++                        tracing::debug!(?bbox, "redox: present");
++                        self.scanout.present(bbox, pixels);
++                        tracing::debug!("redox: presented");
++                        self.stats.frame(started.elapsed());
++                    }
++                }
++                if dump {
++                    // The screen is a GPU buffer: read it back for the dump.
++                    if gpu_fb.is_some() {
++                        let (w, h) = (self.scanout.size.0 as i32, self.scanout.size.1 as i32);
++                        let full = Rectangle::<i32, BufferCoords>::from_size((w, h).into());
++                        let mapping = self
++                            .renderer
++                            .copy_framebuffer(&fb, full, Fourcc::Abgr8888)
++                            .with_context(|| "Failed to read back frame")?;
++                        let pixels = self
++                            .renderer
++                            .map_texture(&mapping)
++                            .with_context(|| "Failed to map frame")?;
++                        self.scanout.copy_in(full, pixels);
++                    }
++                    match self.scanout.dump("/tmp/screen.ppm", 4) {
++                        Ok(()) => info!("redox: wrote /tmp/screen.ppm"),
++                        Err(err) => warn!(?err, "redox: screen dump failed"),
++                    }
++                }
++                std::mem::drop(fb);
++                self.rendered_once = true;
++
++                tracing::trace!("redox: send frames");
++                state.send_frames(&self.output, None);
++                state.update_primary_output(&self.output, &states);
++                if damage.is_some() {
++                    let mut feedback = state
++                        .shell
++                        .read()
++                        .take_presentation_feedback(&self.output, &states);
++                    feedback.presented(
++                        state.clock.now(),
++                        Refresh::Fixed(Duration::from_secs_f64(
++                            1_000.0 / self.scanout.refresh_mhz as f64,
++                        )),
++                        0,
++                        wp_presentation_feedback::Kind::empty(),
++                    );
++                }
++            }
++            Err(err) => anyhow::bail!("Rendering failed: {}", err),
++        }
++        Ok(())
++    }
++
++    pub fn all_outputs(&self) -> Vec<Output> {
++        vec![self.output.clone()]
++    }
++
++    pub fn apply_config_for_outputs(&mut self, test_only: bool) -> Result<(), anyhow::Error> {
++        let (w, h) = (self.scanout.size.0 as i32, self.scanout.size.1 as i32);
++        let mut config = self
++            .output
++            .user_data()
++            .get::<RefCell<OutputConfig>>()
++            .unwrap()
++            .borrow_mut();
++        if config.mode.0 != (w, h) {
++            if !test_only {
++                config.mode = ((w, h), None);
++            }
++            Err(anyhow::anyhow!("Mode setting is not supported on Redox yet"))
++        } else {
++            Ok(())
++        }
++    }
++
++    pub fn update_screen_filter(&mut self, screen_filter: &ScreenFilter) -> Result<()> {
++        self.screen_filter_state.filter = screen_filter.clone();
++        Ok(())
++    }
++}
++
++/// A GL renderer on the display's own EGL device (virgl on virtio-gpu), unless
++/// `COSMIC_COMP_SOFTWARE` is set. Frames are read back into the dumb scanout
++/// buffer.
++fn hardware_renderer(scheme: Option<String>) -> Result<(GlowRenderer, Option<PathBuf>)> {
++    use smithay::backend::egl::{EGLContext, EGLDevice, EGLDisplay};
++    if std::env::var_os("COSMIC_COMP_SOFTWARE").is_some() {
++        anyhow::bail!("COSMIC_COMP_SOFTWARE is set");
++    }
++    let scheme = scheme.ok_or_else(|| anyhow!("display scheme unknown"))?;
++    let device = EGLDevice::enumerate()?
++        .filter(|device| !device.is_software())
++        .find(|device| {
++            device.drm_device_path().ok().is_some_and(|path| {
++                display_scheme(&path.to_string_lossy()) == Some(scheme.as_str())
++            })
++        })
++        .ok_or_else(|| anyhow!("no EGL device for {scheme}"))?;
++    let path = device.render_device_path().ok();
++    let display = unsafe { EGLDisplay::new(device)? };
++    let context = EGLContext::new(&display)?;
++    let renderer = unsafe { GlowRenderer::new(context)? };
++    info!("Redox: hardware rendering on {:?}", path);
++    Ok((renderer, path))
++}
++
++/// Let clients render on the GPU too: advertise linux-dmabuf with the render
++/// device as main device (Mesa maps its device number back to the node through
++/// libdrm) and wl_drm with the node path, like the winit backend does.
++fn init_client_gpu(dh: &DisplayHandle, state: &mut State, node: PathBuf) -> Result<()> {
++    use smithay::{backend::renderer::ImportDma, wayland::dmabuf::DmabufFeedbackBuilder};
++    use std::os::unix::fs::MetadataExt;
++    let dev = std::fs::metadata(&node)
++        .with_context(|| format!("Failed to stat {}", node.display()))?
++        .rdev();
++    if dev == 0 {
++        anyhow::bail!("{} has no device number", node.display());
++    }
++    let formats = state.backend.redox().renderer.dmabuf_formats();
++    let feedback = DmabufFeedbackBuilder::new(dev, formats.clone())
++        .build()
++        .context("Failed to build dmabuf feedback")?;
++    let dmabuf_global = state
++        .common
++        .dmabuf_state
++        .create_global_with_default_feedback::<State>(dh, &feedback);
++    state
++        .common
++        .wl_drm_state
++        .create_global::<State>(dh, node.clone(), formats, &dmabuf_global);
++    info!("Redox: clients can render on {} (dev {:#x})", node.display(), dev);
++    Ok(())
++}
++
++pub fn init_backend(
++    dh: &DisplayHandle,
++    event_loop: &mut EventLoop<State>,
++    state: &mut State,
++) -> Result<()> {
++    let consumer = std::rc::Rc::new(Consumer::open().context("Failed to open inputd consumer")?);
++    let drm = RedoxDrm(consumer.open_display().context("Failed to open display")?);
++    let scheme = drm.scheme();
++    info!("Redox: display scheme {scheme:?}");
++    let scanout = Scanout::new(drm)?;
++    activate_vt(&consumer);
++    let (w, h) = (scanout.size.0 as i32, scanout.size.1 as i32);
++
++    // llvmpipe reads LP_NUM_THREADS when the screen is created. Give our own
++    // renderer rasterizer threads (COSMIC_COMP_LP_NUM_THREADS), but keep the
++    // session value for the clients we spawn: llvmpipe's worker threads still
++    // hang inside Wayland clients on Redox.
++    let client_lp_threads = std::env::var_os("LP_NUM_THREADS");
++    if let Some(threads) = std::env::var_os("COSMIC_COMP_LP_NUM_THREADS") {
++        // SAFETY: set during backend init, before any client is spawned and
++        // before any other thread renders.
++        unsafe { std::env::set_var("LP_NUM_THREADS", threads) };
++    }
++    let mut render_node = None;
++    let renderer = match hardware_renderer(scheme) {
++        Ok((renderer, node)) => {
++            render_node = node;
++            Ok(renderer)
++        }
++        Err(err) => {
++            info!("Redox: no hardware EGL device ({err:#}), using software rendering");
++            super::kms::software_renderer()
++        }
++    };
++    let hardware = render_node.is_some();
++    // SAFETY: as above.
++    unsafe {
++        match &client_lp_threads {
++            Some(threads) => std::env::set_var("LP_NUM_THREADS", threads),
++            None => std::env::remove_var("LP_NUM_THREADS"),
++        }
++    }
++    let mut renderer = renderer.context("Failed to create EGL renderer")?;
++    init_shaders(std::borrow::BorrowMut::<GlesRenderer>::borrow_mut(&mut renderer))
++        .context("Failed to initialize renderer")?;
++    let offscreen: GlesTexture =
++        Offscreen::<GlesTexture>::create_buffer(&mut renderer, Fourcc::Abgr8888, Size::from((w, h)))
++            .context("Failed to create offscreen texture")?;
++    // Scan out what the GPU renders directly, unless COSMIC_COMP_READBACK is
++    // set or it isn't possible: then frames are copied into the dumb buffer.
++    let gpu = if hardware && std::env::var_os("COSMIC_COMP_READBACK").is_none() {
++        match scanout.gpu_scanout(&mut renderer) {
++            Ok(gpu) => {
++                info!("Redox: scanning out GPU buffers directly");
++                Some(gpu)
++            }
++            Err(err) => {
++                warn!("Redox: direct GPU scanout unavailable ({err:#}), copying frames");
++                None
++            }
++        }
++    } else {
++        None
++    };
++
++    let name = "Redox-0".to_string();
++    let props = PhysicalProperties {
++        size: (0, 0).into(),
++        subpixel: Subpixel::Unknown,
++        make: "Redox".to_string(),
++        model: name.clone(),
++        serial_number: "Unknown".to_string(),
++    };
++    let mode = Mode {
++        size: (w, h).into(),
++        refresh: scanout.refresh_mhz as i32,
++    };
++    let output = Output::new(name, props);
++    output.add_mode(mode);
++    output.set_preferred(mode);
++    output.change_current_state(
++        Some(mode),
++        Some(Transform::Normal),
++        Some(Scale::Integer(1)),
++        Some((0, 0).into()),
++    );
++    output.user_data().insert_if_missing(|| {
++        RefCell::new(OutputConfig {
++            mode: ((w, h), None),
++            transform: TransformDef::Normal,
++            ..Default::default()
++        })
++    });
++
++    // Render loop: the damage tracker makes idle frames cheap.
++    let frame = Duration::from_secs_f64(1000.0 / mode.refresh as f64);
++    event_loop
++        .handle()
++        .insert_source(Timer::from_duration(frame), move |_, _, state| {
++            // Pace from the start of this frame, not its end: a slow render
++            // must not add a whole refresh interval on top of itself.
++            let started = Instant::now();
++            if let Err(err) = state.backend.redox().render_output(&mut state.common) {
++                error!(?err, "Failed to render frame.");
++            }
++            profiling::finish_frame!();
++            // Leave at least 2 ms so input and client requests get handled.
++            TimeoutAction::ToInstant(
++                (started + frame).max(Instant::now() + Duration::from_millis(2)),
++            )
++        })
++        .map_err(|_| anyhow!("Failed to init Redox render timer"))?;
++
++    // Input
++    let input_file = consumer.0.try_clone().context("Failed to clone inputd handle")?;
++    let consumer_input = consumer.clone();
++    let mut translator = InputTranslator::default();
++    event_loop
++        .handle()
++        .insert_source(
++            Generic::new(input_file, Interest::READ, CalloopMode::Level),
++            move |_, _, state| {
++                let mut buf = [OrbEvent::default(); 64];
++                loop {
++                    match consumer_input.read_events(&mut buf) {
++                        Ok(Some(0)) => break,
++                        Ok(Some(n)) => {
++                            for ev in &buf[..n] {
++                                translator.translate(*ev, |event| state.process_input_event(event));
++                            }
++                            // Move the hardware cursor now, not at the next frame
++                            state.backend.redox().update_hw_cursor(&state.common);
++                        }
++                        Ok(None) => {
++                            info!("inputd: VT handoff");
++                            break;
++                        }
++                        Err(err) => {
++                            error!(?err, "Failed to read input events");
++                            break;
++                        }
++                    }
++                }
++                Ok(PostAction::Continue)
++            },
++        )
++        .map_err(|_| anyhow!("Failed to init Redox input source"))?;
++
++    // The seat is created after the backend is initialized; announce our
++    // input device once the event loop is running.
++    event_loop.handle().insert_idle(|state| {
++        state.process_input_event::<RedoxInput>(InputEvent::DeviceAdded {
++            device: RedoxVirtualDevice,
++        });
++    });
++
++    // Hardware cursor plane; COSMIC_COMP_SW_CURSOR=1 draws it in frames instead
++    let hw_cursor = if std::env::var_os("COSMIC_COMP_SW_CURSOR").is_some() {
++        None
++    } else {
++        match scanout.drm.create_dumb_buffer(
++            (HW_CURSOR_SIZE, HW_CURSOR_SIZE),
++            DrmFourcc::Argb8888,
++            32,
++        ) {
++            Ok(buffer) => Some(HwCursor { buffer, image: None, pos: None }),
++            Err(err) => {
++                warn!(?err, "redox: no hardware cursor buffer");
++                None
++            }
++        }
++    };
++
++    state.backend = BackendData::Redox(RedoxState {
++        renderer,
++        scanout,
++        gpu,
++        offscreen,
++        rendered_once: false,
++        stats: FrameStats::default(),
++        output: output.clone(),
++        damage_tracker: OutputDamageTracker::from_output(&output),
++        screen_filter_state: ScreenFilterStorage::default(),
++        consumer,
++        hw_cursor,
++    });
++
++    state
++        .common
++        .output_configuration_state
++        .add_heads(std::iter::once(&output));
++    {
++        state.common.add_output(&output);
++        if let Err(err) = state.common.config.read_outputs(
++            &mut state.common.output_configuration_state,
++            &mut state.backend,
++            &state.common.shell,
++            &state.common.event_loop_handle,
++            &mut state.common.workspace_state.update(),
++            &state.common.xdg_activation_state,
++            state.common.startup_done.clone(),
++            &state.common.clock,
++        ) {
++            error!("Unrecoverable output config error: {}", err);
++        }
++        state.common.refresh();
++    }
++    // There is no Xwayland on Redox; finish startup directly (this is what
++    // launch_xwayland does when Xwayland fails): spawns the session command.
++    if let Some(node) = render_node.filter(|_| std::env::var_os("COSMIC_COMP_NO_CLIENT_GPU").is_none()) {
++        if let Err(err) = init_client_gpu(dh, state, node) {
++            warn!("Redox: clients stay on software rendering ({err:#})");
++        }
++    }
++    state.notify_ready();
++
++    Ok(())
++}
++
++// ---------------------------------------------------------------------------
++// Input: orbclient events -> smithay input events
++// ---------------------------------------------------------------------------
++
++#[derive(Debug)]
++pub struct RedoxInput;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub struct RedoxVirtualDevice;
++
++impl Device for RedoxVirtualDevice {
++    fn id(&self) -> String {
++        "redox-inputd".into()
++    }
++    fn name(&self) -> String {
++        "Redox inputd".into()
++    }
++    fn has_capability(&self, capability: DeviceCapability) -> bool {
++        matches!(capability, DeviceCapability::Keyboard | DeviceCapability::Pointer)
++    }
++    fn usb_id(&self) -> Option<(u32, u32)> {
++        None
++    }
++    fn syspath(&self) -> Option<PathBuf> {
++        None
++    }
++}
++
++fn now_us() -> u64 {
++    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
++    START.get_or_init(Instant::now).elapsed().as_micros() as u64
++}
++
++macro_rules! redox_event {
++    ($t:ident) => {
++        impl Event<RedoxInput> for $t {
++            fn time(&self) -> u64 {
++                self.time
++            }
++            fn device(&self) -> RedoxVirtualDevice {
++                RedoxVirtualDevice
++            }
++        }
++    };
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct RedoxKeyEvent {
++    time: u64,
++    /// evdev keycode
++    key: u32,
++    pressed: bool,
++    count: u32,
++}
++redox_event!(RedoxKeyEvent);
++impl KeyboardKeyEvent<RedoxInput> for RedoxKeyEvent {
++    fn key_code(&self) -> Keycode {
++        (self.key + 8).into()
++    }
++    fn state(&self) -> KeyState {
++        if self.pressed { KeyState::Pressed } else { KeyState::Released }
++    }
++    fn count(&self) -> u32 {
++        self.count
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct RedoxAbsMotion {
++    time: u64,
++    /// 0..65536
++    x: f64,
++    y: f64,
++}
++redox_event!(RedoxAbsMotion);
++impl PointerMotionAbsoluteEvent<RedoxInput> for RedoxAbsMotion {}
++impl AbsolutePositionEvent<RedoxInput> for RedoxAbsMotion {
++    fn x(&self) -> f64 {
++        self.x
++    }
++    fn y(&self) -> f64 {
++        self.y
++    }
++    fn x_transformed(&self, width: i32) -> f64 {
++        self.x * width as f64 / 65536.0
++    }
++    fn y_transformed(&self, height: i32) -> f64 {
++        self.y * height as f64 / 65536.0
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct RedoxRelMotion {
++    time: u64,
++    dx: f64,
++    dy: f64,
++}
++redox_event!(RedoxRelMotion);
++impl PointerMotionEvent<RedoxInput> for RedoxRelMotion {
++    fn delta_x(&self) -> f64 {
++        self.dx
++    }
++    fn delta_y(&self) -> f64 {
++        self.dy
++    }
++    fn delta_x_unaccel(&self) -> f64 {
++        self.dx
++    }
++    fn delta_y_unaccel(&self) -> f64 {
++        self.dy
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct RedoxButton {
++    time: u64,
++    code: u32,
++    pressed: bool,
++}
++redox_event!(RedoxButton);
++impl PointerButtonEvent<RedoxInput> for RedoxButton {
++    fn button_code(&self) -> u32 {
++        self.code
++    }
++    fn state(&self) -> ButtonState {
++        if self.pressed { ButtonState::Pressed } else { ButtonState::Released }
++    }
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct RedoxScroll {
++    time: u64,
++    /// Lines; orbclient: positive y scrolls up, positive x scrolls right
++    x: i32,
++    y: i32,
++}
++redox_event!(RedoxScroll);
++impl PointerAxisEvent<RedoxInput> for RedoxScroll {
++    fn amount(&self, axis: Axis) -> Option<f64> {
++        match axis {
++            Axis::Horizontal if self.x != 0 => Some(self.x as f64 * 15.0),
++            Axis::Vertical if self.y != 0 => Some(-self.y as f64 * 15.0),
++            _ => None,
++        }
++    }
++    fn amount_v120(&self, axis: Axis) -> Option<f64> {
++        match axis {
++            Axis::Horizontal if self.x != 0 => Some(self.x as f64 * 120.0),
++            Axis::Vertical if self.y != 0 => Some(-self.y as f64 * 120.0),
++            _ => None,
++        }
++    }
++    fn source(&self) -> AxisSource {
++        AxisSource::Wheel
++    }
++    fn relative_direction(&self, _axis: Axis) -> AxisRelativeDirection {
++        AxisRelativeDirection::Identical
++    }
++}
++
++impl InputBackend for RedoxInput {
++    type Device = RedoxVirtualDevice;
++    type KeyboardKeyEvent = RedoxKeyEvent;
++    type PointerAxisEvent = RedoxScroll;
++    type PointerButtonEvent = RedoxButton;
++    type PointerMotionEvent = RedoxRelMotion;
++    type PointerMotionAbsoluteEvent = RedoxAbsMotion;
++    type GestureSwipeBeginEvent = UnusedEvent;
++    type GestureSwipeUpdateEvent = UnusedEvent;
++    type GestureSwipeEndEvent = UnusedEvent;
++    type GesturePinchBeginEvent = UnusedEvent;
++    type GesturePinchUpdateEvent = UnusedEvent;
++    type GesturePinchEndEvent = UnusedEvent;
++    type GestureHoldBeginEvent = UnusedEvent;
++    type GestureHoldEndEvent = UnusedEvent;
++    type TouchDownEvent = UnusedEvent;
++    type TouchUpEvent = UnusedEvent;
++    type TouchMotionEvent = UnusedEvent;
++    type TouchCancelEvent = UnusedEvent;
++    type TouchFrameEvent = UnusedEvent;
++    type TabletToolAxisEvent = UnusedEvent;
++    type TabletToolProximityEvent = UnusedEvent;
++    type TabletToolTipEvent = UnusedEvent;
++    type TabletToolButtonEvent = UnusedEvent;
++    type SwitchToggleEvent = UnusedEvent;
++    type SpecialEvent = UnusedEvent;
++}
++
++/// orbclient scancode (PS/2 set 1 based, extended keys folded) -> evdev keycode
++fn orb_scancode_to_evdev(sc: u8) -> Option<u32> {
++    Some(match sc {
++        // Extended (E0) navigation keys share set-1 codes with the keypad
++        0x47 => 102, // HOME
++        0x48 => 103, // UP
++        0x49 => 104, // PAGEUP
++        0x4B => 105, // LEFT
++        0x4D => 106, // RIGHT
++        0x4F => 107, // END
++        0x50 => 108, // DOWN
++        0x51 => 109, // PAGEDOWN
++        0x52 => 110, // INSERT
++        0x53 => 111, // DELETE
++        0x37 => 99,  // PRINT SCREEN (keypad * is 0x7d below)
++        0x5B => 125, // LEFTMETA
++        0x5C => 126, // RIGHTMETA
++        0x5D => 127, // COMPOSE (menu)
++        0x5E => 116, // POWER
++        0x5F => 142, // SLEEP
++        0x64 => 100, // RIGHTALT / AltGr
++        // orbclient keypad block
++        0x70 => 82, // KP0
++        0x71 => 79, // KP1
++        0x72 => 80, // KP2
++        0x73 => 81, // KP3
++        0x74 => 75, // KP4
++        0x75 => 76, // KP5
++        0x76 => 77, // KP6
++        0x77 => 71, // KP7
++        0x78 => 72, // KP8
++        0x79 => 73, // KP9
++        0x7a => 83, // KPDOT
++        0x7b => 74, // KPMINUS
++        0x7c => 78, // KPPLUS
++        0x7d => 55, // KPASTERISK
++        0x7e => 98, // KPSLASH
++        0x7f => 96, // KPENTER
++        // Main block: set-1 scancodes equal evdev keycodes
++        0x01..=0x58 => sc as u32,
++        _ => return None,
++    })
++}
++
++#[derive(Debug, Default)]
++struct InputTranslator {
++    buttons: [bool; 3],
++    pressed_keys: u32,
++}
++
++static LAST_TIME: AtomicU64 = AtomicU64::new(0);
++
++impl InputTranslator {
++    fn translate(&mut self, ev: OrbEvent, mut emit: impl FnMut(InputEvent<RedoxInput>)) {
++        let time = now_us().max(LAST_TIME.fetch_add(1, Ordering::Relaxed) + 1);
++        LAST_TIME.store(time, Ordering::Relaxed);
++        let (code, a, b) = (ev.code, ev.a, ev.b);
++        match code {
++            EVENT_KEY => {
++                let scancode = (b & 0xff) as u8;
++                let pressed = b & (1 << 8) != 0;
++                let Some(key) = orb_scancode_to_evdev(scancode) else {
++                    return;
++                };
++                if pressed {
++                    self.pressed_keys += 1;
++                } else {
++                    self.pressed_keys = self.pressed_keys.saturating_sub(1);
++                }
++                emit(InputEvent::Keyboard {
++                    event: RedoxKeyEvent {
++                        time,
++                        key,
++                        pressed,
++                        count: self.pressed_keys,
++                    },
++                });
++            }
++            EVENT_MOUSE => emit(InputEvent::PointerMotionAbsolute {
++                event: RedoxAbsMotion {
++                    time,
++                    x: a as f64,
++                    y: b as f64,
++                },
++            }),
++            EVENT_MOUSE_RELATIVE => emit(InputEvent::PointerMotion {
++                event: RedoxRelMotion {
++                    time,
++                    dx: a as f64,
++                    dy: b as f64,
++                },
++            }),
++            EVENT_BUTTON => {
++                // orbclient sends the full button state; emit the changes.
++                let now = [a & 1 != 0, a & 4 != 0, a & 2 != 0];
++                // evdev BTN_LEFT, BTN_RIGHT, BTN_MIDDLE
++                const CODES: [u32; 3] = [0x110, 0x111, 0x112];
++                for i in 0..3 {
++                    if now[i] != self.buttons[i] {
++                        self.buttons[i] = now[i];
++                        emit(InputEvent::PointerButton {
++                            event: RedoxButton {
++                                time,
++                                code: CODES[i],
++                                pressed: now[i],
++                            },
++                        });
++                    }
++                }
++            }
++            EVENT_SCROLL => emit(InputEvent::PointerAxis {
++                event: RedoxScroll {
++                    time,
++                    x: a as i32,
++                    y: b as i32,
++                },
++            }),
++            _ => {}
++        }
++    }
++}
+diff --git a/src/backend/render/cursor.rs b/src/backend/render/cursor.rs
+index 76426c5..ec7903b 100644
+--- a/src/backend/render/cursor.rs
++++ b/src/backend/render/cursor.rs
+@@ -207,6 +207,11 @@ impl CursorStateInner {
+         self.current_cursor = None;
+     }
+ 
++    /// The shape set with `set_shape`, if any (it overrides the client's)
++    pub fn current_cursor(&self) -> Option<CursorIcon> {
++        self.current_cursor
++    }
++
+     pub fn get_named_cursor(&mut self, shape: CursorIcon) -> &Cursor {
+         self.cursors
+             .entry(shape)
+diff --git a/src/logger/mod.rs b/src/logger/mod.rs
+index 3e5347d..5f427ef 100644
+--- a/src/logger/mod.rs
++++ b/src/logger/mod.rs
+@@ -14,6 +14,8 @@ pub fn init_logger() -> Result<()> {
+     } else {
+         "warn"
+     };
++    // An explicit RUST_LOG wins over the built-in per-crate levels.
++    let explicit = std::env::var("RUST_LOG").is_ok();
+     let filter = EnvFilter::try_from_default_env()
+         .unwrap_or_else(|_| {
+             EnvFilter::new(if cfg!(debug_assertions) {
+@@ -21,11 +23,16 @@ pub fn init_logger() -> Result<()> {
+             } else {
+                 "warn"
+             })
+-        })
++        });
++    let filter = if explicit {
++        filter
++    } else {
++        filter
+         .add_directive(Directive::from_str("cosmic_text=error").unwrap())
+         .add_directive(Directive::from_str("calloop=error").unwrap())
+         .add_directive(Directive::from_str(&format!("smithay={level}")).unwrap())
+-        .add_directive(Directive::from_str(&format!("cosmic_comp={level}")).unwrap());
++        .add_directive(Directive::from_str(&format!("cosmic_comp={level}")).unwrap())
++    };
+ 
+     let fmt_layer = fmt::layer().compact();
+ 
+diff --git a/src/state.rs b/src/state.rs
+index b10c4d8..a92b072 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -5,6 +5,7 @@ use crate::{
+         kms::{KmsGuard, KmsState},
+         render::{GlMultiError, RendererRef},
+         winit::WinitState,
++
+         x11::X11State,
+     },
+     config::{CompOutputConfig, Config, ScreenFilter},
+@@ -302,6 +303,8 @@ pub struct Common {
+ pub enum BackendData {
+     X11(X11State),
+     Winit(WinitState),
++    #[cfg(target_os = "redox")]
++    Redox(crate::backend::redox::RedoxState),
+     Kms(KmsState),
+     // TODO
+     // Wayland(WaylandState),
+@@ -311,6 +314,8 @@ pub enum BackendData {
+ pub enum LockedBackend<'a> {
+     X11(&'a mut X11State),
+     Winit(&'a mut WinitState),
++    #[cfg(target_os = "redox")]
++    Redox(&'a mut crate::backend::redox::RedoxState),
+     Kms(KmsGuard<'a>),
+ }
+ 
+@@ -355,8 +360,19 @@ impl BackendData {
+         }
+     }
+ 
++    #[cfg(target_os = "redox")]
++    pub fn redox(&mut self) -> &mut crate::backend::redox::RedoxState {
++        match self {
++            BackendData::Redox(state) => state,
++            _ => unreachable!("Called redox in non redox backend"),
++        }
++    }
++
+     pub fn schedule_render(&mut self, output: &Output) {
+         match self {
++            // Redox renders on a timer; the damage tracker skips idle frames.
++            #[cfg(target_os = "redox")]
++            BackendData::Redox(_) => {}
+             BackendData::Winit(_) => {} // We cannot do this on the winit backend.
+             // Winit has a very strict render-loop and skipping frames breaks atleast the wayland winit-backend.
+             // Swapping with damage (which should be empty on these frames) is likely good enough anyway.
+@@ -379,6 +395,18 @@ impl BackendData {
+             BackendData::Winit(state) => {
+                 state.backend.renderer().import_dmabuf(&dmabuf, None)?;
+             }
++            #[cfg(target_os = "redox")]
++            BackendData::Redox(state) => {
++                let result = state.renderer.import_dmabuf(&dmabuf, None);
++                tracing::info!(
++                    size = ?smithay::backend::allocator::Buffer::size(&dmabuf),
++                    format = ?smithay::backend::allocator::Buffer::format(&dmabuf),
++                    ok = result.is_ok(),
++                    err = ?result.as_ref().err(),
++                    "redox: client dmabuf import"
++                );
++                result?;
++            }
+             BackendData::X11(state) => {
+                 state.renderer.import_dmabuf(&dmabuf, None)?;
+             }
+@@ -414,6 +442,8 @@ impl BackendData {
+                 }
+             }
+             BackendData::Winit(winit) => Ok(RendererRef::Glow(winit.backend.renderer())),
++            #[cfg(target_os = "redox")]
++            BackendData::Redox(redox) => Ok(RendererRef::Glow(&mut redox.renderer)),
+             BackendData::X11(x11) => Ok(RendererRef::Glow(&mut x11.renderer)),
+             _ => unreachable!("No backend set when getting offscreen renderer"),
+         }
+@@ -423,6 +453,8 @@ impl BackendData {
+         match self {
+             BackendData::Kms(state) => state.update_screen_filter(screen_filter),
+             BackendData::Winit(state) => state.update_screen_filter(screen_filter),
++            #[cfg(target_os = "redox")]
++            BackendData::Redox(state) => state.update_screen_filter(screen_filter),
+             BackendData::X11(state) => state.update_screen_filter(screen_filter),
+             _ => unreachable!("No backend set when setting screen filters"),
+         }
+@@ -433,6 +465,8 @@ impl BackendData {
+             BackendData::Kms(state) => LockedBackend::Kms(state.lock_devices()),
+             BackendData::X11(state) => LockedBackend::X11(state),
+             BackendData::Winit(state) => LockedBackend::Winit(state),
++            #[cfg(target_os = "redox")]
++            BackendData::Redox(state) => LockedBackend::Redox(state),
+             _ => unreachable!("Tried to lock unset backend"),
+         }
+     }
+@@ -444,6 +478,8 @@ impl LockedBackend<'_> {
+             LockedBackend::Kms(state) => state.all_outputs(),
+             LockedBackend::X11(state) => state.all_outputs(),
+             LockedBackend::Winit(state) => state.all_outputs(),
++            #[cfg(target_os = "redox")]
++            LockedBackend::Redox(state) => state.all_outputs(),
+         }
+     }
+ 
+@@ -530,6 +566,8 @@ impl LockedBackend<'_> {
+                 clock,
+             ),
+             LockedBackend::Winit(state) => state.apply_config_for_outputs(test_only),
++            #[cfg(target_os = "redox")]
++            LockedBackend::Redox(state) => state.apply_config_for_outputs(test_only),
+             LockedBackend::X11(state) => state.apply_config_for_outputs(test_only),
+         }?;
+ 
+@@ -574,6 +612,8 @@ impl LockedBackend<'_> {
+         for output in active_outputs {
+             match self {
+                 LockedBackend::Winit(_) => {} // We cannot do this on the winit backend.
++                #[cfg(target_os = "redox")]
++                LockedBackend::Redox(_) => {}
+                 // Winit has a very strict render-loop and skipping frames breaks atleast the wayland winit-backend.
+                 // Swapping with damage (which should be empty on these frames) is likely good enough anyway.
+                 LockedBackend::X11(state) => state.schedule_render(&output),
+diff --git a/src/wayland/handlers/compositor.rs b/src/wayland/handlers/compositor.rs
+index 4083bf4..9793c84 100644
+--- a/src/wayland/handlers/compositor.rs
++++ b/src/wayland/handlers/compositor.rs
+@@ -260,6 +260,30 @@ impl CompositorHandler for State {
+     }
+ 
+     fn commit(&mut self, surface: &WlSurface) {
++        // Log the kind of the first buffers each surface attaches (shm vs dmabuf)
++        #[cfg(target_os = "redox")]
++        {
++            use smithay::wayland::compositor::{with_states, BufferAssignment, SurfaceAttributes};
++            use std::sync::atomic::{AtomicUsize, Ordering};
++            struct LoggedBuffers(AtomicUsize);
++            with_states(surface, |states| {
++                states
++                    .data_map
++                    .insert_if_missing_threadsafe(|| LoggedBuffers(AtomicUsize::new(0)));
++                let logged = &states.data_map.get::<LoggedBuffers>().unwrap().0;
++                let mut guard = states.cached_state.get::<SurfaceAttributes>();
++                if let Some(BufferAssignment::NewBuffer(buffer)) = guard.current().buffer.as_ref() {
++                    if logged.fetch_add(1, Ordering::Relaxed) < 3 {
++                        tracing::info!(
++                            surface = ?surface.id(),
++                            kind = ?smithay::backend::renderer::buffer_type(buffer),
++                            size = ?smithay::backend::renderer::buffer_dimensions(buffer),
++                            "redox: commit buffer"
++                        );
++                    }
++                }
++            });
++        }
+         // first load the buffer for various smithay helper functions (which also initializes the RendererSurfaceState)
+         on_commit_buffer_handler::<Self>(surface);
+ 
+diff --git a/src/wayland/handlers/xdg_shell/mod.rs b/src/wayland/handlers/xdg_shell/mod.rs
+index 0826db7..e1dd81d 100644
+--- a/src/wayland/handlers/xdg_shell/mod.rs
++++ b/src/wayland/handlers/xdg_shell/mod.rs
+@@ -176,6 +176,17 @@ impl XdgShellHandler for State {
+ 
+     fn move_request(&mut self, surface: ToplevelSurface, seat: WlSeat, serial: Serial) {
+         let seat = Seat::from_resource(&seat).unwrap();
++        #[cfg(target_os = "redox")]
++        {
++            let pointer = seat.get_pointer().unwrap();
++            tracing::info!(
++                ?serial,
++                has_grab = pointer.has_grab(serial),
++                grabbed = pointer.is_grabbed(),
++                start = ?pointer.grab_start_data().map(|d| (d.button, d.location)),
++                "redox: xdg move request"
++            );
++        }
+         let mut shell = self.common.shell.write();
+         if let Some((grab, focus)) = shell.move_request(
+             surface.wl_surface(),

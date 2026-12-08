@@ -1,0 +1,13 @@
+diff --git a/src/gallium/auxiliary/util/u_screen.c b/src/gallium/auxiliary/util/u_screen.c
+index df9a7c0ab..c220220fa 100644
+--- a/src/gallium/auxiliary/util/u_screen.c
++++ b/src/gallium/auxiliary/util/u_screen.c
+@@ -440,7 +440,7 @@ u_pipe_screen_get_param_defaults(struct pipe_screen *pscreen,
+       return 0;
+ 
+    case PIPE_CAP_DMABUF:
+-#if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_MANAGARM)
++#if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_MANAGARM || DETECT_OS_REDOX)
+       fd = pscreen->get_screen_fd(pscreen);
+       if (fd != -1 && (drmGetCap(fd, DRM_CAP_PRIME, &cap) == 0))
+          return cap;

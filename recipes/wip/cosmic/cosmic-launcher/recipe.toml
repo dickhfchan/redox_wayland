@@ -1,0 +1,77 @@
+# COSMIC launcher (Super key search); talks to pop-launcher over pipes.
+# Pinned to the cosmic-applets era (the Redox libcosmic fork is older than main).
+[source]
+git = "https://github.com/pop-os/cosmic-launcher"
+rev = "7c5140f0a25fb5226c11ffdc30535652bd5b0dd6"
+
+[build]
+template = "custom"
+dependencies = [
+    "gettext",
+    "libwayland",
+    "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+# Same URL form as the other COSMIC recipes, for the [patch] below
+sed -i 's|https://github.com/pop-os/libcosmic/"|https://github.com/pop-os/libcosmic"|' ./src/Cargo.toml
+# Git dependencies without a lock entry here: pin them. pop-launcher is the
+# revision the pop-launcher recipe installs (same IPC protocol).
+python3 - ./src/Cargo.toml <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+for a, b in [
+    ('pop-launcher = { git = "https://github.com/pop-os/launcher/" }',
+     'pop-launcher = { git = "https://github.com/pop-os/launcher/", rev = "5b868510716673b31a650488401489898352e2d9" }'),
+    ('pop-launcher-service = { git = "https://github.com/pop-os/launcher/" }',
+     'pop-launcher-service = { git = "https://github.com/pop-os/launcher/", rev = "5b868510716673b31a650488401489898352e2d9" }'),
+    ('switcheroo-control = { git = "https://github.com/pop-os/dbus-settings-bindings" }',
+     'switcheroo-control = { git = "https://github.com/pop-os/dbus-settings-bindings", rev = "87c3c35666b926a24a1e8045fd70be2db1145e34" }'),
+]:
+    assert s.count(a) == 1, a
+    s = s.replace(a, b)
+open(p, 'w').write(s)
+PY
+cat >> ./src/Cargo.toml <<'PATCH'
+
+[patch.'https://github.com/pop-os/libcosmic']
+libcosmic = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+cosmic-config = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+
+[patch.'https://github.com/pop-os/winit']
+winit = { git = "https://github.com/jackpot51/winit", branch = "redox-wayland-pop" }
+
+[patch.crates-io]
+rustix = { git = "https://github.com/bytecodealliance/rustix.git" }
+zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+wayland-backend = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-client = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-cursor = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-egl = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-misc = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-wlr = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-server = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+PATCH
+# Seed the lockfile with a known-good crate set for the Redox libcosmic fork
+cp -v "${COOKBOOK_RECIPE}/redox-Cargo.lock" ./src/Cargo.lock
+. "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
+redox_wgpu ./src/Cargo.toml 8c5f2d3
+cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+COOKBOOK_SOURCE="${PWD}/src"
+cookbook_cargo --features wgpu
+
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications"
+cp -v src/data/*.desktop "${COOKBOOK_STAGE}/usr/share/applications/" 2>/dev/null || true
+"""
+
+[package]
+dependencies = [
+    "libwayland",
+    "libxkbcommon",
+    "mesa",
+    "pop-launcher",
+]

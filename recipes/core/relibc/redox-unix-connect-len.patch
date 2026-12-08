@@ -1,0 +1,26 @@
+diff -ru a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+--- a/src/platform/redox/socket.rs	2026-12-07 20:13:48
++++ b/src/platform/redox/socket.rs	2026-12-07 20:13:49
+@@ -660,8 +660,20 @@
+                 let path_bytes = address_raw
+                     .get(mem::offset_of!(sockaddr_un, sun_path)..)
+                     .ok_or(Errno(EINVAL))?;
+-                let path_cstr =
+-                    CStr::from_chars_until_nul(path_bytes).map_err(|_| Errno(EINVAL))?;
++                // Like bind (and Linux): the path ends at the first NUL or at the end
++                // of the address. libdbus passes offsetof(sun_path) + strlen(path),
++                // without the terminator.
++                let path_len = path_bytes
++                    .iter()
++                    .position(|c| *c == 0)
++                    .unwrap_or(path_bytes.len());
++                let mut path_buf = [0u8; 256];
++                if path_len >= path_buf.len() {
++                    return Err(Errno(EINVAL));
++                }
++                path_buf[..path_len].copy_from_slice(&path_bytes[..path_len]);
++                let path_cstr = CStr::from_chars_until_nul(&path_buf[..=path_len])
++                    .map_err(|_| Errno(EINVAL))?;
+ 
+                 let socket_file_fd = Sys::open(path_cstr, fcntl::O_RDWR, 0)?;
+                 let socket_file_fd = FdGuard::new(socket_file_fd as usize);

@@ -1,0 +1,30 @@
+diff -ru a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+--- a/redox-rt/src/proc.rs	2026-12-07 19:33:05
++++ b/redox-rt/src/proc.rs	2026-12-07 19:33:05
+@@ -515,11 +515,21 @@
+ 
+         {
+             let filetable_fd = thread_fd.dup_into_upper(b"filetable-binary")?;
+-            let _ = filetable_fd.call_wo(
+-                fds_to_close_bytes,
+-                CallFlags::empty(),
+-                &[syscall::FileTableVerb::Close as u64],
+-            );
++            let close = [syscall::FileTableVerb::Close as u64];
++            if filetable_fd
++                .call_wo(fds_to_close_bytes, CallFlags::empty(), &close)
++                .is_err()
++            {
++                // The kernel closes all of the fds or none: a single one that is not
++                // open (e.g. one another thread was opening or closing when this
++                // process forked, so relibc's table and the kernel's disagree) fails
++                // the whole batch, which would leave every other CLOEXEC fd open in
++                // the new program (e.g. the write end of Rust's spawn status pipe,
++                // so spawn() blocks until the child exits). Close them one by one.
++                for fd in &fds_to_close {
++                    let _ = filetable_fd.call_wo(&fd.to_ne_bytes(), CallFlags::empty(), &close);
++                }
++            }
+         }
+         {
+             let mut guard = crate::current_filetable().inner.lock();

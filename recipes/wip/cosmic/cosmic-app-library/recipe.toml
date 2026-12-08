@@ -13,5 +13,25 @@ dependencies = [
 script = """
 DYNAMIC_INIT
 export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
-cookbook_cargo --no-default-features
+# No D-Bus on Redox: run standalone (open at once, exit on close)
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-standalone.patch"
+# Render on the GPU with wgpu (see ../redox-wgpu/redox-wgpu.sh)
+. "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
+redox_wgpu ./src/Cargo.toml 8c5f2d3
+cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+COOKBOOK_SOURCE="${PWD}/src"
+cookbook_cargo --no-default-features --features wgpu
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications"
+cp -v "${COOKBOOK_SOURCE}"/data/*.desktop "${COOKBOOK_STAGE}/usr/share/applications/"
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/icons/hicolor/scalable/apps"
+cp -v "${COOKBOOK_SOURCE}"/data/icons/com.system76.CosmicAppLibrary.svg "${COOKBOOK_STAGE}/usr/share/icons/hicolor/scalable/apps/"
 """
+
+[package]
+dependencies = [
+    "libwayland",
+    "libxkbcommon",
+    # libEGL/libGLESv2 for wgpu (loaded at run time)
+    "mesa",
+]

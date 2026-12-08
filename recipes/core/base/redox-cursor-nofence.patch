@@ -1,0 +1,28 @@
+diff -ru a/drivers/graphics/virtio-gpud/src/scheme.rs b/drivers/graphics/virtio-gpud/src/scheme.rs
+--- a/drivers/graphics/virtio-gpud/src/scheme.rs	2026-12-07 17:04:53
++++ b/drivers/graphics/virtio-gpud/src/scheme.rs	2026-12-07 17:04:53
+@@ -322,7 +322,11 @@
+             },
+             0,
+         );
+-        transfer.header.flags |= VIRTIO_GPU_FLAG_FENCE;
++        // Fences can never retire on some hosts (see virgl::USE_FENCES),
++        // which would block the driver on the first cursor update
++        if crate::virgl::USE_FENCES {
++            transfer.header.flags |= VIRTIO_GPU_FLAG_FENCE;
++        }
+         let header = self
+             .send_request(Dma::new(transfer).unwrap())
+             .await
+diff -ru a/drivers/graphics/virtio-gpud/src/virgl.rs b/drivers/graphics/virtio-gpud/src/virgl.rs
+--- a/drivers/graphics/virtio-gpud/src/virgl.rs	2026-12-07 17:04:53
++++ b/drivers/graphics/virtio-gpud/src/virgl.rs	2026-12-07 17:04:53
+@@ -54,7 +54,7 @@
+ /// Send submissions/transfers with VIRTIO_GPU_FLAG_FENCE. Off: QEMU with virglrenderer on
+ /// macOS (ANGLE) never retires fences ("Failed to create sync opengl context"), which would
+ /// block the driver forever.
+-const USE_FENCES: bool = false;
++pub(crate) const USE_FENCES: bool = false;
+ 
+ fn io_err<E: core::fmt::Debug>(err: E) -> Error {
+     log::error!("virtio-gpu: {err:?}");

@@ -1,4 +1,5 @@
-#TODO: performance issues, no keyboard input
+#TODO: performance issues
+# COSMIC_BACKEND=redox runs it directly on the display (no Orbital); winit nests it in Orbital
 [source]
 git = "https://github.com/jackpot51/cosmic-comp"
 branch = "redox"
@@ -16,5 +17,13 @@ dependencies = [
 ]
 script = """
 DYNAMIC_INIT
+# Native Redox backend (inputd + DRM display, no Orbital): see redox-backend.patch
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-backend.patch"
+cargo update --manifest-path ./src/Cargo.toml --workspace
+COOKBOOK_SOURCE="${PWD}/src"
 cookbook_cargo --no-default-features --config 'profile.release.lto = "thin"'
+# Default keyboard shortcuts (Super opens the launcher, Super+A the App Library, ...)
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1"
+cp -v src/data/keybindings.ron "${COOKBOOK_STAGE}/usr/share/cosmic/com.system76.CosmicSettings.Shortcuts/v1/defaults"
 """

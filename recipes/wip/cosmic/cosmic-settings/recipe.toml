@@ -1,0 +1,85 @@
+# COSMIC Settings, with only the pages that don't need Linux services (udev,
+# NetworkManager, BlueZ, PipeWire, UPower, accounts, timedated, ...).
+# Pinned to the cosmic-applets era (the Redox libcosmic fork is older than main).
+[source]
+git = "https://github.com/pop-os/cosmic-settings"
+rev = "52553ca482d52b97cb3ae884c38df4c06a1e6a69"
+
+[build]
+template = "custom"
+dependencies = [
+    "gettext",
+    "libwayland",
+    "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+# cosmic-comp-config's default "input" feature (libinput, udev) is only for the
+# input page, which isn't built
+python3 - ./src/Cargo.toml <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = '[workspace.dependencies.cosmic-comp-config]' + chr(10)
+assert s.count(a) == 1
+s = s.replace(a, a + 'default-features = false' + chr(10))
+open(p, 'w').write(s)
+PY
+cat >> ./src/Cargo.toml <<'PATCH'
+
+[patch.'https://github.com/pop-os/libcosmic']
+libcosmic = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+cosmic-config = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+
+[patch.'https://github.com/pop-os/winit']
+winit = { git = "https://github.com/jackpot51/winit", branch = "redox-wayland-pop" }
+
+[patch.crates-io]
+rustix = { git = "https://github.com/bytecodealliance/rustix.git" }
+zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+wayland-backend = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-client = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-cursor = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-egl = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-misc = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-wlr = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-server = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+PATCH
+# Lock: the Redox libcosmic fork's known-good crates, plus upstream's pinned git deps
+python3 "${COOKBOOK_RECIPE}/merge-lock.py" "${COOKBOOK_RECIPE}/redox-Cargo.lock" ./src/Cargo.lock ./src/Cargo.lock
+. "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
+redox_wgpu ./src/Cargo.toml 8c5f2d3
+# Subscriptions use iced_futures straight from the libcosmic repo: take it from
+# the same patched copy as libcosmic
+sed -i "/^\\[patch\\.'https:\\/\\/github\\.com\\/pop-os\\/libcosmic'\\]/a iced_futures = { path = '${PWD}/redox-wgpu-crates/libcosmic/iced/futures' }" ./src/Cargo.toml
+# cosmic-comp-config at the locked revision needs libinput (and udev); use a
+# copy where it is optional (only the input page uses it), as in our cosmic-comp
+rm -rf ./redox-crates && mkdir -p ./redox-crates
+cp -r "$(ls -d "${CARGO_HOME:-${HOME}/.cargo}"/git/checkouts/cosmic-comp-*/df7819b | head -n 1)/cosmic-comp-config" ./redox-crates/
+patch -d ./redox-crates/cosmic-comp-config -p1 < "${COOKBOOK_RECIPE}/comp-config-input-optional.patch"
+cat >> ./src/Cargo.toml <<PATCH
+
+[patch.'https://github.com/pop-os/cosmic-comp']
+cosmic-comp-config = { path = '${PWD}/redox-crates/cosmic-comp-config' }
+PATCH
+cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+COOKBOOK_SOURCE="${PWD}/src"
+COOKBOOK_CARGO_FLAGS=(--no-default-features --features a11y,single-instance,wgpu,wayland,cosmic-comp-config,page-window-management,page-workspaces,page-default-apps,page-accessibility)
+cookbook_cargo_packages cosmic-settings
+
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor"
+cp -rv src/resources/applications/. "${COOKBOOK_STAGE}/usr/share/applications/"
+cp -rv src/resources/icons/. "${COOKBOOK_STAGE}/usr/share/icons/hicolor/"
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/cosmic"
+cp -rv src/resources/default_schema/. "${COOKBOOK_STAGE}/usr/share/cosmic/"
+"""
+
+[package]
+dependencies = [
+    "libwayland",
+    "libxkbcommon",
+    "mesa",
+]

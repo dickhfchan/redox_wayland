@@ -1,0 +1,1938 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 51aaa5b3..9852dbe4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1968,7 +1968,6 @@ dependencies = [
+ [[package]]
+ name = "redox-ioctl"
+ version = "0.1.0"
+-source = "git+https://gitlab.redox-os.org/redox-os/relibc.git#74b5e7e315043a21b599f271d5692727aa54f64d"
+ dependencies = [
+  "drm-sys",
+  "redox_syscall 0.9.5",
+@@ -2761,6 +2760,7 @@ dependencies = [
+  "libredox 0.2.0",
+  "log",
+  "pcid",
++ "redox-ioctl",
+  "redox_event",
+  "redox_syscall 0.9.5",
+  "static_assertions",
+diff --git a/Cargo.toml b/Cargo.toml
+index 202fd178..644b6616 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -76,7 +76,7 @@ members = [
+ ]
+ 
+ # Bootstrap needs it's own profile configuration
+-exclude = ["bootstrap"]
++exclude = ["bootstrap", "redox-ioctl"]
+ 
+ # Low-level Redox OS crates should be kept in sync using workspace dependencies
+ # Remember to also update bootstrap dependencies, those are not in the workspace
+@@ -132,4 +132,5 @@ precedence = "deny"
+ unused_io_amount = "warn" #TODO: have an abstraction to irq file read/write, then set to deny
+ 
+ [patch."https://gitlab.redox-os.org/redox-os/relibc.git"]
+-#redox-ioctl = { path = "../../relibc/source/redox-ioctl" }
++# local copy of relibc's redox-ioctl with the virtio-gpu ioctls (redox_syscall 0.9.5)
++redox-ioctl = { path = "redox-ioctl" }
+diff --git a/drivers/graphics/driver-graphics/src/buffer.rs b/drivers/graphics/driver-graphics/src/buffer.rs
+index 1628f37d..354a298d 100644
+--- a/drivers/graphics/driver-graphics/src/buffer.rs
++++ b/drivers/graphics/driver-graphics/src/buffer.rs
+@@ -2,7 +2,7 @@ use std::fmt::Debug;
+ use std::sync::Arc;
+ 
+ use scheme_utils::ResourceSync;
+-use syscall::{EINVAL, Error, Result};
++use syscall::{EINVAL, Error, EventFlags, Result};
+ 
+ use crate::{Buffer, GraphicsAdapter, GraphicsResource, GraphicsSchemeData};
+ 
+@@ -16,6 +16,17 @@ impl<T: GraphicsAdapter> ResourceSync for DrmBuffer<T> {
+     type SchemeData = GraphicsSchemeData<T>;
+     type ResourceEnum = GraphicsResource<T>;
+ 
++    /// Polling a dmabuf waits for its implicit fences, as compositors do before
++    /// using a client buffer. There are none to wait for (virgl runs commands
++    /// in order on the host), so the buffer is always ready.
++    fn fevent(
++        &mut self,
++        _scheme_data: &mut Self::SchemeData,
++        flags: EventFlags,
++    ) -> Result<EventFlags> {
++        Ok(flags & (EventFlags::EVENT_READ | EventFlags::EVENT_WRITE))
++    }
++
+     fn fsize(&mut self, _scheme_data: &mut Self::SchemeData) -> Result<u64> {
+         Ok(self.buffer.size() as u64)
+     }
+diff --git a/drivers/graphics/driver-graphics/src/handle.rs b/drivers/graphics/driver-graphics/src/handle.rs
+index 050b59c6..ae61714b 100644
+--- a/drivers/graphics/driver-graphics/src/handle.rs
++++ b/drivers/graphics/driver-graphics/src/handle.rs
+@@ -25,6 +25,7 @@ unsafe impl DrmEvent for RedoxDrmEventConnectorHotplug {}
+ 
+ #[derive(Debug)]
+ pub(crate) struct DrmHandle<T: GraphicsAdapter> {
++    pub(crate) id: u64,
+     pub(crate) vt: usize,
+     pub(crate) client_name: [u8; DRM_CLIENT_NAME_MAX_LEN as usize],
+     pub(crate) unique: Option<String>,
+@@ -41,7 +42,9 @@ pub(crate) struct DrmHandle<T: GraphicsAdapter> {
+ 
+ impl<T: GraphicsAdapter> DrmHandle<T> {
+     pub(crate) fn new(vt: usize) -> Self {
++        static NEXT_CLIENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+         DrmHandle {
++            id: NEXT_CLIENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+             vt,
+             client_name: [0; _],
+             unique: None,
+@@ -120,10 +123,12 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
+ 
+     fn fstat(
+         &mut self,
+-        _scheme_data: &mut Self::SchemeData,
++        scheme_data: &mut Self::SchemeData,
+         stat: &mut syscall::Stat,
+     ) -> Result<()> {
+-        stat.st_dev = 226 /*DRM_MAJOR*/ << 8;
++        stat.st_dev = scheme_data.drm_dev;
++        // A character device, like a Linux DRM node (GBM refuses anything else).
++        stat.st_mode = syscall::MODE_CHR | 0o666;
+         Ok(())
+     }
+ 
+@@ -207,6 +212,7 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
+             );
+         }
+         scheme_data.objects.remove_all_deferred();
++        scheme_data.adapter.client_closed(self.id);
+     }
+ 
+     fn dup(
+diff --git a/drivers/graphics/driver-graphics/src/ioctl/driver_info.rs b/drivers/graphics/driver-graphics/src/ioctl/driver_info.rs
+index 53831dc9..fbb1f7dc 100644
+--- a/drivers/graphics/driver-graphics/src/ioctl/driver_info.rs
++++ b/drivers/graphics/driver-graphics/src/ioctl/driver_info.rs
+@@ -16,9 +16,10 @@ pub(super) fn version<T: GraphicsAdapter>(
+     adapter: &mut T,
+     mut data: redox_ioctl::drm::DrmVersion<'_>,
+ ) -> Result<usize, Error> {
+-    data.set_version_major(1);
+-    data.set_version_minor(4);
+-    data.set_version_patchlevel(0);
++    let (major, minor, patchlevel) = adapter.driver_version();
++    data.set_version_major(major);
++    data.set_version_minor(minor);
++    data.set_version_patchlevel(patchlevel);
+ 
+     data.set_name(unsafe { mem::transmute(adapter.name()) });
+     data.set_date(unsafe { mem::transmute(&b"0"[..]) });
+diff --git a/drivers/graphics/driver-graphics/src/ioctl/mod.rs b/drivers/graphics/driver-graphics/src/ioctl/mod.rs
+index 0fc6cd5e..d53d9758 100644
+--- a/drivers/graphics/driver-graphics/src/ioctl/mod.rs
++++ b/drivers/graphics/driver-graphics/src/ioctl/mod.rs
+@@ -193,12 +193,30 @@ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
+             Ok(0)
+         }),
+ 
++        redox_ioctl::virtgpu::GEM_CLOSE => {
++            redox_ioctl::virtgpu::DrmGemClose::with(payload, |data| {
++                if handle.buffers.remove(&data.handle()).is_none() {
++                    return Err(Error::new(ENOENT));
++                }
++                Ok(0)
++            })
++        }
++
++        cmd if cmd >= redox_ioctl::virtgpu::DRM_COMMAND_BASE && cmd < 0xA0 => {
++            let client = crate::DriverClient {
++                id: handle.id,
++                next_buffer_id: &mut handle.next_buffer_id,
++                buffers: &mut handle.buffers,
++            };
++            adapter.driver_ioctl(client, cmd, payload)
++        }
++
+         _ => return Err(Error::new(EINVAL)),
+     }
+ }
+ 
+ pub(crate) fn call_ioctl_handles<T: GraphicsAdapter>(
+-    _adapter: &mut T,
++    adapter: &mut T,
+     _objects: &mut KmsObjects<T>,
+     _active_vt: usize,
+     _vts: &mut HashMap<usize, VtState<T>>,
+@@ -214,6 +232,7 @@ pub(crate) fn call_ioctl_handles<T: GraphicsAdapter>(
+                 [GraphicsResource::DrmBuffer(drm_buffer)] => drm_buffer.buffer.clone(),
+                 _ => return Err(Error::new(EINVAL)),
+             };
++            adapter.buffer_imported(handle.id, &buffer);
+             // FIXME reuse existing id if the client already has a reference to this buffer
+             handle.next_buffer_id += 1;
+             handle.buffers.insert(handle.next_buffer_id, buffer);
+diff --git a/drivers/graphics/driver-graphics/src/lib.rs b/drivers/graphics/driver-graphics/src/lib.rs
+index 250f9656..058786ea 100644
+--- a/drivers/graphics/driver-graphics/src/lib.rs
++++ b/drivers/graphics/driver-graphics/src/lib.rs
+@@ -6,6 +6,7 @@ use std::fmt::Debug;
+ use std::fs::File;
+ use std::io::{self, Write};
+ use std::marker::PhantomData;
++use std::sync::Arc;
+ use std::ops::ControlFlow;
+ 
+ use graphics_ipc::redox_uapi_exts::{
+@@ -95,6 +96,11 @@ pub trait GraphicsAdapter: Sized + Debug {
+ 
+     fn name(&self) -> &'static [u8];
+     fn desc(&self) -> &'static [u8];
++    /// DRM driver version (major, minor, patchlevel). Userspace drivers such as Mesa's virgl
++    /// check this, so drivers emulating a Linux driver report that driver's version.
++    fn driver_version(&self) -> (i32, i32, i32) {
++        (1, 4, 0)
++    }
+ 
+     fn init(&mut self, objects: &mut KmsObjects<Self>);
+ 
+@@ -134,6 +140,55 @@ pub trait GraphicsAdapter: Sized + Debug {
+         // None means entire framebuffer is damaged
+         damage: Option<Damage>,
+     ) -> syscall::Result<()>;
++
++    /// Driver-specific DRM ioctls (`DRM_COMMAND_BASE` and up), e.g. virtio-gpu's.
++    fn driver_ioctl(
++        &mut self,
++        _client: DriverClient<'_, Self>,
++        _cmd: u64,
++        _payload: &mut [u8],
++    ) -> syscall::Result<usize> {
++        Err(Error::new(EINVAL))
++    }
++
++    /// A client got a handle to a buffer created by another client (PRIME import).
++    fn buffer_imported(&mut self, _client_id: u64, _buffer: &Self::Buffer) {}
++
++    /// A client closed its DRM handle.
++    fn client_closed(&mut self, _client_id: u64) {}
++}
++
++/// A client's view of its DRM handle, for `GraphicsAdapter::driver_ioctl`.
++pub struct DriverClient<'a, T: GraphicsAdapter> {
++    pub id: u64,
++    next_buffer_id: &'a mut u32,
++    buffers: &'a mut HashMap<u32, Arc<T::Buffer>>,
++}
++
++impl<'a, T: GraphicsAdapter> DriverClient<'a, T> {
++    /// Register a buffer as a new GEM handle of this client.
++    pub fn add_buffer(&mut self, buffer: T::Buffer) -> u32 {
++        *self.next_buffer_id += 1;
++        self.buffers.insert(*self.next_buffer_id, Arc::new(buffer));
++        *self.next_buffer_id
++    }
++
++    pub fn buffers(&self) -> impl Iterator<Item = &Arc<T::Buffer>> {
++        self.buffers.values()
++    }
++
++    pub fn buffer(&self, handle: u32) -> Option<&Arc<T::Buffer>> {
++        self.buffers.get(&handle)
++    }
++
++    /// The fake mmap offset for a GEM handle, as returned by MODE_MAP_DUMB.
++    pub fn map_offset(&self, handle: u32) -> syscall::Result<u64> {
++        let buffer = self.buffers.get(&handle).ok_or(Error::new(syscall::ENOENT))?;
++        if buffer.size() >= MAP_FAKE_OFFSET_MULTIPLIER {
++            return Err(Error::new(syscall::E2BIG));
++        }
++        Ok((handle as usize * MAP_FAKE_OFFSET_MULTIPLIER) as u64)
++    }
+ }
+ 
+ pub trait Buffer: Debug {
+@@ -174,6 +229,7 @@ impl<T: GraphicsAdapter> GraphicsScheme<T> {
+                 objects,
+                 active_vt: 0,
+                 vts: HashMap::new(),
++                drm_dev: drm_dev_for_scheme(&scheme_name),
+             },
+             GraphicsResource::SchemeRoot(SchemeRoot::<T>(PhantomData)),
+         );
+@@ -307,6 +363,20 @@ struct GraphicsSchemeData<T: GraphicsAdapter> {
+ 
+     active_vt: usize,
+     vts: HashMap<usize, VtState<T>>,
++
++    /// DRM device number (st_dev, read as st_rdev): major 226 and a render
++    /// minor (128..192) derived from the scheme name, so libdrm can map a
++    /// device number back to `/scheme/<name>`.
++    drm_dev: u64,
++}
++
++/// `makedev(226, 128 + hash(name) % 64)` in the musl/relibc encoding.
++fn drm_dev_for_scheme(name: &str) -> u64 {
++    let hash = name
++        .bytes()
++        .fold(2166136261u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16777619));
++    let minor = 128 + u64::from(hash % 64);
++    (226 << 8) | minor
+ }
+ 
+ struct VtState<T: GraphicsAdapter> {
+diff --git a/drivers/graphics/virtio-gpud/Cargo.toml b/drivers/graphics/virtio-gpud/Cargo.toml
+index 46577e0c..de319256 100644
+--- a/drivers/graphics/virtio-gpud/Cargo.toml
++++ b/drivers/graphics/virtio-gpud/Cargo.toml
+@@ -14,6 +14,7 @@ anyhow.workspace = true
+ common = { path = "../../common" }
+ daemon = { path = "../../../daemon" }
+ driver-graphics = { path = "../driver-graphics" }
++redox-ioctl.workspace = true
+ virtio-core = { path = "../../virtio-core" }
+ pcid = { path = "../../pcid" }
+ 
+diff --git a/drivers/graphics/virtio-gpud/src/main.rs b/drivers/graphics/virtio-gpud/src/main.rs
+index 0c2d4e56..0a1dbc62 100644
+--- a/drivers/graphics/virtio-gpud/src/main.rs
++++ b/drivers/graphics/virtio-gpud/src/main.rs
+@@ -29,8 +29,9 @@ use pcid_interface::PciFunctionHandle;
+ use virtio_core::utils::VolatileCell;
+ 
+ mod scheme;
++mod virgl;
+ 
+-//const VIRTIO_GPU_F_VIRGL: u32 = 0;
++const VIRTIO_GPU_F_VIRGL: u32 = 0;
+ const VIRTIO_GPU_F_EDID: u32 = 1;
+ //const VIRTIO_GPU_F_RESOURCE_UUID: u32 = 2;
+ //const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 3;
+@@ -202,7 +203,7 @@ static RESOURCE_ALLOC: AtomicU32 = AtomicU32::new(1); // XXX: 0 is reserved for
+ 
+ #[derive(PartialEq, Eq, Debug, Copy, Clone)]
+ #[repr(C)]
+-pub struct ResourceId(u32);
++pub struct ResourceId(pub u32);
+ 
+ impl ResourceId {
+     const NONE: ResourceId = ResourceId(0);
+@@ -486,6 +487,104 @@ impl MoveCursor {
+     }
+ }
+ 
++// ---- 3D (virgl) commands ----
++
++#[derive(Debug)]
++#[repr(C)]
++pub struct GetCapsetInfo {
++    pub header: ControlHeader,
++    pub capset_index: u32,
++    pub padding: u32,
++}
++
++#[derive(Debug, Default)]
++#[repr(C)]
++pub struct RespCapsetInfo {
++    pub header: ControlHeader,
++    pub capset_id: u32,
++    pub capset_max_version: u32,
++    pub capset_max_size: u32,
++    pub padding: u32,
++}
++
++#[derive(Debug)]
++#[repr(C)]
++pub struct GetCapset {
++    pub header: ControlHeader,
++    pub capset_id: u32,
++    pub capset_version: u32,
++}
++
++#[repr(C)]
++pub struct CtxCreate {
++    pub header: ControlHeader,
++    pub nlen: u32,
++    pub context_init: u32,
++    pub debug_name: [u8; 64],
++}
++
++#[derive(Debug)]
++#[repr(C)]
++pub struct CtxResource {
++    pub header: ControlHeader,
++    pub resource_id: ResourceId,
++    pub padding: u32,
++}
++
++#[derive(Debug)]
++#[repr(C)]
++pub struct ResourceCreate3d {
++    pub header: ControlHeader,
++    pub resource_id: ResourceId,
++    pub target: u32,
++    pub format: u32,
++    pub bind: u32,
++    pub width: u32,
++    pub height: u32,
++    pub depth: u32,
++    pub array_size: u32,
++    pub last_level: u32,
++    pub nr_samples: u32,
++    pub flags: u32,
++    pub padding: u32,
++}
++
++#[derive(Debug, Clone, Copy)]
++#[repr(C)]
++pub struct Box3d {
++    pub x: u32,
++    pub y: u32,
++    pub z: u32,
++    pub w: u32,
++    pub h: u32,
++    pub d: u32,
++}
++
++#[derive(Debug)]
++#[repr(C)]
++pub struct TransferHost3d {
++    pub header: ControlHeader,
++    pub box_: Box3d,
++    pub offset: u64,
++    pub resource_id: ResourceId,
++    pub level: u32,
++    pub stride: u32,
++    pub layer_stride: u32,
++}
++
++#[derive(Debug)]
++#[repr(C)]
++pub struct CmdSubmit {
++    pub header: ControlHeader,
++    pub size: u32,
++    pub padding: u32,
++}
++
++static_assertions::const_assert_eq!(size_of::<ControlHeader>(), 24);
++static_assertions::const_assert_eq!(size_of::<CtxCreate>(), 24 + 72);
++static_assertions::const_assert_eq!(size_of::<ResourceCreate3d>(), 24 + 48);
++static_assertions::const_assert_eq!(size_of::<TransferHost3d>(), 24 + 48);
++
+ fn main() {
+     pcid_interface::pci_daemon(daemon_runner);
+ }
+@@ -520,6 +619,11 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow:
+     if has_edid {
+         device.transport.ack_driver_feature(VIRTIO_GPU_F_EDID);
+     }
++    let has_virgl = device.transport.check_device_feature(VIRTIO_GPU_F_VIRGL);
++    if has_virgl {
++        device.transport.ack_driver_feature(VIRTIO_GPU_F_VIRGL);
++    }
++    log::info!("virtio-gpu: edid={has_edid} virgl={has_virgl}");
+     device.transport.finalize_features();
+ 
+     // Queue for sending control commands.
+@@ -546,6 +650,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> anyhow:
+         cursor_queue.clone(),
+         device.transport.clone(),
+         has_edid,
++        has_virgl,
+     )?;
+     daemon.ready();
+ 
+diff --git a/drivers/graphics/virtio-gpud/src/scheme.rs b/drivers/graphics/virtio-gpud/src/scheme.rs
+index f4c5a7a7..be0e0038 100644
+--- a/drivers/graphics/virtio-gpud/src/scheme.rs
++++ b/drivers/graphics/virtio-gpud/src/scheme.rs
+@@ -9,7 +9,7 @@ use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcState};
+ use driver_graphics::kms::objects::{KmsObjectId, KmsObjects};
+ use driver_graphics::kms::plane::{KmsPlane, KmsPlaneDriver, KmsPlaneState};
+ use driver_graphics::{
+-    Buffer as DrmBuffer, Damage, DumbBufferConfig, GraphicsAdapter, GraphicsScheme,
++    Buffer as DrmBuffer, Damage, DriverClient, DumbBufferConfig, GraphicsAdapter, GraphicsScheme,
+ };
+ use syscall::PAGE_SIZE;
+ use virtio_core::spec::{Buffer, ChainBuilder, DescriptorFlags};
+@@ -47,11 +47,16 @@ impl KmsPlaneDriver for VirtGpuPlane {
+ }
+ 
+ pub struct VirtGpuFramebuffer {
+-    unref_tx: Sender<ResourceId>,
+-    id: ResourceId,
+-    sgl: sgl::Sgl,
+-    width: u32,
+-    height: u32,
++    pub(crate) unref_tx: Sender<ResourceId>,
++    pub(crate) id: ResourceId,
++    pub(crate) sgl: sgl::Sgl,
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    /// Size of the guest backing memory in bytes.
++    pub(crate) size: usize,
++    /// A virgl (3D) resource: its contents live on the host, rendered by the
++    /// GPU, so scanning it out must not upload the guest backing over them.
++    pub(crate) is_3d: bool,
+ }
+ 
+ impl fmt::Debug for VirtGpuFramebuffer {
+@@ -67,7 +72,7 @@ impl fmt::Debug for VirtGpuFramebuffer {
+ 
+ impl DrmBuffer for VirtGpuFramebuffer {
+     fn size(&self) -> usize {
+-        (self.width * self.height * 4) as usize
++        self.size
+     }
+ }
+ 
+@@ -88,14 +93,15 @@ pub struct Display {
+ pub struct VirtGpuAdapter<'a> {
+     unique: String,
+     pub config: &'a mut GpuConfig,
+-    control_queue: Arc<Queue>,
++    pub(crate) control_queue: Arc<Queue>,
+     cursor_queue: Arc<Queue>,
+     transport: Arc<dyn Transport>,
+     has_edid: bool,
+-    unref_tx: Sender<ResourceId>,
++    pub(crate) unref_tx: Sender<ResourceId>,
+     unref_rx: Receiver<ResourceId>,
+     displays: Vec<Display>,
+     hidden_cursor: Option<Arc<VirtGpuFramebuffer>>,
++    pub(crate) virgl: crate::virgl::VirglState,
+ }
+ 
+ impl<'a> fmt::Debug for VirtGpuAdapter<'a> {
+@@ -154,7 +160,7 @@ impl<'a> VirtGpuAdapter<'a> {
+         Ok(())
+     }
+ 
+-    async fn send_request<T: Send + 'static>(
++    pub(crate) async fn send_request<T: Send + 'static>(
+         &self,
+         request: Dma<T>,
+     ) -> Result<Dma<ControlHeader>, Error> {
+@@ -234,7 +240,7 @@ impl<'a> VirtGpuAdapter<'a> {
+         Ok(res_id)
+     }
+ 
+-    async fn resource_attach_backing(
++    pub(crate) async fn resource_attach_backing(
+         &mut self,
+         res_id: ResourceId,
+         sgl: &sgl::Sgl,
+@@ -289,6 +295,8 @@ impl<'a> VirtGpuAdapter<'a> {
+                 sgl,
+                 width,
+                 height,
++                size: fb_size,
++                is_3d: false,
+             },
+             width * 4,
+         ))
+@@ -369,7 +377,30 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
+     type Framebuffer = ();
+ 
+     fn name(&self) -> &'static [u8] {
+-        b"virtio-gpud"
++        // Same name as the Linux driver: Mesa's pipe-loader picks virgl by it.
++        b"virtio_gpu"
++    }
++
++    fn driver_version(&self) -> (i32, i32, i32) {
++        // Mesa's virgl winsys requires major 0; minor 0 = no fence fds, so it uses WAIT.
++        (0, 0, 0)
++    }
++
++    fn driver_ioctl(
++        &mut self,
++        client: DriverClient<'_, Self>,
++        cmd: u64,
++        payload: &mut [u8],
++    ) -> syscall::Result<usize> {
++        futures::executor::block_on(self.virgl_ioctl(client, cmd, payload))
++    }
++
++    fn buffer_imported(&mut self, client_id: u64, buffer: &Self::Buffer) {
++        futures::executor::block_on(self.virgl_buffer_imported(client_id, buffer))
++    }
++
++    fn client_closed(&mut self, client_id: u64) {
++        futures::executor::block_on(self.virgl_client_closed(client_id))
+     }
+ 
+     fn desc(&self) -> &'static [u8] {
+@@ -379,6 +410,12 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
+     fn init(&mut self, objects: &mut KmsObjects<Self>) {
+         futures::executor::block_on(async {
+             self.update_displays().await.unwrap();
++            if self.virgl.enabled {
++                if let Err(err) = self.query_capsets().await {
++                    log::error!("virtio-gpu: capset query failed, disabling 3D: {err:?}");
++                    self.virgl.enabled = false;
++                }
++            }
+         });
+ 
+         for scanout_id in 0..self.config.num_scanouts.get() {
+@@ -532,19 +569,21 @@ impl<'a> GraphicsAdapter for VirtGpuAdapter<'a> {
+                     return Ok(());
+                 };
+ 
+-                let req = Dma::new(XferToHost2d::new(
+-                    framebuffer.buffer.id,
+-                    GpuRect {
+-                        x: 0,
+-                        y: 0,
+-                        width: framebuffer.width,
+-                        height: framebuffer.height,
+-                    },
+-                    0,
+-                ))
+-                .unwrap();
+-                let header = self.send_request(req).await.unwrap();
+-                assert_eq!(header.ty, CommandTy::RespOkNodata);
++                if !framebuffer.buffer.is_3d {
++                    let req = Dma::new(XferToHost2d::new(
++                        framebuffer.buffer.id,
++                        GpuRect {
++                            x: 0,
++                            y: 0,
++                            width: framebuffer.width,
++                            height: framebuffer.height,
++                        },
++                        0,
++                    ))
++                    .unwrap();
++                    let header = self.send_request(req).await.unwrap();
++                    assert_eq!(header.ty, CommandTy::RespOkNodata);
++                }
+ 
+                 // FIXME once we support resizing we also need to check that the current and target size match
+                 if self.displays[scanout_id as usize].active_resource != Some(framebuffer.buffer.id)
+@@ -593,6 +632,7 @@ impl<'a> GpuScheme {
+         cursor_queue: Arc<Queue>,
+         transport: Arc<dyn Transport>,
+         has_edid: bool,
++        has_virgl: bool,
+     ) -> Result<GraphicsScheme<VirtGpuAdapter<'a>>, Error> {
+         let (unref_tx, unref_rx) = mpsc::channel();
+         let adapter = VirtGpuAdapter {
+@@ -606,6 +646,7 @@ impl<'a> GpuScheme {
+             unref_rx,
+             displays: vec![],
+             hidden_cursor: None,
++            virgl: crate::virgl::VirglState::new(has_virgl),
+         };
+ 
+         Ok(GraphicsScheme::new(
+diff --git a/drivers/graphics/virtio-gpud/src/virgl.rs b/drivers/graphics/virtio-gpud/src/virgl.rs
+new file mode 100644
+index 00000000..eac573d9
+--- /dev/null
++++ b/drivers/graphics/virtio-gpud/src/virgl.rs
+@@ -0,0 +1,468 @@
++//! virgl (3D) support: the subset of Linux's virtio-gpu DRM uAPI that Mesa's virgl winsys
++//! uses (include/uapi/drm/virtgpu_drm.h), implemented on virtio-gpu 3D commands.
++//!
++//! Every client (DRM handle) gets its own virgl context, created on first use, and every
++//! buffer the client can see is attached to it. Every command is awaited before the ioctl
++//! returns and the device runs them in order, so a TRANSFER_FROM_HOST after a SUBMIT_3D sees
++//! its results and WAIT never has to block. Commands can additionally be fenced (see
++//! USE_FENCES) so that they only complete once the host GPU has finished them.
++//! Not implemented: blob resources, CONTEXT_INIT, fence fds and syncobjs.
++
++use std::collections::HashMap;
++
++use common::dma::Dma;
++use common::sgl;
++use driver_graphics::DriverClient;
++use redox_ioctl::virtgpu as ipc;
++use syscall::{Error, Result, EINVAL, EIO, ENODEV, ENOENT, PAGE_SIZE};
++use virtio_core::spec::{Buffer, ChainBuilder, DescriptorFlags};
++
++use crate::scheme::{VirtGpuAdapter, VirtGpuFramebuffer};
++use crate::*;
++
++#[derive(Debug, Clone, Copy)]
++pub struct CapsetInfo {
++    pub id: u32,
++    pub max_version: u32,
++    pub max_size: u32,
++}
++
++#[derive(Debug)]
++pub struct VirglState {
++    pub enabled: bool,
++    capsets: Vec<CapsetInfo>,
++    caps_cache: HashMap<(u32, u32), Vec<u8>>,
++    /// client id -> virgl context id
++    contexts: HashMap<u64, u32>,
++    next_ctx_id: u32,
++    next_fence_id: u64,
++}
++
++impl VirglState {
++    pub fn new(enabled: bool) -> Self {
++        Self {
++            enabled,
++            capsets: Vec::new(),
++            caps_cache: HashMap::new(),
++            contexts: HashMap::new(),
++            next_ctx_id: 1,
++            next_fence_id: 1,
++        }
++    }
++}
++
++/// Send submissions/transfers with VIRTIO_GPU_FLAG_FENCE. Off: QEMU with virglrenderer on
++/// macOS (ANGLE) never retires fences ("Failed to create sync opengl context"), which would
++/// block the driver forever.
++const USE_FENCES: bool = false;
++
++fn io_err<E: core::fmt::Debug>(err: E) -> Error {
++    log::error!("virtio-gpu: {err:?}");
++    Error::new(EIO)
++}
++
++fn check_ok(header: &ControlHeader) -> Result<()> {
++    match header.ty {
++        CommandTy::RespOkNodata => Ok(()),
++        CommandTy::RespErrInvalidParameter
++        | CommandTy::RespErrInvalidResourceId
++        | CommandTy::RespErrInvalidContextId => {
++            log::warn!("virtio-gpu: 3D command failed: {:?}", header.ty);
++            Err(Error::new(EINVAL))
++        }
++        ty => {
++            log::warn!("virtio-gpu: 3D command failed: {ty:?}");
++            Err(Error::new(EIO))
++        }
++    }
++}
++
++impl<'a> VirtGpuAdapter<'a> {
++    fn fenced_header(&mut self, ty: CommandTy, ctx_id: u32) -> ControlHeader {
++        let fence_id = self.virgl.next_fence_id;
++        self.virgl.next_fence_id += 1;
++        ControlHeader {
++            ty,
++            flags: if USE_FENCES { VIRTIO_GPU_FLAG_FENCE } else { 0 },
++            fence_id: if USE_FENCES { fence_id } else { 0 },
++            ctx_id,
++            ..Default::default()
++        }
++    }
++
++    /// Send a request followed by a variable-length data buffer.
++    async fn send_request_data<T: Send + 'static>(
++        &self,
++        request: Dma<T>,
++        data: Dma<[u8]>,
++    ) -> Result<Dma<ControlHeader>> {
++        let header = Dma::new(ControlHeader::default()).map_err(io_err)?;
++        let command = ChainBuilder::new()
++            .chain(Buffer::new(request))
++            .chain(Buffer::new(data))
++            .chain(Buffer::new(header).flags(DescriptorFlags::WRITE_ONLY))
++            .build();
++        let (_, [_, _, header]) = self.control_queue.send(command).await.into_parts();
++        Ok(header.into_inner())
++    }
++
++    async fn send(&self, request: impl Send + 'static) -> Result<()> {
++        let header = self
++            .send_request(Dma::new(request).map_err(io_err)?)
++            .await
++            .map_err(io_err)?;
++        check_ok(&header)
++    }
++
++    pub(crate) async fn query_capsets(&mut self) -> core::result::Result<(), Error> {
++        let num = self.config.num_capsets.get();
++        for index in 0..num {
++            let request = Dma::new(GetCapsetInfo {
++                header: ControlHeader::with_ty(CommandTy::GetCapsetInfo),
++                capset_index: index,
++                padding: 0,
++            })
++            .map_err(io_err)?;
++            let response = Dma::new(RespCapsetInfo::default()).map_err(io_err)?;
++            let command = ChainBuilder::new()
++                .chain(Buffer::new(request))
++                .chain(Buffer::new(response).flags(DescriptorFlags::WRITE_ONLY))
++                .build();
++            let (_, [_, response]) = self.control_queue.send(command).await.into_parts();
++            let response: Dma<RespCapsetInfo> = response.into_inner();
++            if response.header.ty != CommandTy::RespOkCapsetInfo {
++                log::warn!("virtio-gpu: capset {index}: {:?}", response.header.ty);
++                continue;
++            }
++            let info = CapsetInfo {
++                id: response.capset_id,
++                max_version: response.capset_max_version,
++                max_size: response.capset_max_size,
++            };
++            log::info!("virtio-gpu: capset {info:?}");
++            self.virgl.capsets.push(info);
++        }
++        Ok(())
++    }
++
++    async fn get_capset(&mut self, id: u32, version: u32) -> Result<Vec<u8>> {
++        if let Some(caps) = self.virgl.caps_cache.get(&(id, version)) {
++            return Ok(caps.clone());
++        }
++        let info = *self
++            .virgl
++            .capsets
++            .iter()
++            .find(|c| c.id == id)
++            .ok_or(Error::new(EINVAL))?;
++        if version > info.max_version {
++            return Err(Error::new(EINVAL));
++        }
++        let request = Dma::new(GetCapset {
++            header: ControlHeader::with_ty(CommandTy::GetCapset),
++            capset_id: id,
++            capset_version: version,
++        })
++        .map_err(io_err)?;
++        let resp_len = size_of::<ControlHeader>() + info.max_size as usize;
++        let response = unsafe { Dma::<[u8]>::zeroed_slice(resp_len).map_err(io_err)?.assume_init() };
++        let command = ChainBuilder::new()
++            .chain(Buffer::new(request))
++            .chain(Buffer::new(response).flags(DescriptorFlags::WRITE_ONLY))
++            .build();
++        let (_, [_, response]) = self.control_queue.send(command).await.into_parts();
++        let response: Dma<[u8]> = response.into_inner();
++        let ty = u32::from_ne_bytes(response[0..4].try_into().unwrap());
++        if ty != CommandTy::RespOkCapset as u32 {
++            log::warn!("virtio-gpu: get capset {id} v{version} failed: {ty:#x}");
++            return Err(Error::new(EIO));
++        }
++        let caps = response[size_of::<ControlHeader>()..].to_vec();
++        self.virgl.caps_cache.insert((id, version), caps.clone());
++        Ok(caps)
++    }
++
++    async fn ctx_attach(&mut self, ctx_id: u32, resource_id: ResourceId) -> Result<()> {
++        let mut header = ControlHeader::with_ty(CommandTy::CtxAttachResource);
++        header.ctx_id = ctx_id;
++        self.send(CtxResource {
++            header,
++            resource_id,
++            padding: 0,
++        })
++        .await
++    }
++
++    /// The client's virgl context, created (and given all the client's buffers) on first use.
++    async fn ensure_context(&mut self, client: &DriverClient<'_, Self>) -> Result<u32> {
++        if let Some(&ctx_id) = self.virgl.contexts.get(&client.id) {
++            return Ok(ctx_id);
++        }
++        let ctx_id = self.virgl.next_ctx_id;
++        self.virgl.next_ctx_id += 1;
++
++        let name = format!("redox-client-{}", client.id);
++        let mut debug_name = [0u8; 64];
++        let nlen = name.len().min(64);
++        debug_name[..nlen].copy_from_slice(&name.as_bytes()[..nlen]);
++        let mut header = ControlHeader::with_ty(CommandTy::CtxCreate);
++        header.ctx_id = ctx_id;
++        self.send(CtxCreate {
++            header,
++            nlen: nlen as u32,
++            context_init: 0,
++            debug_name,
++        })
++        .await?;
++        self.virgl.contexts.insert(client.id, ctx_id);
++
++        let ids: Vec<ResourceId> = client.buffers().map(|b| b.id).collect();
++        for id in ids {
++            self.ctx_attach(ctx_id, id).await?;
++        }
++        Ok(ctx_id)
++    }
++
++    pub(crate) async fn virgl_buffer_imported(&mut self, client_id: u64, buffer: &VirtGpuFramebuffer) {
++        if let Some(&ctx_id) = self.virgl.contexts.get(&client_id) {
++            if let Err(err) = self.ctx_attach(ctx_id, buffer.id).await {
++                log::warn!("virtio-gpu: attaching imported resource failed: {err:?}");
++            }
++        }
++    }
++
++    pub(crate) async fn virgl_client_closed(&mut self, client_id: u64) {
++        if let Some(ctx_id) = self.virgl.contexts.remove(&client_id) {
++            let mut header = ControlHeader::with_ty(CommandTy::CtxDestroy);
++            header.ctx_id = ctx_id;
++            if let Err(err) = self.send(header).await {
++                log::warn!("virtio-gpu: destroying context {ctx_id} failed: {err:?}");
++            }
++        }
++    }
++
++    pub(crate) async fn virgl_ioctl(
++        &mut self,
++        mut client: DriverClient<'_, Self>,
++        cmd: u64,
++        payload: &mut [u8],
++    ) -> Result<usize> {
++        if cmd == ipc::VIRTGPU_GETPARAM {
++            return ipc::DrmVirtgpuGetparam::with(payload, |mut data| {
++                let value = match data.param() {
++                    ipc::VIRTGPU_PARAM_3D_FEATURES => self.virgl.enabled as u64,
++                    ipc::VIRTGPU_PARAM_CAPSET_QUERY_FIX => 1,
++                    ipc::VIRTGPU_PARAM_RESOURCE_BLOB
++                    | ipc::VIRTGPU_PARAM_HOST_VISIBLE
++                    | ipc::VIRTGPU_PARAM_CROSS_DEVICE
++                    | ipc::VIRTGPU_PARAM_CONTEXT_INIT => 0,
++                    ipc::VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS => self
++                        .virgl
++                        .capsets
++                        .iter()
++                        .filter(|c| c.id < 64)
++                        .fold(0, |mask, c| mask | 1u64 << c.id),
++                    _ => return Err(Error::new(EINVAL)),
++                };
++                data.set_value(value);
++                Ok(0)
++            });
++        }
++        if !self.virgl.enabled {
++            return Err(Error::new(ENODEV));
++        }
++
++        match cmd {
++            ipc::VIRTGPU_GET_CAPS => {
++                let mut key = (0, 0);
++                ipc::DrmVirtgpuGetCaps::with(payload, |data| {
++                    key = (data.cap_set_id(), data.cap_set_ver());
++                    Ok(0)
++                })?;
++                let (id, version) = key;
++                let caps = self.get_capset(id, version).await?;
++                ipc::DrmVirtgpuGetCaps::with(payload, |mut data| {
++                    // set_addr would update `size`: copy in place instead
++                    let n = caps.len().min(data.addr().len());
++                    let mut buf = data.addr().to_vec();
++                    buf[..n].copy_from_slice(&caps[..n]);
++                    data.set_addr(&buf);
++                    Ok(0)
++                })
++            }
++
++            ipc::VIRTGPU_RESOURCE_CREATE => {
++                let mut req = ipc::drm_virtgpu_resource_create::default();
++                ipc::DrmVirtgpuResourceCreate::with(payload, |data| {
++                    req = ipc::drm_virtgpu_resource_create {
++                        target: data.target(),
++                        format: data.format(),
++                        bind: data.bind(),
++                        width: data.width(),
++                        height: data.height(),
++                        depth: data.depth(),
++                        array_size: data.array_size(),
++                        last_level: data.last_level(),
++                        nr_samples: data.nr_samples(),
++                        flags: data.flags(),
++                        bo_handle: 0,
++                        res_handle: 0,
++                        size: data.size(),
++                        stride: data.stride(),
++                    };
++                    Ok(0)
++                })?;
++
++                let ctx_id = self.ensure_context(&client).await?;
++                let size = (req.size as usize).max(PAGE_SIZE);
++                let sgl = sgl::Sgl::new(size).map_err(io_err)?;
++                let res_id = ResourceId::alloc();
++                self.send(ResourceCreate3d {
++                    header: ControlHeader::with_ty(CommandTy::ResourceCreate3d),
++                    resource_id: res_id,
++                    target: req.target,
++                    format: req.format,
++                    bind: req.bind,
++                    width: req.width,
++                    height: req.height,
++                    depth: req.depth,
++                    array_size: req.array_size,
++                    last_level: req.last_level,
++                    nr_samples: req.nr_samples,
++                    flags: req.flags,
++                    padding: 0,
++                })
++                .await?;
++                // From here on the buffer owns the host resource (unref on drop).
++                let buffer = VirtGpuFramebuffer {
++                    unref_tx: self.unref_tx.clone(),
++                    id: res_id,
++                    sgl,
++                    width: req.width,
++                    height: req.height,
++                    size,
++                    is_3d: true,
++                };
++                self.resource_attach_backing(res_id, &buffer.sgl)
++                    .await
++                    .map_err(io_err)?;
++                self.ctx_attach(ctx_id, res_id).await?;
++                let bo_handle = client.add_buffer(buffer);
++
++                ipc::DrmVirtgpuResourceCreate::with(payload, |mut data| {
++                    data.set_bo_handle(bo_handle);
++                    data.set_res_handle(res_id.0);
++                    Ok(0)
++                })
++            }
++
++            ipc::VIRTGPU_RESOURCE_INFO => ipc::DrmVirtgpuResourceInfo::with(payload, |mut data| {
++                let buffer = client.buffer(data.bo_handle()).ok_or(Error::new(ENOENT))?;
++                data.set_res_handle(buffer.id.0);
++                data.set_size(buffer.size as u32);
++                data.set_blob_mem(0);
++                Ok(0)
++            }),
++
++            ipc::VIRTGPU_MAP => ipc::DrmVirtgpuMap::with(payload, |mut data| {
++                let offset = client.map_offset(data.handle())?;
++                data.set_offset(offset);
++                Ok(0)
++            }),
++
++            ipc::VIRTGPU_TRANSFER_TO_HOST | ipc::VIRTGPU_TRANSFER_FROM_HOST => {
++                let mut t = ipc::drm_virtgpu_3d_transfer::default();
++                ipc::DrmVirtgpu3dTransfer::with(payload, |data| {
++                    t = ipc::drm_virtgpu_3d_transfer {
++                        bo_handle: data.bo_handle(),
++                        x: data.x(),
++                        y: data.y(),
++                        z: data.z(),
++                        w: data.w(),
++                        h: data.h(),
++                        d: data.d(),
++                        level: data.level(),
++                        offset: data.offset(),
++                        stride: data.stride(),
++                        layer_stride: data.layer_stride(),
++                    };
++                    Ok(0)
++                })?;
++                let res_id = client.buffer(t.bo_handle).ok_or(Error::new(ENOENT))?.id;
++                let ctx_id = self.ensure_context(&client).await?;
++                let ty = if cmd == ipc::VIRTGPU_TRANSFER_TO_HOST {
++                    CommandTy::TransferToHost3d
++                } else {
++                    CommandTy::TransferFromHost3d
++                };
++                let header = self.fenced_header(ty, ctx_id);
++                self.send(TransferHost3d {
++                    header,
++                    box_: Box3d {
++                        x: t.x,
++                        y: t.y,
++                        z: t.z,
++                        w: t.w,
++                        h: t.h,
++                        d: t.d,
++                    },
++                    offset: t.offset as u64,
++                    resource_id: res_id,
++                    level: t.level,
++                    stride: t.stride,
++                    layer_stride: t.layer_stride,
++                })
++                .await?;
++                Ok(0)
++            }
++
++            ipc::VIRTGPU_EXECBUFFER => {
++                let mut command = Vec::new();
++                ipc::DrmVirtgpuExecbuffer::with(payload, |data| {
++                    if data.flags() != 0
++                        || data.num_in_syncobjs() != 0
++                        || data.num_out_syncobjs() != 0
++                    {
++                        return Err(Error::new(EINVAL));
++                    }
++                    for &bo in data.bo_handles() {
++                        if client.buffer(bo).is_none() {
++                            return Err(Error::new(ENOENT));
++                        }
++                    }
++                    command = data.command().to_vec();
++                    Ok(0)
++                })?;
++                if command.is_empty() {
++                    return Ok(0);
++                }
++                let ctx_id = self.ensure_context(&client).await?;
++                let mut data =
++                    unsafe { Dma::<[u8]>::zeroed_slice(command.len()).map_err(io_err)?.assume_init() };
++                data.copy_from_slice(&command);
++                let header = self.fenced_header(CommandTy::Submit3d, ctx_id);
++                let response = self
++                    .send_request_data(
++                        Dma::new(CmdSubmit {
++                            header,
++                            size: command.len() as u32,
++                            padding: 0,
++                        })
++                        .map_err(io_err)?,
++                        data,
++                    )
++                    .await?;
++                check_ok(&response)?;
++                Ok(0)
++            }
++
++            // Everything above completes synchronously, so nothing is ever busy.
++            ipc::VIRTGPU_WAIT => ipc::DrmVirtgpu3dWait::with(payload, |data| {
++                client.buffer(data.handle()).ok_or(Error::new(ENOENT))?;
++                Ok(0)
++            }),
++
++            _ => Err(Error::new(EINVAL)),
++        }
++    }
++}
+diff --git a/redox-ioctl/Cargo.toml b/redox-ioctl/Cargo.toml
+new file mode 100644
+index 00000000..5c79635d
+--- /dev/null
++++ b/redox-ioctl/Cargo.toml
+@@ -0,0 +1,14 @@
++[package]
++name = "redox-ioctl"
++authors = ["bjorn3 <bjorn3_gh@protonmail.com>"]
++version = "0.1.0"
++edition = "2024"
++license = "MIT"
++description = "Ioctl definitions and (de)serialization for Redox"
++
++[dependencies]
++drm-sys = "0.8.0"
++redox_syscall = "0.9.5"
++
++[features]
++
+diff --git a/redox-ioctl/src/drm.rs b/redox-ioctl/src/drm.rs
+new file mode 100644
+index 00000000..b86eb0db
+--- /dev/null
++++ b/redox-ioctl/src/drm.rs
+@@ -0,0 +1,378 @@
++use alloc::vec::Vec;
++use core::{
++    cmp,
++    ffi::{c_char, c_int, c_uint},
++    iter, mem, slice,
++};
++
++pub use drm_sys::{
++    __kernel_size_t, DRM_PROP_NAME_LEN, drm_clip_rect, drm_get_cap, drm_mode_card_res,
++    drm_mode_closefb, drm_mode_connector_set_property, drm_mode_create_dumb, drm_mode_crtc,
++    drm_mode_crtc_lut, drm_mode_crtc_page_flip_target, drm_mode_cursor, drm_mode_cursor2,
++    drm_mode_destroy_dumb, drm_mode_fb_cmd, drm_mode_fb_cmd2, drm_mode_fb_dirty_cmd,
++    drm_mode_get_blob, drm_mode_get_connector, drm_mode_get_encoder, drm_mode_get_plane,
++    drm_mode_get_plane_res, drm_mode_get_property, drm_mode_map_dumb, drm_mode_modeinfo,
++    drm_mode_obj_get_properties, drm_mode_property_enum, drm_mode_set_plane, drm_prime_handle,
++    drm_set_client_cap, drm_set_client_name, drm_set_version, drm_unique, drm_version,
++};
++
++pub const VERSION: u64 = 0;
++define_ioctl_data! {
++    struct drm_version, DrmVersion {
++        version_major: c_int,
++        version_minor: c_int,
++        version_patchlevel: c_int,
++        name_len: __kernel_size_t,
++        name: *mut c_char [array<c_char, name_len>],
++        date_len: __kernel_size_t,
++        date: *mut c_char [array<c_char, date_len>],
++        desc_len: __kernel_size_t,
++        desc: *mut c_char [array<c_char, desc_len>],
++    }
++}
++
++pub const GET_UNIQUE: u64 = 0x01;
++define_ioctl_data! {
++    struct drm_unique, DrmUnique {
++        unique_len: __kernel_size_t,
++        unique: *mut c_char [array<c_char, unique_len>],
++    }
++}
++
++pub const SET_VERSION: u64 = 0x07;
++define_ioctl_data! {
++    struct drm_set_version, DrmSetVersion {
++        drm_di_major: c_int,
++        drm_di_minor: c_int,
++        drm_dd_major: c_int,
++        drm_dd_minor: c_int,
++    }
++}
++
++pub const GET_CAP: u64 = 0x0C;
++pub use drm_sys::DRM_CAP_DUMB_BUFFER;
++define_ioctl_data! {
++    struct drm_get_cap, DrmGetCap {
++        capability: u64,
++        value: u64,
++    }
++}
++
++pub const SET_CLIENT_CAP: u64 = 0x0D;
++pub use drm_sys::DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT;
++define_ioctl_data! {
++    struct drm_set_client_cap, DrmSetClientCap {
++        capability: u64,
++        value: u64,
++    }
++}
++
++pub const PRIME_HANDLE_TO_FD: u64 = 0x2D;
++pub const PRIME_FD_TO_HANDLE: u64 = 0x2E;
++define_ioctl_data! {
++    struct drm_prime_handle, DrmPrimeHandle {
++        handle: u32,
++        flags: u32,
++        fd: i32,
++    }
++}
++
++pub const MODE_CARD_RES: u64 = 0xA0;
++define_ioctl_data! {
++    struct drm_mode_card_res, DrmModeCardRes {
++        fb_id_ptr: u64 [array<u32, count_fbs>],
++        crtc_id_ptr: u64 [array<u32, count_crtcs>],
++        connector_id_ptr: u64 [array<u32, count_connectors>],
++        encoder_id_ptr: u64 [array<u32, count_encoders>],
++        count_fbs: u32,
++        count_crtcs: u32,
++        count_connectors: u32,
++        count_encoders: u32,
++        min_width: u32,
++        max_width: u32,
++        min_height: u32,
++        max_height: u32,
++    }
++}
++
++pub const MODE_GET_CRTC: u64 = 0xA1;
++pub const MODE_SET_CRTC: u64 = 0xA2;
++define_ioctl_data! {
++    struct drm_mode_crtc, DrmModeCrtc {
++        set_connectors_ptr: u64 [array<u32, count_connectors>],
++        count_connectors: u32,
++        crtc_id: u32,
++        fb_id: u32,
++        x: u32,
++        y: u32,
++        gamma_size: u32,
++        mode_valid: u32,
++        mode: drm_mode_modeinfo,
++    }
++}
++
++pub const MODE_CURSOR: u64 = 0xA3;
++define_ioctl_data! {
++    struct drm_mode_cursor, DrmModeCursor {
++        flags: u32,
++        crtc_id: u32,
++        x: i32,
++        y:i32,
++        width:u32,
++        height:u32,
++        handle:u32,
++    }
++}
++
++pub const MODE_GETGAMMA: u64 = 0xA4;
++pub const MODE_SETGAMMA: u64 = 0xA5;
++define_ioctl_data! {
++    struct drm_mode_crtc_lut, DrmModeCrtcLut {
++        crtc_id: u32,
++        gamma_size: u32,
++        red: u64 [array<u16, gamma_size>],
++        green: u64 [array<u16, gamma_size>],
++        blue: u64 [array<u16, gamma_size>],
++    }
++}
++
++pub const MODE_GET_ENCODER: u64 = 0xA6;
++define_ioctl_data! {
++    struct drm_mode_get_encoder, DrmModeGetEncoder {
++        encoder_id: u32,
++        encoder_type: u32,
++        crtc_id: u32,
++        possible_crtcs: u32,
++        possible_clones: u32,
++    }
++}
++
++pub const MODE_GET_CONNECTOR: u64 = 0xA7;
++define_ioctl_data! {
++    struct drm_mode_get_connector, DrmModeGetConnector {
++        encoders_ptr: u64 [array<u32, count_encoders>],
++        modes_ptr: u64 [array<drm_mode_modeinfo, count_modes>],
++        props_ptr: u64 [array<u32, count_props>],
++        prop_values_ptr: u64 [array<u64, count_props>],
++        count_modes: u32,
++        count_props: u32,
++        count_encoders: u32,
++        encoder_id: u32,
++        connector_id: u32,
++        connector_type: u32,
++        connector_type_id: u32,
++        connection: u32,
++        mm_width: u32,
++        mm_height: u32,
++        subpixel: u32,
++        pad: u32,
++    }
++}
++
++pub const MODE_GET_PROPERTY: u64 = 0xAA;
++define_ioctl_data! {
++    struct drm_mode_get_property, DrmModeGetProperty {
++        values_ptr: u64 [array<u64, count_values>],
++        enum_blob_ptr: u64 [array<drm_mode_property_enum, count_enum_blobs>],
++        prop_id: u32,
++        flags: u32,
++        name: [c_char; DRM_PROP_NAME_LEN as usize],
++        count_values: u32,
++        count_enum_blobs: u32,
++    }
++}
++
++pub const MODE_SET_PROPERTY: u64 = 0xAB;
++define_ioctl_data! {
++    struct drm_mode_connector_set_property, DrmModeConnectorSetProperty {
++        value: u64,
++        prop_id: u32,
++        connector_id: u32,
++    }
++}
++
++pub const MODE_GET_PROP_BLOB: u64 = 0xAC;
++define_ioctl_data! {
++    struct drm_mode_get_blob, DrmModeGetBlob {
++        blob_id: u32,
++        length: u32,
++        data: u64 [array<u8, length>],
++    }
++}
++
++pub const MODE_GET_FB: u64 = 0xAD;
++pub const MODE_ADD_FB: u64 = 0xAE;
++define_ioctl_data! {
++    struct drm_mode_fb_cmd, DrmModeFbCmd {
++        fb_id: u32,
++        width: u32,
++        height: u32,
++        pitch: u32,
++        bpp: u32,
++        depth: u32,
++        handle: u32,
++    }
++}
++
++pub const MODE_RM_FB: u64 = 0xAF;
++define_ioctl_data! {
++    struct standin_for_uint, StandinForUint {
++        inner: c_uint,
++    }
++}
++
++#[repr(transparent)]
++#[allow(non_camel_case_types)]
++pub struct standin_for_uint {
++    pub inner: c_uint,
++}
++
++pub const MODE_PAGE_FLIP: u64 = 0xB0;
++define_ioctl_data! {
++    struct drm_mode_crtc_page_flip_target, DrmModeCrtcPageFlipTarget {
++        crtc_id: u32,
++        fb_id: u32,
++        flags: u32,
++        sequence: u32,
++        user_data: u64,
++    }
++}
++
++pub const MODE_DIRTYFB: u64 = 0xB1;
++define_ioctl_data! {
++    struct drm_mode_fb_dirty_cmd, DrmModeFbDirtyCmd {
++        fb_id: u32,
++        flags: u32,
++        color: u32,
++        num_clips: u32,
++        clips_ptr: u64 [array<drm_clip_rect, num_clips>],
++    }
++}
++
++pub const MODE_CREATE_DUMB: u64 = 0xB2;
++define_ioctl_data! {
++    struct drm_mode_create_dumb, DrmModeCreateDumb {
++        height: u32,
++        width: u32,
++        bpp: u32,
++        flags: u32,
++        handle: u32,
++        pitch: u32,
++        size: u64,
++    }
++}
++
++pub const MODE_MAP_DUMB: u64 = 0xB3;
++define_ioctl_data! {
++    struct drm_mode_map_dumb, DrmModeMapDumb {
++        handle: u32,
++        pad: u32,
++        offset: u64,
++    }
++}
++
++pub const MODE_DESTROY_DUMB: u64 = 0xB4;
++define_ioctl_data! {
++    struct drm_mode_destroy_dumb, DrmModeDestroyDumb {
++        handle: u32,
++    }
++}
++
++pub const MODE_GET_PLANE_RES: u64 = 0xB5;
++define_ioctl_data! {
++    struct drm_mode_get_plane_res, DrmModeGetPlaneRes {
++        plane_id_ptr: u64 [array<u32, count_planes>],
++        count_planes: u32,
++    }
++}
++
++pub const MODE_GET_PLANE: u64 = 0xB6;
++define_ioctl_data! {
++    struct drm_mode_get_plane, DrmModeGetPlane {
++        plane_id: u32,
++        crtc_id: u32,
++        fb_id: u32,
++        possible_crtcs: u32,
++        gamma_size: u32,
++        count_format_types: u32,
++        format_type_ptr: u64 [array<u32, count_format_types>],
++    }
++}
++
++pub const MODE_SET_PLANE: u64 = 0xB7;
++define_ioctl_data! {
++    struct drm_mode_set_plane, DrmModeSetPlane {
++        plane_id: u32,
++        crtc_id: u32,
++        fb_id: u32,
++        flags: u32,
++        crtc_x: i32,
++        crtc_y: i32,
++        crtc_w: u32,
++        crtc_h: u32,
++        src_x: u32,
++        src_y: u32,
++        src_h: u32,
++        src_w: u32,
++    }
++}
++
++pub const MODE_ADD_FB2: u64 = 0xB8;
++
++pub const MODE_OBJ_GET_PROPERTIES: u64 = 0xB9;
++define_ioctl_data! {
++    struct drm_mode_obj_get_properties, DrmModeObjGetProperties {
++        props_ptr: u64 [array<u32, count_props>],
++        prop_values_ptr: u64 [array<u64, count_props>],
++        count_props: u32,
++        obj_id: u32,
++        obj_type: u32,
++    }
++}
++
++pub const MODE_CURSOR2: u64 = 0xBB;
++define_ioctl_data! {
++    struct drm_mode_cursor2, DrmModeCursor2 {
++        flags: u32,
++        crtc_id: u32,
++        x: i32,
++        y: i32,
++        width: u32,
++        height: u32,
++        handle: u32,
++        hot_x: i32,
++        hot_y: i32,
++    }
++}
++
++pub const MODE_GET_FB2: u64 = 0xCE;
++define_ioctl_data! {
++    struct drm_mode_fb_cmd2, DrmModeFbCmd2 {
++        fb_id: u32,
++        width: u32,
++        height: u32,
++        pixel_format: u32,
++        flags: u32,
++        handles: [u32; 4],
++        pitches: [u32; 4],
++        offsets: [u32; 4],
++        modifier: [u64; 4],
++    }
++}
++
++pub const MODE_CLOSE_FB: u64 = 0xD0;
++define_ioctl_data! {
++    struct drm_mode_closefb, DrmModeClosefb {
++        fb_id: u32,
++        pad: u32,
++    }
++}
++
++pub const SET_CLIENT_NAME: u64 = 0xD1;
++pub use drm_sys::DRM_CLIENT_NAME_MAX_LEN;
++define_ioctl_data! {
++    struct drm_set_client_name, DrmSetClientName {
++        name_len: u64,
++        name: u64 [array<u8, name_len>],
++    }
++}
+diff --git a/redox-ioctl/src/ioctl_data.rs b/redox-ioctl/src/ioctl_data.rs
+new file mode 100644
+index 00000000..02530174
+--- /dev/null
++++ b/redox-ioctl/src/ioctl_data.rs
+@@ -0,0 +1,171 @@
++use alloc::vec::Vec;
++
++pub trait IoctlData {
++    unsafe fn write(&self) -> Vec<u8>;
++    unsafe fn read_from(&mut self, buf: &[u8]);
++}
++
++macro_rules! define_ioctl_data {
++    (struct $ioctl_ty:ident, $mem_ty:ident {
++        $($rest:tt)*
++    }) => {
++        define_ioctl_data!(
++            struct $ioctl_ty, $mem_ty { $($rest)* } => (), (), ()
++        );
++    };
++    (struct $ioctl_ty:ident, $mem_ty:ident {
++        $field:ident: $ty:ty,
++        $($rest:tt)*
++    } =>
++        ($($ioctl_fields:tt)*),
++        ($($counted_fields:tt)*),
++        ($($noncounted_fields:tt)*)
++    ) => {
++        define_ioctl_data!(
++            struct $ioctl_ty, $mem_ty { $($rest)* } =>
++                ($($ioctl_fields)* $field: $ty,),
++                ($($counted_fields)*),
++                ($($noncounted_fields)* $field: $ty,)
++        );
++    };
++    (struct $ioctl_ty:ident, $mem_ty:ident {
++        $field:ident: $ty:ty [array<$el:ty, $counted_by:ident>],
++        $($rest:tt)*
++    } =>
++        ($($ioctl_fields:tt)*),
++        ($($counted_fields:tt)*),
++        ($($noncounted_fields:tt)*)
++    ) => {
++        define_ioctl_data!(
++            struct $ioctl_ty, $mem_ty { $($rest)* } =>
++                ($($ioctl_fields)* $field: $ty,),
++                ($($counted_fields)* $field: $ty [array<$el, $counted_by>],),
++                ($($noncounted_fields)*)
++        );
++    };
++    (struct $ioctl_ty:ident, $mem_ty:ident {} =>
++        ($($ioctl_field:ident: $ioctl_field_ty:ty,)*),
++        ($($counted_field:ident: $counted_ty:ty [array<$el:ty, $counted_by:ident>],)*),
++        ($($noncounted_field:ident: $noncounted_ty:ty,)*)
++    ) => {
++        // FIXME check ioctl_ty doesn't have padding
++        const _: $ioctl_ty = $ioctl_ty {
++            $($ioctl_field: unsafe { mem::zeroed::<$ioctl_field_ty>() },)*
++        };
++
++        #[repr(C)]
++        pub struct ${concat(__, $mem_ty, Noncounted)} {
++            $($noncounted_field: $noncounted_ty,)*
++        }
++
++        pub struct $mem_ty<'a> {
++            noncounted_fields: &'a mut ${concat(__, $mem_ty, Noncounted)},
++            $($counted_field: &'a mut [$el],)*
++        }
++
++        impl $crate::ioctl_data::IoctlData for $ioctl_ty {
++            unsafe fn write(&self) -> Vec<u8> {
++                let noncounted_fields = ${concat(__, $mem_ty, Noncounted)} {
++                    $($noncounted_field: self.$noncounted_field,)*
++                };
++                // FIXME use Vec::with_capacity
++                let mut data = Vec::<u8>::new();
++                data.extend_from_slice(&unsafe {
++                    mem::transmute::<
++                        ${concat(__, $mem_ty, Noncounted)},
++                        [u8; size_of::<${concat(__, $mem_ty, Noncounted)}>()],
++                    >(noncounted_fields)
++                });
++                $(
++                    let size = self.$counted_by as usize * size_of::<$el>();
++                    if self.$counted_field as usize != 0 {
++                        let $counted_field = unsafe {
++                            #[allow(clippy::ptr_cast_constness)]
++                            // can't use expect with reason because lint doesn't trigger on all arches
++                            // can't use cfg as applying lint on riscv64/aarch64 fails as self.$counted_field is u64
++                            slice::from_raw_parts(self.$counted_field as *const u8, size)
++                        };
++                        data.extend_from_slice(&$counted_field);
++                    } else {
++                        data.extend(iter::repeat(0u8).take(size));
++                    };
++
++                )*
++                data
++            }
++
++            unsafe fn read_from(&mut self, mut buf: &[u8]) {
++                // FIXME be robust against malicious scheme implementations by returning an error
++                // when the buf is the wrong size
++                let noncounted_fields = buf.split_off(..size_of::<${concat(__, $mem_ty, Noncounted)}>()).unwrap();
++
++                $(
++                    let size = self.$counted_by as usize * size_of::<$el>();
++                    let $counted_field = buf.split_off(..size).unwrap();
++                    if self.$counted_field as usize != 0 {
++                        unsafe {
++                            slice::from_raw_parts_mut(self.$counted_field as *mut u8, size).copy_from_slice($counted_field);
++                        }
++                    }
++                )*
++
++                assert!(buf.is_empty());
++
++                let noncounted_fields = unsafe { &*core::ptr::from_ref(noncounted_fields).cast::<${concat(__, $mem_ty, Noncounted)}>() };
++                $(self.$noncounted_field = noncounted_fields.$noncounted_field;)*
++            }
++        }
++
++        impl<'a> $mem_ty<'a> {
++            pub fn with(
++                mut buf: &'a mut [u8],
++                f: impl FnOnce($mem_ty<'a>) -> syscall::Result<usize>,
++            ) -> syscall::Result<usize> {
++                let noncounted_fields = buf.split_off_mut(..size_of::<${concat(__, $mem_ty, Noncounted)}>())
++                    .ok_or(syscall::Error::new(syscall::EINVAL))?;
++                let noncounted_fields = unsafe { &mut *core::ptr::from_mut(noncounted_fields).cast::<${concat(__, $mem_ty, Noncounted)}>() };
++
++                $(
++                    let $counted_field = buf.split_off_mut(..noncounted_fields.$counted_by as usize * size_of::<$el>())
++                        .ok_or(syscall::Error::new(syscall::EINVAL))?;
++                    let $counted_field = unsafe {
++                        slice::from_raw_parts_mut(core::ptr::from_mut($counted_field).cast::<$el>(), noncounted_fields.$counted_by as usize)
++                    };
++                )*
++
++                if !buf.is_empty() {
++                    return Err(syscall::Error::new(syscall::EINVAL));
++                }
++
++
++                f($mem_ty {
++                    noncounted_fields,
++                    $($counted_field,)*
++                })
++            }
++
++            $(
++                pub fn $noncounted_field(&self) -> $noncounted_ty {
++                    self.noncounted_fields.$noncounted_field
++                }
++
++                /// Should not be called for fields used as array length
++                pub fn ${concat(set_, $noncounted_field)}(&mut self, data: $noncounted_ty) {
++                    self.noncounted_fields.$noncounted_field = data;
++                }
++            )*
++
++            $(
++                pub fn $counted_field(&self) -> &[$el] {
++                    self.$counted_field
++                }
++
++                pub fn ${concat(set_, $counted_field)}(&mut self, data: &[$el]) {
++                    let copied_count = cmp::min(data.len(), self.$counted_field.len());
++                    self.$counted_field[..copied_count].copy_from_slice(&data[..copied_count]);
++                    self.noncounted_fields.$counted_by = data.len() as _;
++                }
++            )*
++        }
++    };
++}
+diff --git a/redox-ioctl/src/lib.rs b/redox-ioctl/src/lib.rs
+new file mode 100644
+index 00000000..f9621edf
+--- /dev/null
++++ b/redox-ioctl/src/lib.rs
+@@ -0,0 +1,13 @@
++#![feature(macro_metavar_expr_concat)]
++#![deny(unsafe_op_in_unsafe_fn)]
++#![no_std]
++
++extern crate alloc;
++
++#[macro_use]
++mod ioctl_data;
++pub use ioctl_data::IoctlData;
++
++pub mod drm;
++
++pub mod virtgpu;
+diff --git a/redox-ioctl/src/virtgpu.rs b/redox-ioctl/src/virtgpu.rs
+new file mode 100644
+index 00000000..62a7ec2d
+--- /dev/null
++++ b/redox-ioctl/src/virtgpu.rs
+@@ -0,0 +1,225 @@
++//! virtio-gpu DRM driver ioctls (Linux include/uapi/drm/virtgpu_drm.h), plus the generic
++//! GEM_CLOSE they rely on. Function codes are the DRM ioctl numbers, so driver-specific
++//! ioctls are `DRM_COMMAND_BASE (0x40) + nr`.
++#![allow(non_camel_case_types)]
++
++use alloc::vec::Vec;
++use core::{cmp, iter, mem, slice};
++
++pub const DRM_COMMAND_BASE: u64 = 0x40;
++
++pub const GEM_CLOSE: u64 = 0x09;
++pub const VIRTGPU_MAP: u64 = DRM_COMMAND_BASE + 0x01;
++pub const VIRTGPU_EXECBUFFER: u64 = DRM_COMMAND_BASE + 0x02;
++pub const VIRTGPU_GETPARAM: u64 = DRM_COMMAND_BASE + 0x03;
++pub const VIRTGPU_RESOURCE_CREATE: u64 = DRM_COMMAND_BASE + 0x04;
++pub const VIRTGPU_RESOURCE_INFO: u64 = DRM_COMMAND_BASE + 0x05;
++pub const VIRTGPU_TRANSFER_FROM_HOST: u64 = DRM_COMMAND_BASE + 0x06;
++pub const VIRTGPU_TRANSFER_TO_HOST: u64 = DRM_COMMAND_BASE + 0x07;
++pub const VIRTGPU_WAIT: u64 = DRM_COMMAND_BASE + 0x08;
++pub const VIRTGPU_GET_CAPS: u64 = DRM_COMMAND_BASE + 0x09;
++pub const VIRTGPU_CONTEXT_INIT: u64 = DRM_COMMAND_BASE + 0x0b;
++
++pub const VIRTGPU_PARAM_3D_FEATURES: u64 = 1;
++pub const VIRTGPU_PARAM_CAPSET_QUERY_FIX: u64 = 2;
++pub const VIRTGPU_PARAM_RESOURCE_BLOB: u64 = 3;
++pub const VIRTGPU_PARAM_HOST_VISIBLE: u64 = 4;
++pub const VIRTGPU_PARAM_CROSS_DEVICE: u64 = 5;
++pub const VIRTGPU_PARAM_CONTEXT_INIT: u64 = 6;
++pub const VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS: u64 = 7;
++
++pub const VIRTGPU_WAIT_NOWAIT: u32 = 1;
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct drm_gem_close {
++    pub handle: u32,
++    pub pad: u32,
++}
++define_ioctl_data! {
++    struct drm_gem_close, DrmGemClose {
++        handle: u32,
++        pad: u32,
++    }
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct drm_virtgpu_map {
++    pub offset: u64,
++    pub handle: u32,
++    pub pad: u32,
++}
++define_ioctl_data! {
++    struct drm_virtgpu_map, DrmVirtgpuMap {
++        offset: u64,
++        handle: u32,
++        pad: u32,
++    }
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct drm_virtgpu_execbuffer {
++    pub flags: u32,
++    pub size: u32,
++    pub command: u64,
++    pub bo_handles: u64,
++    pub num_bo_handles: u32,
++    pub fence_fd: i32,
++    pub ring_idx: u32,
++    pub syncobj_stride: u32,
++    pub num_in_syncobjs: u32,
++    pub num_out_syncobjs: u32,
++    pub in_syncobjs: u64,
++    pub out_syncobjs: u64,
++}
++define_ioctl_data! {
++    struct drm_virtgpu_execbuffer, DrmVirtgpuExecbuffer {
++        flags: u32,
++        size: u32,
++        command: u64 [array<u8, size>],
++        bo_handles: u64 [array<u32, num_bo_handles>],
++        num_bo_handles: u32,
++        fence_fd: i32,
++        ring_idx: u32,
++        syncobj_stride: u32,
++        num_in_syncobjs: u32,
++        num_out_syncobjs: u32,
++        in_syncobjs: u64,
++        out_syncobjs: u64,
++    }
++}
++
++/// `value` is a user pointer to a u64 in the C API. On the wire it carries the value itself:
++/// relibc dereferences it on the way back.
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct drm_virtgpu_getparam {
++    pub param: u64,
++    pub value: u64,
++}
++define_ioctl_data! {
++    struct drm_virtgpu_getparam, DrmVirtgpuGetparam {
++        param: u64,
++        value: u64,
++    }
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct drm_virtgpu_resource_create {
++    pub target: u32,
++    pub format: u32,
++    pub bind: u32,
++    pub width: u32,
++    pub height: u32,
++    pub depth: u32,
++    pub array_size: u32,
++    pub last_level: u32,
++    pub nr_samples: u32,
++    pub flags: u32,
++    pub bo_handle: u32,
++    pub res_handle: u32,
++    pub size: u32,
++    pub stride: u32,
++}
++define_ioctl_data! {
++    struct drm_virtgpu_resource_create, DrmVirtgpuResourceCreate {
++        target: u32,
++        format: u32,
++        bind: u32,
++        width: u32,
++        height: u32,
++        depth: u32,
++        array_size: u32,
++        last_level: u32,
++        nr_samples: u32,
++        flags: u32,
++        bo_handle: u32,
++        res_handle: u32,
++        size: u32,
++        stride: u32,
++    }
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct drm_virtgpu_resource_info {
++    pub bo_handle: u32,
++    pub res_handle: u32,
++    pub size: u32,
++    pub blob_mem: u32,
++}
++define_ioctl_data! {
++    struct drm_virtgpu_resource_info, DrmVirtgpuResourceInfo {
++        bo_handle: u32,
++        res_handle: u32,
++        size: u32,
++        blob_mem: u32,
++    }
++}
++
++/// drm_virtgpu_3d_transfer_{to,from}_host share this layout (box flattened).
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct drm_virtgpu_3d_transfer {
++    pub bo_handle: u32,
++    pub x: u32,
++    pub y: u32,
++    pub z: u32,
++    pub w: u32,
++    pub h: u32,
++    pub d: u32,
++    pub level: u32,
++    pub offset: u32,
++    pub stride: u32,
++    pub layer_stride: u32,
++}
++define_ioctl_data! {
++    struct drm_virtgpu_3d_transfer, DrmVirtgpu3dTransfer {
++        bo_handle: u32,
++        x: u32,
++        y: u32,
++        z: u32,
++        w: u32,
++        h: u32,
++        d: u32,
++        level: u32,
++        offset: u32,
++        stride: u32,
++        layer_stride: u32,
++    }
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct drm_virtgpu_3d_wait {
++    pub handle: u32,
++    pub flags: u32,
++}
++define_ioctl_data! {
++    struct drm_virtgpu_3d_wait, DrmVirtgpu3dWait {
++        handle: u32,
++        flags: u32,
++    }
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy)]
++pub struct drm_virtgpu_get_caps {
++    pub cap_set_id: u32,
++    pub cap_set_ver: u32,
++    pub addr: u64,
++    pub size: u32,
++    pub pad: u32,
++}
++define_ioctl_data! {
++    struct drm_virtgpu_get_caps, DrmVirtgpuGetCaps {
++        cap_set_id: u32,
++        cap_set_ver: u32,
++        addr: u64 [array<u8, size>],
++        size: u32,
++        pad: u32,
++    }
++}

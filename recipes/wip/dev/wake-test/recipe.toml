@@ -1,0 +1,7 @@
+# Temporary: checks that epoll wakes on cross-thread pipe/socket writes
+[build]
+template = "custom"
+script = """
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+${CC} -O1 -o "${COOKBOOK_STAGE}/usr/bin/wake-test" "${COOKBOOK_RECIPE}/wake.c" -lpthread
+"""

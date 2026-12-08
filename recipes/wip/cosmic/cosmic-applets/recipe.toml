@@ -1,10 +1,86 @@
-#TODO compile and test
+#TODO more applets (audio, network, ... need Linux services)
+# Pinned to the revision cosmic-app-library's Redox fork builds against,
+# since the Redox libcosmic fork predates cosmic-launch.
 [source]
 git = "https://github.com/pop-os/cosmic-applets"
-shallow_clone = true
+rev = "6e74e90ea27955e9f2292827fe36a9b0fda9e1e7"
+
 [build]
-template = "cargo"
-cargopackages = [
-    "cosmic-applet-time",
-    #"cosmic-applet-audio",
+template = "custom"
+dependencies = [
+    "gettext",
+    "libwayland",
+    "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
+
+# Build from a copy with Redox patches appended to the workspace manifest
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+# App list: no memfd_create on Redox (window previews use a shm object instead)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-app-list.patch"
+# Only keep the workspace members we build (the others need Linux-only crates)
+python3 - ./src/Cargo.toml <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+keep = '"cosmic-app-list", "cosmic-app-list/cosmic-app-list-config", "cosmic-applet-time", "cosmic-panel-button", "cosmic-applets-config"'
+i = s.index("default-members = ["); j = s.index("]", i)
+s = s[:i] + s[j + 1:]
+i = s.index("members = ["); j = s.index("]", i)
+s = s[:i] + "members = [" + keep + s[j:]
+# Render on the GPU with wgpu (see ../redox-wgpu/redox-wgpu.sh)
+a = 'libcosmic = { git = "https://github.com/pop-os/libcosmic", default-features = false, features = ['
+assert s.count(a) == 1
+s = s.replace(a, a + ' "wgpu",')
+open(p, 'w').write(s)
+PY
+cat >> ./src/Cargo.toml <<'PATCH'
+
+[patch.'https://github.com/pop-os/libcosmic']
+libcosmic = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+cosmic-config = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+
+[patch.'https://github.com/pop-os/winit']
+winit = { git = "https://github.com/jackpot51/winit", branch = "redox-wayland-pop" }
+
+[patch.crates-io]
+rustix = { git = "https://github.com/bytecodealliance/rustix.git" }
+zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+wayland-backend = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-client = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-cursor = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-egl = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-misc = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-wlr = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-server = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+PATCH
+# Seed the lockfile from cosmic-app-library, a known-good set of crates for the
+# Redox libcosmic fork (otherwise cargo picks a cosmic-text that iced can't use)
+cp -v "${COOKBOOK_RECIPE}/redox-Cargo.lock" ./src/Cargo.lock
+. "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
+redox_wgpu ./src/Cargo.toml 8c5f2d3
+cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+COOKBOOK_SOURCE="${PWD}/src"
+COOKBOOK_CARGO_FLAGS=()
+cookbook_cargo_packages cosmic-app-list cosmic-applet-time cosmic-panel-button
+
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor"
+for d in cosmic-app-list cosmic-applet-time cosmic-panel-app-button; do
+    cp -v src/$d/data/*.desktop "${COOKBOOK_STAGE}/usr/share/applications/"
+    if [ -d src/$d/data/icons ]; then cp -rv src/$d/data/icons/. "${COOKBOOK_STAGE}/usr/share/icons/hicolor/"; fi
+done
+# Default config (dock favorites)
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/cosmic"
+cp -rv src/cosmic-app-list/data/default_schema/. "${COOKBOOK_STAGE}/usr/share/cosmic/"
+"""
+
+[package]
+dependencies = [
+    "libwayland",
+    "libxkbcommon",
+    # libEGL/libGLESv2 for wgpu (loaded at run time)
+    "mesa",
 ]

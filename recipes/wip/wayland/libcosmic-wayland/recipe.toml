@@ -3,14 +3,33 @@
 git = "https://github.com/jackpot51/libcosmic.git"
 branch = "redox-wayland"
 shallow_clone = true
+patches = [
+    # iced: WebGL2-level wgpu limits for GLES 3.0 (virgl); log renderer fallback
+    "redox-wgpu.patch",
+]
 [build]
 dependencies = [
     "libwayland",
     "libxkbcommon",
+    "mesa",
 ]
 template = "custom"
 script = """
 DYNAMIC_INIT
+# Render with wgpu (GL backend over Mesa EGL), falling back to tiny-skia
+sed -i 's/#"wgpu",/"wgpu",/' "${COOKBOOK_SOURCE}/examples/application/Cargo.toml"
+# Log to stderr (RUST_LOG), so renderer selection can be seen
+sed -i 's|^    // tracing_subscriber::fmt::init();|    tracing_subscriber::fmt::init();|; s|^    // let _ = tracing_log::LogTracer::init();|    let _ = tracing_log::LogTracer::init();|' "${COOKBOOK_SOURCE}/examples/application/src/main.rs"
+# wgpu-hal and glyphon fixes for virgl (see ../../cosmic/redox-wgpu/redox-wgpu.sh);
+# iced's are applied as a source patch above
+git -C "${COOKBOOK_SOURCE}" checkout -- Cargo.lock
+. "${COOKBOOK_RECIPE}/../../cosmic/redox-wgpu/redox-wgpu.sh"
+redox_wgpu "${COOKBOOK_SOURCE}/Cargo.toml"
+# Lock the patched crates without moving any other locked version
+cargo metadata --manifest-path "${COOKBOOK_SOURCE}/Cargo.toml" --offline --format-version 1 > /dev/null
 cookbook_cargo_packages application
 mv "${COOKBOOK_STAGE}/usr/bin/application" "${COOKBOOK_STAGE}/usr/bin/libcosmic-wayland_application"
 """
+
+[package]
+dependencies = ["libwayland", "libxkbcommon", "mesa"]

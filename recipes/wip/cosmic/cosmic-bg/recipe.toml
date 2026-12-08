@@ -1,12 +1,55 @@
-#TODO compile and test
+# Desktop background (wallpaper) layer for COSMIC
 [source]
 git = "https://github.com/pop-os/cosmic-bg"
 shallow_clone = true
+
 [build]
-template = "cargo"
-cargoflags = ["--no-default-features"]
-#dev-dependencies = ["host:mold"]
+template = "custom"
 dependencies = [
     "libwayland",
     "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+# Build from a copy with Redox patches appended to the manifest
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+cat >> ./src/Cargo.toml <<'PATCH'
+
+[patch.'https://github.com/pop-os/libcosmic']
+cosmic-config = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+
+[patch.crates-io]
+rustix = { git = "https://github.com/bytecodealliance/rustix.git" }
+wayland-backend = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-client = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-cursor = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-wlr = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+PATCH
+cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+COOKBOOK_SOURCE="${PWD}/src"
+# Without "avif": it needs the dav1d C library
+cookbook_cargo --no-default-features
+
+# Default config (cosmic-config's system defaults): the upstream default image
+# isn't in cosmic-wallpapers, so use one that is
+WALLPAPER=/usr/share/backgrounds/cosmic/webb-inspired-wallpaper-system76.jpg
+APPID=com.system76.CosmicBackground
+for mode in "" dark light; do
+    case "${mode}" in
+        dark) src=src/data/dark/v1; dst="${APPID}.Dark" ;;
+        light) src=src/data/light/v1; dst="${APPID}.Light" ;;
+        *) src=src/data/v1; dst="${APPID}" ;;
+    esac
+    mkdir -pv "${COOKBOOK_STAGE}/usr/share/cosmic/${dst}/v1"
+    sed 's|Path("[^"]*")|Path("'"${WALLPAPER}"'")|' "${src}/all" > "${COOKBOOK_STAGE}/usr/share/cosmic/${dst}/v1/all"
+done
+"""
+
+[package]
+dependencies = [
+    "libwayland",
+    "libxkbcommon",
+    "cosmic-wallpapers",
 ]

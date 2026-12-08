@@ -1,0 +1,21 @@
+diff -ru a/cosmic-panel-bin/src/main.rs b/cosmic-panel-bin/src/main.rs
+--- a/cosmic-panel-bin/src/main.rs	2026-12-07 18:34:45
++++ b/cosmic-panel-bin/src/main.rs	2026-12-07 18:34:45
+@@ -214,9 +214,14 @@
+                 tracing::trace!("Applet Message: {msg:?}");
+                 match msg {
+                     space::AppletMsg::NewProcess(id, process) => {
+-                        if let Ok(key) = process_manager.start(process).await {
+-                            let entry = process_ids.entry(id).or_default();
+-                            entry.push(key);
++                        info!("Applet process for {id}: starting");
++                        match process_manager.start(process).await {
++                            Ok(key) => {
++                                info!("Applet process for {id}: started");
++                                let entry = process_ids.entry(id).or_default();
++                                entry.push(key);
++                            },
++                            Err(err) => error!(?err, "Applet process for {id}: failed to start"),
+                         }
+                     },
+                     space::AppletMsg::NewNotificationsProcess(

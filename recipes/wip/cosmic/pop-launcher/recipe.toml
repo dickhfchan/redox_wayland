@@ -1,0 +1,64 @@
+# pop-launcher: search service behind cosmic-launcher (one binary; each plugin is
+# a symlink to it, selected by argv[0]). Pinned to the cosmic-applets era.
+[source]
+git = "https://github.com/pop-os/launcher"
+rev = "5b868510716673b31a650488401489898352e2d9"
+patches = [
+    # Leave out the PulseAudio plugin (pidfd is Linux only)
+    "redox.patch",
+]
+
+[build]
+template = "custom"
+dependencies = [
+    "libwayland",
+    "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+cat >> ./src/Cargo.toml <<'PATCH'
+
+[patch.crates-io]
+rustix = { git = "https://github.com/bytecodealliance/rustix.git" }
+zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+zbus_macros = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+zbus_names = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+zvariant = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+zvariant_derive = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+zvariant_utils = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+wayland-backend = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-client = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-cursor = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-wlr = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-server = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-scanner = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+PATCH
+# The upstream lock pins registry versions older than the Redox forks above,
+# which would leave the patches unused: move just those crates to the forks
+cargo update --manifest-path ./src/Cargo.toml \\
+    -p rustix@1.1.2 -p zbus -p wayland-backend -p wayland-client -p wayland-cursor \\
+    -p wayland-protocols -p wayland-protocols-wlr -p wayland-sys -p wayland-server -p wayland-scanner \\
+    -p zbus_macros -p zbus_names -p zvariant -p zvariant_derive -p zvariant_utils
+cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+COOKBOOK_SOURCE="${PWD}/src"
+COOKBOOK_CARGO_FLAGS=()
+cookbook_cargo_packages pop-launcher-bin
+mv -v "${COOKBOOK_STAGE}/usr/bin/pop-launcher-bin" "${COOKBOOK_STAGE}/usr/bin/pop-launcher"
+
+# Plugins: metadata plus a link to the binary named after the plugin
+for plugin in desktop_entries cosmic_toplevel files recent terminal web; do
+    dest="${COOKBOOK_STAGE}/usr/lib/pop-launcher/plugins/${plugin}"
+    mkdir -pv "${dest}"
+    cp -v src/plugins/src/${plugin}/*.ron "${dest}/"
+    ln -sfv /usr/bin/pop-launcher "${dest}/$(echo ${plugin} | sed 's/_/-/')"
+done
+"""
+
+[package]
+dependencies = [
+    "libwayland",
+    "libxkbcommon",
+]
