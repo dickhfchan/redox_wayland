@@ -21,7 +21,14 @@ def key(block):
 seed_head, seed = packages(open(sys.argv[1]).read())
 _, upstream = packages(open(sys.argv[2]).read())
 have = {key(b) for b in seed}
-added = [b for b in upstream if key(b) not in have and key(b)[1] and key(b)[1].startswith("git+")]
+# Repositories the recipes [patch] to Redox forks: their upstream pins would
+# keep the patch from being used
+PATCHED = ("git+https://github.com/pop-os/libcosmic",)
+added = [
+    b for b in upstream
+    if key(b) not in have and key(b)[1] and key(b)[1].startswith("git+")
+    and not key(b)[1].rstrip("/").startswith(PATCHED)
+]
 out = seed_head + "".join(b.rstrip("\n") + "\n\n" for b in seed + added)
 open(sys.argv[3], "w").write(out)
 print(f"merge-lock: {len(seed)} seed packages, {len(added)} git packages from upstream")

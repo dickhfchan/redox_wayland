@@ -15,6 +15,7 @@ cosmic-notifications = "source"
 pop-launcher = "source"
 cosmic-launcher = "source"
 cosmic-settings = "source"
+cosmic-workspaces = "source"
 tokio-pipe-test = "source"
 cosmic-app-library = "source"
 libcosmic-wayland = "source"
@@ -88,6 +89,8 @@ cosmic-notifications > /tmp/cosmic-notifications.log 2>&1 &
 # Launcher in the background (as upstream cosmic-session does), so the first
 # Super press shows it instead of starting it
 cosmic-launcher > /tmp/cosmic-launcher.log 2>&1 &
+# The workspaces overview starts hidden; Super+W toggles the running instance
+cosmic-workspaces > /tmp/cosmic-workspaces.log 2>&1 &
 cosmic-panel > /tmp/cosmic-panel.log 2>&1 &
 wait
 """
@@ -117,7 +120,7 @@ data = """[
 
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_wings"
-data = """Some((["com.system76.CosmicPanelAppButton"], []))"""
+data = """Some((["com.system76.CosmicPanelAppButton", "com.system76.CosmicAppletWorkspaces"], []))"""
 
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center"
@@ -132,6 +135,7 @@ data = """{
     HomeFolder: "cosmic-files /home/root",
     Launcher: "cosmic-launcher",
     Terminal: "cosmic-term",
+    WorkspaceOverview: "cosmic-workspaces",
 }"""
 
 # Boot straight into cosmic-comp on the display (native Redox backend), like a

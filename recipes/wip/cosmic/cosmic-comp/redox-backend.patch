@@ -65,10 +65,10 @@ index 58526b2..c12be06 100644
      };
 diff --git a/src/backend/redox.rs b/src/backend/redox.rs
 new file mode 100644
-index 0000000..c0ae7f2
+index 0000000..2b910da
 --- /dev/null
 +++ b/src/backend/redox.rs
-@@ -0,0 +1,1338 @@
+@@ -0,0 +1,1346 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +//! Native Redox OS backend.
@@ -661,10 +661,18 @@ index 0000000..c0ae7f2
 +        let started = Instant::now();
 +        let hw_cursor = self.update_hw_cursor(state);
 +        self.stats.tick();
-+        // `touch /tmp/redox-screendump` -> /tmp/screen.ppm (quarter size)
++        // `touch /tmp/redox-screendump` -> /tmp/screen.ppm (quarter size);
++        // a number in the file sets the downscale factor (1 = full size)
 +        self.stats.ticks = self.stats.ticks.wrapping_add(1);
-+        let dump = self.stats.ticks % 30 == 0
-+            && std::fs::remove_file("/tmp/redox-screendump").is_ok();
++        let dump_scale = if self.stats.ticks % 30 == 0 {
++            std::fs::read_to_string("/tmp/redox-screendump").ok().map(|s| {
++                let _ = std::fs::remove_file("/tmp/redox-screendump");
++                s.trim().parse::<usize>().ok().filter(|&n| (1..=8).contains(&n)).unwrap_or(4)
++            })
++        } else {
++            None
++        };
++        let dump = dump_scale.is_some();
 +        let age = if self.rendered_once { 1 } else { 0 };
 +        let gpu_fb = self.gpu.as_ref().map(|gpu| gpu.fb);
 +        let mut fb = match &mut self.gpu {
@@ -767,7 +775,7 @@ index 0000000..c0ae7f2
 +                            .with_context(|| "Failed to map frame")?;
 +                        self.scanout.copy_in(full, pixels);
 +                    }
-+                    match self.scanout.dump("/tmp/screen.ppm", 4) {
++                    match self.scanout.dump("/tmp/screen.ppm", dump_scale.unwrap_or(4)) {
 +                        Ok(()) => info!("redox: wrote /tmp/screen.ppm"),
 +                        Err(err) => warn!(?err, "redox: screen dump failed"),
 +                    }
@@ -1423,6 +1431,127 @@ index 76426c5..ec7903b 100644
      pub fn get_named_cursor(&mut self, shape: CursorIcon) -> &Cursor {
          self.cursors
              .entry(shape)
+diff --git a/src/input/actions.rs b/src/input/actions.rs
+index 4cecbe2..9f00954 100644
+--- a/src/input/actions.rs
++++ b/src/input/actions.rs
+@@ -136,6 +136,11 @@ impl State {
+     ) {
+         use shortcuts::Action;
+ 
++        #[cfg(target_os = "redox")]
++        if std::path::Path::new("/tmp/redox-keylog").exists() {
++            tracing::info!(?action, ?pattern, "redox: shortcut");
++        }
++
+         match action {
+             Action::Terminate => {
+                 self.common.should_stop = true;
+@@ -297,6 +302,10 @@ impl State {
+                     &mut self.common.workspace_state.update(),
+                     &self.common.event_loop_handle,
+                 );
++                #[cfg(target_os = "redox")]
++                if std::path::Path::new("/tmp/redox-keylog").exists() {
++                    tracing::info!(workspace, ok = res.is_ok(), moved = matches!(res, Ok(Some(_))), "redox: move to workspace");
++                }
+                 if let Ok(Some((target, _point))) = res {
+                     Shell::set_focus(
+                         self,
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index 17354b7..4185e12 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -1591,6 +1591,20 @@ impl State {
+         let key_matches = |binding_key: Keysym| -> bool {
+             raw_syms.contains(&binding_key) || latin_sym.is_some_and(|sym| sym == binding_key)
+         };
++        #[cfg(target_os = "redox")]
++        if std::path::Path::new("/tmp/redox-keylog").exists() {
++            tracing::info!(
++                code = ?event.key_code(),
++                state = ?event.state(),
++                ?raw_syms,
++                ?latin_sym,
++                ctrl = modifiers.ctrl,
++                alt = modifiers.alt,
++                shift = modifiers.shift,
++                logo = modifiers.logo,
++                "redox: key"
++            );
++        }
+ 
+         let mut shell = self.common.shell.write();
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index 0fbb38d..14726dc 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,7 +6,6 @@ use smithay::{
+         calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
+         wayland_server::{Display, DisplayHandle},
+     },
+-    wayland::socket::ListeningSocketSource,
+ };
+ 
+ use anyhow::{Context, Result};
+@@ -250,22 +249,44 @@ fn init_wayland_display(
+     let display = Display::new().unwrap();
+     let handle = display.handle();
+ 
+-    let source = ListeningSocketSource::new_auto().unwrap();
+-    let socket_name = source.socket_name().to_os_string();
++    // Like smithay's ListeningSocketSource, but a failed accept() (e.g. a
++    // client that disconnected before we got to it, EPIPE on Redox) is logged
++    // instead of stopping the event loop and with it the whole session.
++    let listener = smithay::reexports::wayland_server::ListeningSocket::bind_auto("wayland", 1..33)
++        .with_context(|| "Failed to bind the wayland socket.")?;
++    let socket_name = listener
++        .socket_name()
++        .map(|name| name.to_os_string())
++        .with_context(|| "Wayland socket has no name.")?;
+     info!("Listening on {:?}", socket_name);
+ 
+     event_loop
+         .handle()
+-        .insert_source(source, |client_stream, _, state| {
+-            let client_state = state.new_client_state();
+-            if let Err(err) = state
+-                .common
+-                .display_handle
+-                .insert_client(client_stream, Arc::new(client_state))
+-            {
+-                warn!(?err, "Error adding wayland client")
+-            };
+-        })
++        .insert_source(
++            Generic::new(listener, Interest::READ, Mode::Level),
++            |_, listener, state| {
++                loop {
++                    match listener.accept() {
++                        Ok(Some(client_stream)) => {
++                            let client_state = state.new_client_state();
++                            if let Err(err) = state
++                                .common
++                                .display_handle
++                                .insert_client(client_stream, Arc::new(client_state))
++                            {
++                                warn!(?err, "Error adding wayland client")
++                            };
++                        }
++                        Ok(None) => break,
++                        Err(err) => {
++                            warn!(?err, "Failed to accept wayland client");
++                            break;
++                        }
++                    }
++                }
++                Ok(PostAction::Continue)
++            },
++        )
+         .with_context(|| "Failed to init the wayland socket source.")?;
+     event_loop
+         .handle()
 diff --git a/src/logger/mod.rs b/src/logger/mod.rs
 index 3e5347d..5f427ef 100644
 --- a/src/logger/mod.rs

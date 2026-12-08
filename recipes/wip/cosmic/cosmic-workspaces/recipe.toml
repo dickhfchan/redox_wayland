@@ -1,0 +1,82 @@
+# COSMIC workspaces overview (Super+W): workspaces and window thumbnails.
+# Pinned to the cosmic-applets era (the Redox libcosmic fork is older than main).
+# Thumbnails are captured into shared memory (force-shm-screencopy), not dmabufs.
+[source]
+git = "https://github.com/pop-os/cosmic-workspaces-epoch"
+rev = "22bef1b596ff452be79cf4ae5cefb02a9f6ac46e"
+
+[build]
+template = "custom"
+dependencies = [
+    "gettext",
+    "libwayland",
+    "libxkbcommon",
+    "mesa",
+]
+script = """
+DYNAMIC_INIT
+export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+cat >> ./src/Cargo.toml <<'PATCH'
+
+[patch.'https://github.com/pop-os/libcosmic']
+libcosmic = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+cosmic-config = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
+
+[patch.'https://github.com/pop-os/winit']
+winit = { git = "https://github.com/jackpot51/winit", branch = "redox-wayland-pop" }
+
+[patch.crates-io]
+rustix = { git = "https://github.com/bytecodealliance/rustix.git" }
+zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
+wayland-backend = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-client = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-cursor = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-egl = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-misc = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-protocols-wlr = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-server = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
+PATCH
+# Lock: the Redox libcosmic fork's known-good crates, plus upstream's pinned git deps
+python3 "${COOKBOOK_RECIPE}/../cosmic-settings/merge-lock.py" "${COOKBOOK_RECIPE}/../cosmic-applets/redox-Cargo.lock" ./src/Cargo.lock ./src/Cargo.lock
+. "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
+redox_wgpu ./src/Cargo.toml 8c5f2d3
+sed -i "/^\\[patch\\.'https:\\/\\/github\\.com\\/pop-os\\/libcosmic'\\]/a iced_futures = { path = '${PWD}/redox-wgpu-crates/libcosmic/iced/futures' }" ./src/Cargo.toml
+# cosmic-comp-config without libinput/udev (see ../cosmic-settings)
+rm -rf ./redox-crates && mkdir -p ./redox-crates
+cp -r "$(ls -d "${CARGO_HOME:-${HOME}/.cargo}"/git/checkouts/cosmic-comp-*/df7819b | head -n 1)/cosmic-comp-config" ./redox-crates/
+patch -d ./redox-crates/cosmic-comp-config -p1 < "${COOKBOOK_RECIPE}/../cosmic-settings/comp-config-input-optional.patch"
+python3 - ./src/Cargo.toml <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = 'branch = "action-on-typing" }'
+assert s.count(a) == 1
+s = s.replace(a, 'branch = "action-on-typing", default-features = false }')
+open(p, 'w').write(s)
+PY
+cat >> ./src/Cargo.toml <<PATCH
+
+[patch.'https://github.com/pop-os/cosmic-comp']
+cosmic-comp-config = { path = '${PWD}/redox-crates/cosmic-comp-config' }
+PATCH
+# drm 0.14.1 (for gbm) is built on rustix 0.38, which has no major()/minor() on
+# Redox; 0.14.2 uses rustix 1 (as in cosmic-comp)
+cargo update --manifest-path ./src/Cargo.toml -p drm@0.14.1 --precise 0.14.2
+cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+COOKBOOK_SOURCE="${PWD}/src"
+COOKBOOK_CARGO_FLAGS=(--no-default-features --features wgpu,force-shm-screencopy)
+cookbook_cargo_packages cosmic-workspaces
+
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor/scalable/apps"
+cp -v src/data/com.system76.CosmicWorkspaces.desktop "${COOKBOOK_STAGE}/usr/share/applications/"
+cp -v src/data/com.system76.CosmicWorkspaces.svg "${COOKBOOK_STAGE}/usr/share/icons/hicolor/scalable/apps/"
+"""
+
+[package]
+dependencies = [
+    "libwayland",
+    "libxkbcommon",
+    "mesa",
+]

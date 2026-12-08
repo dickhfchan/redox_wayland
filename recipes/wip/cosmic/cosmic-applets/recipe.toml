@@ -24,7 +24,7 @@ patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-app-list.patch"
 python3 - ./src/Cargo.toml <<'PY'
 import sys
 p = sys.argv[1]; s = open(p).read()
-keep = '"cosmic-app-list", "cosmic-app-list/cosmic-app-list-config", "cosmic-applet-time", "cosmic-panel-button", "cosmic-applets-config"'
+keep = '"cosmic-app-list", "cosmic-app-list/cosmic-app-list-config", "cosmic-applet-time", "cosmic-applet-workspaces", "cosmic-panel-button", "cosmic-applets-config"'
 i = s.index("default-members = ["); j = s.index("]", i)
 s = s[:i] + s[j + 1:]
 i = s.index("members = ["); j = s.index("]", i)
@@ -65,10 +65,10 @@ redox_wgpu ./src/Cargo.toml 8c5f2d3
 cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
 COOKBOOK_SOURCE="${PWD}/src"
 COOKBOOK_CARGO_FLAGS=()
-cookbook_cargo_packages cosmic-app-list cosmic-applet-time cosmic-panel-button
+cookbook_cargo_packages cosmic-app-list cosmic-applet-time cosmic-applet-workspaces cosmic-panel-button
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor"
-for d in cosmic-app-list cosmic-applet-time cosmic-panel-app-button; do
+for d in cosmic-app-list cosmic-applet-time cosmic-applet-workspaces cosmic-panel-app-button; do
     cp -v src/$d/data/*.desktop "${COOKBOOK_STAGE}/usr/share/applications/"
     if [ -d src/$d/data/icons ]; then cp -rv src/$d/data/icons/. "${COOKBOOK_STAGE}/usr/share/icons/hicolor/"; fi
 done
