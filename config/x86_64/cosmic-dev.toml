@@ -91,8 +91,26 @@ cosmic-notifications > /tmp/cosmic-notifications.log 2>&1 &
 cosmic-launcher > /tmp/cosmic-launcher.log 2>&1 &
 # The workspaces overview starts hidden; Super+W toggles the running instance
 cosmic-workspaces > /tmp/cosmic-workspaces.log 2>&1 &
-cosmic-panel > /tmp/cosmic-panel.log 2>&1 &
+# Restarted if it exits, as upstream cosmic-session does (without the panel
+# there is no dock or App Library button)
+(while true; do cosmic-panel >> /tmp/cosmic-panel.log 2>&1; sleep 2; done) &
 wait
+"""
+
+# The open/save dialog of COSMIC apps (cosmic-files' dialog) is a window of
+# its own with this app_id. Upstream has no entry for it, so the dock showed a
+# generic gear while a dialog was open; show the Files icon instead. Hidden
+# from the App Library.
+[[files]]
+path = "/usr/share/applications/com.system76.CosmicFilesDialog.desktop"
+data = """
+[Desktop Entry]
+Type=Application
+Name=File Chooser
+Comment=Open and save dialog of COSMIC apps
+Icon=com.system76.CosmicFiles
+Exec=cosmic-files
+NoDisplay=true
 """
 
 # Minimal panel: App Library button on the left, clock in the center.
@@ -166,6 +184,9 @@ export XDG_CURRENT_DESKTOP=COSMIC
 export XDG_SESSION_DESKTOP=COSMIC
 export XDG_SESSION_TYPE=wayland
 export HOME=/home/root
+# Session processes start in the home directory, as with a Linux login (Files
+# opens its working directory when started without a path)
+cd "$HOME"
 export RUST_BACKTRACE=1
 export RUST_LOG="info"
 # llvmpipe's worker threads hang inside Wayland clients on Redox, so clients

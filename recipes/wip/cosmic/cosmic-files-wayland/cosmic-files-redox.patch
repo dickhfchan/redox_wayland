@@ -23,3 +23,16 @@ index 1cd29aa..176e066 100644
              };
              graphics::text::Paragraph::with_text(text)
                  .min_bounds()
+diff --git a/src/dialog.rs b/src/dialog.rs
+--- a/src/dialog.rs
++++ b/src/dialog.rs
+@@ -273,7 +273,8 @@
+             ..Default::default()
+         };
+ 
+-        #[cfg(target_os = "linux")]
++        // Redox too: the Wayland app_id (docks match windows to desktop entries by it)
++        #[cfg(any(target_os = "linux", target_os = "redox"))]
+         {
+             settings.platform_specific.application_id = dialog_settings.app_id;
+         }
