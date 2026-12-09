@@ -36,6 +36,25 @@ export LLVM_CONFIG="${TARGET}-llvm-config"
 export LDFLAGS+=" -lorbital"
 
 if [ "${COOKBOOK_DYNAMIC}" = "1" ]; then
+    # A second driver for virgl alone, without LLVM: the dynamic linker copies
+    # every library into each process, so with the megadriver each GL client
+    # (panel applets, every COSMIC app) carried its own 96 MiB libLLVM and spent
+    # seconds loading it. Installed as virtio_gpu_dri.so below; swrast (llvmpipe)
+    # keeps LLVM for machines without virgl. Subshell: cookbook_meson unsets the
+    # toolchain variables.
+    (
+        mkdir -p virgl-only && cd virgl-only
+        COOKBOOK_STAGE="${COOKBOOK_BUILD}/virgl-only-stage"
+        rm -rf "${COOKBOOK_STAGE}"
+        COOKBOOK_MESON_FLAGS+=(-Dshared-llvm=disabled -Degl=enabled -Dplatforms=redox,wayland -Dvulkan-drivers=)
+        cookbook_meson \
+            -Ddri-drivers-path=/usr/lib/dri \
+            -Dglx=disabled \
+            -Dllvm=disabled \
+            -Dosmesa=false \
+            -Dshader-cache=disabled \
+            -Dgallium-drivers=virgl
+    )
     # wayland: EGL for Wayland clients (wl_egl_window, swrast over wl_shm).
     # wayland-scanner comes from the build host (libwayland-bin).
     COOKBOOK_MESON_FLAGS+=(-Dshared-llvm=enabled -Degl=enabled -Dplatforms=redox,wayland -Dvulkan-drivers=swrast)
@@ -60,8 +79,13 @@ if [ -e "${DRI}/swrast_dri.so" ]; then
     rm -f "${DRI}/swrast_dri.so" "${DRI}/kms_swrast_dri.so" "${DRI}/virtio_gpu_dri.so"
     mv "${DRI}/swrast_dri.so.new" "${DRI}/swrast_dri.so"
     ln -s swrast_dri.so "${DRI}/kms_swrast_dri.so"
-    # virgl (virtio-gpu 3D, driver name "virtio_gpu") lives in the same megadriver
-    ln -s swrast_dri.so "${DRI}/virtio_gpu_dri.so"
+    # virgl (virtio-gpu 3D, driver name "virtio_gpu"): the driver without LLVM
+    VIRGL="${COOKBOOK_BUILD}/virgl-only-stage/usr/lib/dri/virtio_gpu_dri.so"
+    if [ -e "${VIRGL}" ]; then
+        cp -L "${VIRGL}" "${DRI}/virtio_gpu_dri.so"
+    else
+        ln -s swrast_dri.so "${DRI}/virtio_gpu_dri.so"
+    fi
 fi
 
 # Hack to add LLVM libs, the list can be seen from meson log and check for matches $("${LLVM_CONFIG}" --libs)
