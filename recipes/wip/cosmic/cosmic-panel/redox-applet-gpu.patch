@@ -1,0 +1,91 @@
+diff --git a/cosmic-panel-bin/src/xdg_shell_wrapper/shared_state.rs b/cosmic-panel-bin/src/xdg_shell_wrapper/shared_state.rs
+--- a/cosmic-panel-bin/src/xdg_shell_wrapper/shared_state.rs
++++ b/cosmic-panel-bin/src/xdg_shell_wrapper/shared_state.rs
+@@ -148,7 +148,15 @@
+             } else {
+                 let dmabuf_formats = renderer.dmabuf_formats().into_iter().collect_vec();
+                 let mut state = DmabufState::new();
+-                let global = state.create_global::<GlobalState>(dh, dmabuf_formats);
++                // Applets find the GPU through the main device of the default
++                // feedback. Without it Mesa fell back to software rendering
++                // (llvmpipe): every applet drew on the CPU and held ~300 MB.
++                let global = match gpu_feedback(renderer, &dmabuf_formats) {
++                    Some(feedback) => {
++                        state.create_global_with_default_feedback::<GlobalState>(dh, &feedback)
++                    },
++                    None => state.create_global::<GlobalState>(dh, dmabuf_formats),
++                };
+                 self.server_state.dmabuf_state.replace((state, global));
+             }
+         }
+@@ -227,3 +235,40 @@
+         }
+     }
+ }
++
++/// Default dmabuf feedback with the render node of the panel's own GPU (the
++/// one the compositor gave it) as main device.
++#[cfg(target_os = "redox")]
++fn gpu_feedback(
++    renderer: &smithay::backend::renderer::gles::GlesRenderer,
++    formats: &[smithay::backend::allocator::Format],
++) -> Option<smithay::wayland::dmabuf::DmabufFeedback> {
++    use smithay::{backend::egl::EGLDevice, wayland::dmabuf::DmabufFeedbackBuilder};
++    use std::os::unix::fs::MetadataExt;
++    let path = EGLDevice::device_for_display(renderer.egl_context().display())
++        .ok()
++        .and_then(|device| device.render_device_path().ok())
++        .or_else(|| {
++            // Any GPU but the boot framebuffer (VESA has no 3D)
++            EGLDevice::enumerate()
++                .ok()?
++                .filter(|device| !device.is_software())
++                .filter_map(|device| device.render_device_path().ok())
++                .find(|path| !path.to_string_lossy().contains(".vesa"))
++        })?;
++    let dev = std::fs::metadata(&path).ok()?.rdev();
++    if dev == 0 {
++        return None;
++    }
++    let feedback = DmabufFeedbackBuilder::new(dev.try_into().ok()?, formats.iter().copied()).build().ok()?;
++    info!("applets can render on {} (dev {:#x})", path.display(), dev);
++    Some(feedback)
++}
++
++#[cfg(not(target_os = "redox"))]
++fn gpu_feedback(
++    _renderer: &smithay::backend::renderer::gles::GlesRenderer,
++    _formats: &[smithay::backend::allocator::Format],
++) -> Option<smithay::wayland::dmabuf::DmabufFeedback> {
++    None
++}
+diff --git a/cosmic-panel-bin/src/xdg_shell_wrapper/mod.rs b/cosmic-panel-bin/src/xdg_shell_wrapper/mod.rs
+--- a/cosmic-panel-bin/src/xdg_shell_wrapper/mod.rs
++++ b/cosmic-panel-bin/src/xdg_shell_wrapper/mod.rs
+@@ -91,7 +91,13 @@
+             },
+         )
+         .expect("Failed to insert cleanup timer.");
+-    global_state.bind_display(&s_dh);
++    // The renderer is created on the first configure of a panel surface, which
++    // can come later than this (it does on Redox). Without it nothing was bound:
++    // no dmabuf global for the applets, which then rendered in software.
++    let mut display_bound = global_state.space.renderer().is_some();
++    if display_bound {
++        global_state.bind_display(&s_dh);
++    }
+ 
+     // TODO find better place for this
+     // let set_clipboard_once = Rc::new(Cell::new(false));
+@@ -111,6 +117,11 @@
+ 
+         event_loop.dispatch(dur, &mut global_state)?;
+ 
++        if !display_bound && global_state.space.renderer().is_some() {
++            global_state.bind_display(&s_dh);
++            display_bound = true;
++        }
++
+         // rendering
+         {
+             let space = &mut global_state.space;

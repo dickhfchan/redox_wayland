@@ -26,6 +26,8 @@ rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-build.patch"
 # Log applet process starts (failures were silently ignored)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-spawn-log.patch"
+# Applets render on the GPU: dmabuf feedback with the render node as main device
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-applet-gpu.patch"
 python3 - ./src/Cargo.toml <<'PY'
 import sys
 p = sys.argv[1]; s = open(p).read()
