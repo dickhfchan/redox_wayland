@@ -86,3 +86,23 @@ diff --git a/src/app/mod.rs b/src/app/mod.rs
      {
          window_settings.platform_specific.application_id = App::APP_ID.to_string();
      }
+diff --git a/iced/wgpu/src/image/mod.rs b/iced/wgpu/src/image/mod.rs
+--- a/iced/wgpu/src/image/mod.rs
++++ b/iced/wgpu/src/image/mod.rs
+@@ -276,12 +276,12 @@
+                 #[cfg(not(feature = "svg"))]
+                 Image::Vector { .. } => {}
+             }
+-        }
+-
+-        if nearest_instances.is_empty() && linear_instances.is_empty() {
+-            return;
+         }
+ 
++        // Take a layer even when nothing is drawable (e.g. every image failed
++        // to upload): the renderer counts one image layer per layer that has
++        // images, so skipping it made the following draws use stale layers
++        // (window icons left on screen in the workspaces overview)
+         if self.layers.len() <= self.prepare_layer {
+             self.layers.push(Layer::new(
+                 device,
