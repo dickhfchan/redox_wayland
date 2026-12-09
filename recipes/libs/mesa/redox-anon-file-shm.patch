@@ -1,0 +1,43 @@
+diff --git a/src/util/anon_file.c b/src/util/anon_file.c
+--- a/src/util/anon_file.c
++++ b/src/util/anon_file.c
+@@ -44,8 +44,11 @@
+ #else
+ #include <stdio.h>
+ #endif
++#ifdef __redox__
++#include <sys/mman.h>
++#endif
+ 
+-#if !(defined(__FreeBSD__) || defined(HAVE_MEMFD_CREATE) || defined(HAVE_MKOSTEMP) || defined(ANDROID))
++#if !(defined(__FreeBSD__) || defined(HAVE_MEMFD_CREATE) || defined(HAVE_MKOSTEMP) || defined(ANDROID) || defined(__redox__))
+ static int
+ set_cloexec_or_close(int fd)
+ {
+@@ -69,7 +72,7 @@
+ }
+ #endif
+ 
+-#if !(defined(__FreeBSD__) || defined(HAVE_MEMFD_CREATE) || defined(ANDROID))
++#if !(defined(__FreeBSD__) || defined(HAVE_MEMFD_CREATE) || defined(ANDROID) || defined(__redox__))
+ static int
+ create_tmpfile_cloexec(char *tmpname)
+ {
+@@ -131,6 +134,17 @@
+    fd = shm_mkstemp(template);
+    if (fd != -1)
+       shm_unlink(template);
++#elif defined(__redox__)
++   /* No memfd: a file in XDG_RUNTIME_DIR would be on disk (RedoxFS), where
++    * pages of a mapped, unlinked file were written back into other files.
++    * Use memory-backed shared memory instead. */
++   static unsigned counter;
++   char name[64];
++   snprintf(name, sizeof(name), "/mesa-shared-%d-%u", (int)getpid(),
++            __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED));
++   fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
++   if (fd != -1)
++      shm_unlink(name);
+ #else
+    const char *path;
+    char *name;

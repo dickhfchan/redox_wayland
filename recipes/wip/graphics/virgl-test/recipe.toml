@@ -13,6 +13,7 @@ ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/virgl-gltest" "${COOKBOOK_SOURCE}/
     ${CPPFLAGS} -I"${COOKBOOK_SYSROOT}/include/libdrm" ${LDFLAGS} -lEGL -lGLESv2 -lgbm -ldrm
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/virgl-r8test" "${COOKBOOK_SOURCE}/virgl-r8test.c" \
     ${CPPFLAGS} ${LDFLAGS} -lEGL -lGLESv2
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/mmap-unlink-test" "${COOKBOOK_SOURCE}/mmap-unlink-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/poll-test" "${COOKBOOK_SOURCE}/poll-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-test" "${COOKBOOK_SOURCE}/spawn-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-test2" "${COOKBOOK_SOURCE}/spawn-test2.c" -lpthread
