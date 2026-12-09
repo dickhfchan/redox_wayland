@@ -40,7 +40,7 @@ wayland-server = { git = "https://github.com/jackpot51/wayland-rs.git", branch =
 wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
 PATCH
 # Lock: the Redox libcosmic fork's known-good crates, plus upstream's pinned git deps
-python3 "${COOKBOOK_RECIPE}/../cosmic-settings/merge-lock.py" "${COOKBOOK_RECIPE}/../cosmic-applets/redox-Cargo.lock" ./src/Cargo.lock ./src/Cargo.lock
+MERGE_LOCK_SKIP="git+https://github.com/pop-os/libcosmic" python3 "${COOKBOOK_RECIPE}/../cosmic-settings/merge-lock.py" "${COOKBOOK_RECIPE}/../cosmic-applets/redox-Cargo.lock" ./src/Cargo.lock ./src/Cargo.lock
 . "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
 redox_wgpu ./src/Cargo.toml 8c5f2d3
 sed -i "/^\\[patch\\.'https:\\/\\/github\\.com\\/pop-os\\/libcosmic'\\]/a iced_futures = { path = '${PWD}/redox-wgpu-crates/libcosmic/iced/futures' }" ./src/Cargo.toml

@@ -15,6 +15,9 @@
 # - libcosmic at the given rev, for its iced (iced-wgpu.patch): device
 #   limits an ES 3.0 GPU meets, a 16-byte uniform, and a log line when the
 #   renderer falls back to tiny-skia.
+# - cosmic-freedesktop-icons (freedesktop-icons-dir-cache.patch), when the
+#   app uses it: icon lookups list each directory once instead of a stat per
+#   theme directory and extension (seconds of startup on Redox).
 #
 # Build the app with its `wgpu` feature; iced still falls back to tiny-skia
 # when there is no GPU (ICED_BACKEND=tiny-skia forces it).
@@ -34,6 +37,17 @@ redox_wgpu() {
     patch -d "${dir}/wgpu-hal" -p1 < "${REDOX_WGPU_DIR}/wgpu-hal-gles-fallback.patch"
     cp -r "$(ls -d "${cargo_home}"/git/checkouts/glyphon-*/6ef9d12 | head -n 1)" "${dir}/glyphon"
     patch -d "${dir}/glyphon" -p1 < "${REDOX_WGPU_DIR}/glyphon-int-attribs.patch"
+
+    # Icon lookups: the pop-os/freedesktop-icons revision the apps lock
+    local icons
+    icons="$(ls -d "${cargo_home}"/git/checkouts/freedesktop-icons-*/7a61a70 2>/dev/null | head -n 1)"
+    if [ -n "${icons}" ] && grep -q 'pop-os/freedesktop-icons#7a61a70' "$(dirname "${manifest}")/Cargo.lock" 2>/dev/null; then
+        cp -r "${icons}" "${dir}/freedesktop-icons"
+        patch -d "${dir}/freedesktop-icons" -p1 < "${REDOX_WGPU_DIR}/freedesktop-icons-dir-cache.patch"
+        if ! grep -q "^cosmic-freedesktop-icons = { path = '${dir}/freedesktop-icons' }" "${manifest}"; then
+            printf "\n[patch.'https://github.com/pop-os/freedesktop-icons']\ncosmic-freedesktop-icons = { path = '%s/freedesktop-icons' }\n" "${dir}" >> "${manifest}"
+        fi
+    fi
 
     if [ -n "${rev}" ]; then
         cp -r "$(ls -d "${cargo_home}"/git/checkouts/libcosmic-*/"${rev}" | head -n 1)" "${dir}/libcosmic"

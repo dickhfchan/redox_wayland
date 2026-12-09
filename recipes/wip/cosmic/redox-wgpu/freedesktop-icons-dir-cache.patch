@@ -1,0 +1,108 @@
+diff -ru a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-08 20:55:34
++++ b/src/lib.rs	2026-12-08 21:27:35
+@@ -234,7 +234,10 @@
+         }
+ 
+         // Lookup for an icon in the given theme and fallback to 'hicolor' default theme
+-        self.lookup_in_theme()
++        let started = std::time::Instant::now();
++        let icon = self.lookup_in_theme();
++        tracing::trace!(name = self.name, size = self.size, theme = self.theme, found = icon.is_some(), us = started.elapsed().as_micros() as u64, "icon lookup");
++        icon
+     }
+ 
+     fn new<'b: 'a>(name: &'b str) -> Self {
+diff -ru a/src/theme/mod.rs b/src/theme/mod.rs
+--- a/src/theme/mod.rs	2026-12-08 20:55:34
++++ b/src/theme/mod.rs	2026-12-08 21:27:35
+@@ -3,11 +3,12 @@
+ use memmap2::Mmap;
+ pub(crate) use paths::BASE_PATHS;
+ use std::cmp::Ordering;
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashMap, HashSet};
++use std::ffi::OsString;
+ use std::ops::ControlFlow;
+ use std::os::unix::ffi::OsStrExt;
+ use std::path::{Path, PathBuf};
+-use std::sync::LazyLock;
++use std::sync::{LazyLock, RwLock};
+ 
+ mod directories;
+ mod parse;
+@@ -149,7 +150,73 @@
+     name_buf.truncate(name.len());
+     name_buf.push_str(ext);
+     path.set_file_name(&name_buf);
+-    path.exists()
++    file_exists(path)
++}
++
++/// One lookup checks every directory of every theme it falls back through
++/// (hicolor alone lists hundreds, most of them absent) for each file
++/// extension. Where a stat is a costly IPC round trip (Redox: about 1 ms)
++/// that took seconds per app start, so: a directory is only searched if its
++/// parent's listing has it (parents are the small theme and size
++/// directories, each listed once), and each file is checked once. A
++/// directory searched often (apps that show many icons) is listed too, as a
++/// listing costs about as much as a stat per few entries.
++static LISTINGS: LazyLock<RwLock<HashMap<PathBuf, Option<HashSet<OsString>>>>> =
++    LazyLock::new(Default::default);
++static FILES: LazyLock<RwLock<HashMap<PathBuf, bool>>> = LazyLock::new(Default::default);
++
++fn dir_exists(dir: &Path) -> bool {
++    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
++        return dir.is_dir();
++    };
++    if let Some(listing) = LISTINGS.read().unwrap().get(parent) {
++        return listing.as_ref().is_some_and(|names| names.contains(name));
++    }
++    let listing = std::fs::read_dir(parent).ok().map(|entries| {
++        entries
++            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
++            .collect::<HashSet<_>>()
++    });
++    let found = listing.as_ref().is_some_and(|names| names.contains(name));
++    LISTINGS.write().unwrap().insert(parent.to_path_buf(), listing);
++    found
++}
++
++/// Checks in a directory after which it is listed
++const LIST_AFTER: u32 = 32;
++static CHECKS: LazyLock<RwLock<HashMap<PathBuf, u32>>> = LazyLock::new(Default::default);
++
++fn file_exists(path: &Path) -> bool {
++    if let Some(&found) = FILES.read().unwrap().get(path) {
++        return found;
++    }
++    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
++        return path.exists();
++    };
++    if let Some(listing) = LISTINGS.read().unwrap().get(dir) {
++        return listing.as_ref().is_some_and(|names| names.contains(name));
++    }
++    let found = dir_exists(dir) && {
++        let checks = {
++            let mut checks = CHECKS.write().unwrap();
++            let n = checks.entry(dir.to_path_buf()).or_default();
++            *n += 1;
++            *n
++        };
++        if checks >= LIST_AFTER {
++            let listing = std::fs::read_dir(dir).ok().map(|entries| {
++                entries
++                    .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
++                    .collect::<HashSet<_>>()
++            });
++            let found = listing.as_ref().is_some_and(|names| names.contains(name));
++            LISTINGS.write().unwrap().insert(dir.to_path_buf(), listing);
++            return found;
++        }
++        path.exists()
++    };
++    FILES.write().unwrap().insert(path.to_path_buf(), found);
++    found
+ }
+ 
+ // Iter through the base paths and get all theme directories
