@@ -3,6 +3,9 @@
 [source]
 git = "https://github.com/pop-os/cosmic-launcher"
 rev = "7c5140f0a25fb5226c11ffdc30535652bd5b0dd6"
+# One search at a time, and Enter waits for the results of the typed text
+# (searches take seconds on Redox: Enter picked a stale first result)
+patches = ["search-in-order.patch"]
 
 [build]
 template = "custom"

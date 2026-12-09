@@ -1,0 +1,175 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -49,7 +49,7 @@
+     collections::{HashMap, VecDeque},
+     rc::Rc,
+     str::FromStr,
+-    time::Instant,
++    time::{Duration, Instant},
+ };
+ use tokio::sync::mpsc;
+ use tracing::{debug, error, info};
+@@ -165,6 +165,16 @@
+     height: f32,
+     needs_clear: bool,
+     hand_over: String,
++    /// The search pop-launcher is answering, and since when. pop-launcher
++    /// folds searches that arrive while one runs into one later answer, so
++    /// with several in flight an answer can't be matched to its query; one
++    /// at a time, the shown results are known to be for `results_query`.
++    search_in_flight: Option<(String, Instant)>,
++    /// The latest query typed while a search was in flight
++    search_queued: Option<String>,
++    results_query: Option<String>,
++    /// Enter pressed before the results matched the input: activate when they do
++    pending_activate: Option<Option<usize>>,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -222,7 +232,29 @@
+         ])
+     }
+ 
++    /// Searches one at a time (see `search_in_flight`); one unanswered for
++    /// 10 s no longer holds the next back
++    fn search(&mut self, query: String) {
++        if self
++            .search_in_flight
++            .as_ref()
++            .is_some_and(|(_, since)| since.elapsed() < Duration::from_secs(10))
++        {
++            self.search_queued = Some(query);
++            return;
++        }
++        self.search_in_flight = Some((query.clone(), Instant::now()));
++        self.request(launcher::Request::Search(query));
++    }
++
++    fn results_current(&self) -> bool {
++        self.search_in_flight.is_none()
++            && self.search_queued.is_none()
++            && self.results_query.as_deref() == Some(self.input_value.as_str())
++    }
++
+     fn hide(&mut self) -> Task<Message> {
++        self.pending_activate = None;
+         self.input_value.clear();
+         self.focused = 0;
+         self.alt_tab = false;
+@@ -342,6 +374,10 @@
+                 overlap: HashMap::new(),
+                 height: 100.,
+                 needs_clear: false,
++                search_in_flight: None,
++                search_queued: None,
++                results_query: None,
++                pending_activate: None,
+                 hand_over: String::default(),
+             },
+             Task::none(),
+@@ -361,11 +397,11 @@
+         match message {
+             Message::InputChanged(value) => {
+                 self.input_value.clone_from(&value);
+-                self.request(launcher::Request::Search(value));
++                self.search(value);
+             }
+             Message::Backspace => {
+                 self.input_value.pop();
+-                self.request(launcher::Request::Search(self.input_value.clone()));
++                self.search(self.input_value.clone());
+             }
+             Message::TabPress if !self.alt_tab => {
+                 let focused = self.focused;
+@@ -386,6 +422,11 @@
+                     self.request(launcher::Request::Complete(id));
+                 }
+             }
++            // Enter: the results may still be for an older query (searches are
++            // slow on some systems); wait for the ones matching the input
++            Message::Activate(None) if !self.alt_tab && !self.results_current() => {
++                self.pending_activate = Some(None);
++            }
+             Message::Activate(i) => {
+                 if let Some(item) = self.launcher_items.get(i.unwrap_or(self.focused)) {
+                     self.request(launcher::Request::Activate(item.id));
+@@ -426,7 +467,7 @@
+             Message::LauncherEvent(e) => match e {
+                 launcher::Event::Started(tx) => {
+                     self.tx.replace(tx);
+-                    self.request(launcher::Request::Search(self.input_value.clone()));
++                    self.search(self.input_value.clone());
+                 }
+                 launcher::Event::ServiceIsClosed => {
+                     self.request(launcher::Request::ServiceIsClosed);
+@@ -505,6 +546,12 @@
+                         }
+                     }
+                     pop_launcher::Response::Update(mut list) => {
++                        if let Some((query, _)) = self.search_in_flight.take() {
++                            self.results_query = Some(query);
++                        }
++                        if let Some(query) = self.search_queued.take() {
++                            self.search(query);
++                        }
+                         if self.alt_tab && list.is_empty() {
+                             return self.hide();
+                         }
+@@ -580,11 +627,15 @@
+                         if self.surface_state == SurfaceState::WaitingToBeShown {
+                             cmds.push(self.show());
+                         }
++                        if self.pending_activate.is_some() && self.results_current() {
++                            let i = self.pending_activate.take().flatten();
++                            cmds.push(self.update(Message::Activate(i)));
++                        }
+                         return Task::batch(cmds);
+                     }
+                     pop_launcher::Response::Fill(s) => {
+                         self.input_value = s;
+-                        self.request(launcher::Request::Search(self.input_value.clone()));
++                        self.search(self.input_value.clone());
+                     }
+                 },
+             },
+@@ -658,7 +709,7 @@
+                     }
+                     keyboard_nav::Action::Escape => {
+                         self.input_value.clear();
+-                        self.request(launcher::Request::Search(String::new()));
++                        self.search(String::new());
+                     }
+                     _ => {}
+                 };
+@@ -715,7 +766,7 @@
+                 }
+                 // hack: allow to close the launcher from the panel button
+                 if self.last_hide.elapsed().as_millis() > 100 {
+-                    self.request(launcher::Request::Search(String::new()));
++                    self.search(String::new());
+ 
+                     self.surface_state = SurfaceState::WaitingToBeShown;
+                     return Task::none();
+@@ -739,7 +790,7 @@
+                         }
+ 
+                         self.alt_tab = true;
+-                        self.request(launcher::Request::Search(String::new()));
++                        self.search(String::new());
+                         self.queue.push_back(Message::AltTab);
+                     }
+                     LauncherTasks::ShiftAltTab => {
+@@ -748,11 +799,11 @@
+                         }
+ 
+                         self.alt_tab = true;
+-                        self.request(launcher::Request::Search(String::new()));
++                        self.search(String::new());
+                         self.queue.push_back(Message::ShiftAltTab);
+                     }
+                     LauncherTasks::Input { input } => {
+-                        self.request(launcher::Request::Search(String::new()));
++                        self.search(String::new());
+                         if let Some(input) = input {
+                             self.hand_over.push_str(&input);
+                         };
