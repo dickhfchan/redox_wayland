@@ -106,3 +106,46 @@ diff --git a/iced/wgpu/src/image/mod.rs b/iced/wgpu/src/image/mod.rs
          if self.layers.len() <= self.prepare_layer {
              self.layers.push(Layer::new(
                  device,
+diff --git a/iced/winit/src/platform_specific/wayland/event_loop/state.rs b/iced/winit/src/platform_specific/wayland/event_loop/state.rs
+--- a/iced/winit/src/platform_specific/wayland/event_loop/state.rs
++++ b/iced/winit/src/platform_specific/wayland/event_loop/state.rs
+@@ -1273,7 +1273,7 @@
+                                     match state.get_popup(popup) {
+                                         Ok((id, parent_id, toplevel_id, surface, common)) => {
+                                             let wl_surface = surface.wl_surface().clone();
+-                                            receive_frame(&mut state.frame_status, &wl_surface);
++                                            // The first frame waits for the configure (xdg_popup.rs)
+                                             send_event(&state.events_sender, &state.proxy,
+                                                 SctkEvent::PopupEvent {
+                                                     variant: crate::platform_specific::wayland::sctk_event::PopupEventVariant::Created(queue_handle.clone(), surface, id, common, state.connection.display()),
+@@ -1293,7 +1293,10 @@
+                         match self.get_popup(settings) {
+                             Ok((id, parent_id, toplevel_id, surface, common)) => {
+                                 let wl_surface = surface.wl_surface().clone();
+-                                receive_frame(&mut self.frame_status, &wl_surface);
++                                // No frame yet: drawing before the first configure is acked is
++                                // a protocol error (the panel disconnected the dock when a
++                                // tooltip drew early). The configure handler allows the first
++                                // frame.
+                                 send_event(&self.events_sender, &self.proxy,
+                                     SctkEvent::PopupEvent {
+                                         variant: crate::platform_specific::wayland::sctk_event::PopupEventVariant::Created(self.queue_handle.clone(), surface, id, common, self.connection.display()),
+diff --git a/iced/winit/src/platform_specific/wayland/handlers/shell/xdg_popup.rs b/iced/winit/src/platform_specific/wayland/handlers/shell/xdg_popup.rs
+--- a/iced/winit/src/platform_specific/wayland/handlers/shell/xdg_popup.rs
++++ b/iced/winit/src/platform_specific/wayland/handlers/shell/xdg_popup.rs
+@@ -1,5 +1,5 @@
+ use crate::platform_specific::wayland::{
+-    event_loop::state::{self, PopupParent, SctkState},
++    event_loop::state::{self, receive_frame, PopupParent, SctkState},
+     sctk_event::{PopupEventVariant, SctkEvent},
+ };
+ use cctk::sctk::{
+@@ -16,6 +16,8 @@
+         popup: &cctk::sctk::shell::xdg::popup::Popup,
+         configure: cctk::sctk::shell::xdg::popup::PopupConfigure,
+     ) {
++        // sctk has acked this configure: the popup may draw now
++        receive_frame(&mut self.frame_status, popup.wl_surface());
+         self.request_redraw(popup.wl_surface());
+         let sctk_popup = match self.popups.iter_mut().find(|s| {
+             s.popup.wl_surface().clone() == popup.wl_surface().clone()
