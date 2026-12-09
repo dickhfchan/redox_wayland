@@ -10,6 +10,8 @@ patches = [
     "redox-dmabuf.patch",
     # Window buffers in memory-backed shm, not unlinked files on RedoxFS
     "redox-anon-file-shm.patch",
+    # Fail a swap whose back buffer has no image instead of crashing
+    "redox-swap-no-image.patch",
 ]
 [build]
 template = "custom"

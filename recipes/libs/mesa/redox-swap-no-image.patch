@@ -1,0 +1,21 @@
+diff --git a/src/egl/drivers/dri2/platform_wayland.c b/src/egl/drivers/dri2/platform_wayland.c
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -1570,6 +1570,17 @@
+    if (update_buffers_if_needed(dri2_surf) < 0)
+       return _eglError(EGL_BAD_ALLOC, "dri2_swap_buffers");
+ 
++   /* A back buffer whose image could not be re-allocated (out of GPU memory
++    * after a resize released the buffers) would be dereferenced below: drop
++    * it so the next frame allocates again, and fail this swap. */
++   if (!dri2_surf->back->dri_image ||
++       (dri2_dpy->fd_render_gpu != dri2_dpy->fd_display_gpu &&
++        !dri2_surf->back->linear_copy)) {
++      dri2_surf->back->locked = false;
++      dri2_surf->back = NULL;
++      return _eglError(EGL_BAD_ALLOC, "dri2_swap_buffers");
++   }
++
+    if (draw->SwapInterval > 0) {
+       dri2_surf->throttle_callback =
+          wl_surface_frame(dri2_surf->wl_surface_wrapper);
