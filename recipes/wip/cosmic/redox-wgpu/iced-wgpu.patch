@@ -73,3 +73,16 @@ index 898a382..1f4a3f6 100644
  
          let limits = limits.into_iter().map(|limits| wgpu::Limits {
              max_bind_groups: 2,
+diff --git a/src/app/mod.rs b/src/app/mod.rs
+--- a/src/app/mod.rs
++++ b/src/app/mod.rs
+@@ -65,7 +65,8 @@
+     let mut window_settings = iced::window::Settings::default();
+     window_settings.exit_on_close_request = exit_on_close;
+     iced.id = Some(App::APP_ID.to_owned());
+-    #[cfg(target_os = "linux")]
++    // Redox too: the Wayland app_id (docks match windows to desktop entries by it)
++    #[cfg(any(target_os = "linux", target_os = "redox"))]
+     {
+         window_settings.platform_specific.application_id = App::APP_ID.to_string();
+     }
