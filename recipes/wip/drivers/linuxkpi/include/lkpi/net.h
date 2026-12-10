@@ -138,9 +138,11 @@ typedef struct skb_frag {
 	unsigned int bv_offset;
 } skb_frag_t;
 
+struct skb_shared_hwtstamps;
 struct skb_shared_info {
 	u8 nr_frags;
 	u8 tx_flags;
+	s64 hwtstamp;	/* struct skb_shared_hwtstamps */
 	unsigned short gso_size;
 	unsigned short gso_segs;
 	unsigned int gso_type;
@@ -386,6 +388,16 @@ struct net_device {
 	unsigned long priv[] __aligned(64);
 };
 
+struct rtnl_link_stats64 {
+	u64 rx_packets, tx_packets, rx_bytes, tx_bytes;
+	u64 rx_errors, tx_errors, rx_dropped, tx_dropped, multicast, collisions;
+	u64 rx_length_errors, rx_over_errors, rx_crc_errors, rx_frame_errors;
+	u64 rx_fifo_errors, rx_missed_errors;
+	u64 tx_aborted_errors, tx_carrier_errors, tx_fifo_errors;
+	u64 tx_heartbeat_errors, tx_window_errors;
+	u64 rx_compressed, tx_compressed, rx_nohandler;
+};
+
 struct net_device_ops {
 	int (*ndo_init)(struct net_device *);
 	void (*ndo_uninit)(struct net_device *);
@@ -399,6 +411,7 @@ struct net_device_ops {
 	int (*ndo_change_mtu)(struct net_device *, int);
 	void (*ndo_tx_timeout)(struct net_device *, unsigned int);
 	struct net_device_stats *(*ndo_get_stats)(struct net_device *);
+	void (*ndo_get_stats64)(struct net_device *, struct rtnl_link_stats64 *);
 	int (*ndo_vlan_rx_add_vid)(struct net_device *, __be16, u16);
 	int (*ndo_vlan_rx_kill_vid)(struct net_device *, __be16, u16);
 	void (*ndo_poll_controller)(struct net_device *);
@@ -618,9 +631,41 @@ struct ethtool_eeprom {
 	u32 len;
 	u8 data[];
 };
-struct ethtool_ops {
-	int (*get_eeprom_len)(struct net_device *);
-	int (*get_eeprom)(struct net_device *, struct ethtool_eeprom *, u8 *);
-};
+
+/* ---- more for richer drivers (tg3) ---- */
+typedef struct { u64 v; } u64_stats_t;
+static inline u64 u64_stats_read(const u64_stats_t *p) { return p->v; }
+static inline void u64_stats_inc(u64_stats_t *p) { p->v++; }
+static inline void u64_stats_add(u64_stats_t *p, unsigned long n) { p->v += n; }
+static inline void u64_stats_set(u64_stats_t *p, u64 v) { p->v = v; }
+
+#define skb_hwtstamps(s) ((struct skb_shared_hwtstamps *)&skb_shinfo(s)->hwtstamp)
+static inline void skb_tstamp_tx(struct sk_buff *s, struct skb_shared_hwtstamps *t) { (void)s; (void)t; }
+#define skb_list_walk_safe(first, skb, next_skb) \
+	for ((skb) = (first), (next_skb) = (skb) ? (skb)->next : NULL; (skb); \
+	     (skb) = (next_skb), (next_skb) = (skb) ? (skb)->next : NULL)
+static inline void skb_mark_not_on_list(struct sk_buff *s) { s->next = NULL; }
+/* Copies of a linear socket buffer into fresh DMA-able memory */
+struct sk_buff *skb_copy(const struct sk_buff *s, gfp_t gfp);
+struct sk_buff *skb_copy_expand(const struct sk_buff *s, int headroom, int tailroom, gfp_t gfp);
+/* The daemon hands drivers whole frames with no checksum offload */
+static inline int skb_checksum_help(struct sk_buff *s) { s->ip_summed = CHECKSUM_NONE; return 0; }
+static inline struct sk_buff *skb_gso_segment(struct sk_buff *s, netdev_features_t f)
+{ (void)s; (void)f; return ERR_PTR(-EPROTONOSUPPORT); }
+struct sk_buff *slab_build_skb(void *data);
+static inline int tcp_optlen(const struct sk_buff *s) { return (tcp_hdr(s)->doff - 5) * 4; }
+
+#define __netif_tx_lock(q, cpu) ((void)(q), (void)(cpu))
+#define __netif_tx_unlock(q) ((void)(q))
+void dev_close(struct net_device *d);
+static inline int netif_set_real_num_tx_queues(struct net_device *d, unsigned int n) { (void)d; (void)n; return 0; }
+static inline int netif_set_real_num_rx_queues(struct net_device *d, unsigned int n) { (void)d; (void)n; return 0; }
+static inline int netif_get_num_default_rss_queues(void) { return 1; }
+void netdev_rss_key_fill(void *buf, size_t len);
+static inline int eth_platform_get_mac_address(struct device *d, u8 *mac) { (void)d; (void)mac; return -ENODEV; }
+static inline bool device_may_wakeup(struct device *d) { (void)d; return false; }
+static inline void device_set_wakeup_capable(struct device *d, bool c) { (void)d; (void)c; }
+
+#include <lkpi/ethtool.h>
 
 #endif

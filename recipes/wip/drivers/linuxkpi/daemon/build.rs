@@ -1,8 +1,9 @@
 //! Compiles linuxkpi's runtime and one Linux driver into this daemon.
 //!
 //! LKPI_ROOT: the linuxkpi recipe directory (include/, runtime/, drivers/)
-//! LKPI_DRIVER: the driver's name (drivers/<name>/glue.c, KBUILD_MODNAME)
-//! LKPI_DRIVER_SRC: the directory holding the driver's Linux sources (*.c)
+//! LKPI_DRIVER: the driver's name (drivers/<name>/, KBUILD_MODNAME)
+//! LKPI_DRIVER_SRC: the driver's Linux sources (*.c built; headers from
+//! include/ in the Linux tree under linux/)
 
 use std::env;
 use std::path::PathBuf;
@@ -42,7 +43,12 @@ fn main() {
         .warnings(false)
         .flag_if_supported("-w");
 
-    let mut files = vec![root.join("runtime/lkpi.c"), root.join("drivers").join(&driver).join("glue.c")];
+    let mut files = vec![root.join("runtime/lkpi.c")];
+    // What the driver needs from Linux files not built, if anything
+    let glue = root.join("drivers").join(&driver).join("glue.c");
+    if glue.exists() {
+        files.push(glue);
+    }
     let mut linux: Vec<PathBuf> = std::fs::read_dir(&src)
         .expect("LKPI_DRIVER_SRC")
         .map(|e| e.unwrap().path())

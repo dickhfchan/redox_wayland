@@ -132,6 +132,33 @@ extern "C" fn lkpi_host_sleep_ns(ns: u64) {
     std::thread::sleep(std::time::Duration::from_nanos(ns));
 }
 
+extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+}
+
+/// A whole file in a malloc'd buffer (the C side frees it), for firmware
+#[no_mangle]
+extern "C" fn lkpi_host_read_file(path: *const c_char, len: *mut usize) -> *mut c_void {
+    let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+    let data = match std::fs::read(&*path) {
+        Ok(data) => data,
+        Err(err) => {
+            log::debug!("{path}: {err}");
+            return ptr::null_mut();
+        }
+    };
+    let buf = unsafe { malloc(data.len().max(1)) };
+    if buf.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(data.as_ptr(), buf.cast::<u8>(), data.len());
+        *len = data.len();
+    }
+    log::info!("loaded {path} ({} bytes)", data.len());
+    buf
+}
+
 #[no_mangle]
 extern "C" fn lkpi_host_log(level: i32, msg: *const c_char) {
     let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();

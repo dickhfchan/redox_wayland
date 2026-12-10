@@ -13,6 +13,7 @@
 #define _LKPI_DEVICE_H
 
 #include <lkpi/base.h>
+#include <lkpi/consts.h>
 
 /* ---- devices ---- */
 struct device;
@@ -31,7 +32,8 @@ struct dev_pm_ops {
 #define DEFINE_SIMPLE_DEV_PM_OPS(name, s, r) \
 	const struct dev_pm_ops name = { .suspend = s, .resume = r, .freeze = s, \
 		.thaw = r, .poweroff = s, .restore = r }
-#define SIMPLE_DEV_PM_OPS(name, s, r) DEFINE_SIMPLE_DEV_PM_OPS(name, s, r)
+/* no CONFIG_PM_SLEEP: as in Linux, the callbacks are not referenced */
+#define SIMPLE_DEV_PM_OPS(name, s, r) const struct dev_pm_ops name = { 0 }
 #define pm_sleep_ptr(p) (p)
 #define pm_ptr(p) (p)
 
@@ -106,6 +108,27 @@ static inline resource_size_t resource_size(const struct resource *r) { return r
 #define PCI_SUBSYSTEM_ID 0x2e
 #define PCI_INTERRUPT_LINE 0x3c
 #define PCI_CAP_ID_PM 0x01
+#ifndef PCI_PM_CTRL
+#define PCI_PM_CTRL 4
+#endif
+#ifndef PCI_PM_CTRL_STATE_MASK
+#define PCI_PM_CTRL_STATE_MASK 0x0003
+#endif
+#ifndef PCI_STATUS_CAP_LIST
+#define PCI_STATUS_CAP_LIST 0x10
+#endif
+#ifndef PCI_CAPABILITY_LIST
+#define PCI_CAPABILITY_LIST 0x34
+#endif
+#ifndef PCI_CAP_ID_MSI
+#define PCI_CAP_ID_MSI 0x05
+#endif
+#ifndef PCI_CAP_ID_MSIX
+#define PCI_CAP_ID_MSIX 0x11
+#endif
+#ifndef PCI_EXP_DEVCTL_READRQ
+#define PCI_EXP_DEVCTL_READRQ 0x7000
+#endif
 #define PCI_CAP_ID_PCIX 0x07
 #define PCI_CAP_ID_EXP 0x10
 #define PCI_X_CMD 2
@@ -146,8 +169,19 @@ struct pci_device_id {
 	.subvendor = (sv), .subdevice = (sd)
 
 struct pci_driver;
+struct pci_bus {
+	unsigned char number;
+	struct pci_dev *self;
+	struct resource busn_res;
+};
+
 struct pci_dev {
 	struct device dev;
+	struct pci_bus *bus;
+	struct pci_bus *subordinate;	/* for bridges; drivers see no bridges */
+	u8 pm_cap, msi_cap, msix_cap, pcie_cap;	/* capability offsets, 0: none */
+	pci_channel_state_t error_state;
+	u64 dma_mask;
 	u16 vendor, device;
 	u16 subsystem_vendor, subsystem_device;
 	u8 revision;
@@ -218,7 +252,7 @@ void __iomem *pci_iomap(struct pci_dev *p, int bar, unsigned long max);
 #define pci_release_regions(p) ((void)0)
 #define pci_save_state(p) 0
 #define pci_restore_state(p) ((void)0)
-#define pci_set_power_state(p, s) 0
+int pci_set_power_state(struct pci_dev *p, pci_power_t state);
 #define pci_enable_wake(p, s, e) 0
 #define pci_wake_from_d3(p, e) 0
 #define pci_prepare_to_sleep(p) 0
@@ -229,8 +263,6 @@ void __iomem *pci_iomap(struct pci_dev *p, int bar, unsigned long max);
 #define pci_dev_run_wake(p) false
 #define pcix_get_mmrbc(p) 512
 #define pcix_set_mmrbc(p, v) 0
-#define pci_is_pcie(p) false
-#define pci_find_capability(p, c) 0
 #define pci_disable_link_state(p, s) 0
 int pci_read_config_byte(const struct pci_dev *p, int where, u8 *v);
 int pci_read_config_word(const struct pci_dev *p, int where, u16 *v);
@@ -238,10 +270,46 @@ int pci_read_config_dword(const struct pci_dev *p, int where, u32 *v);
 int pci_write_config_byte(const struct pci_dev *p, int where, u8 v);
 int pci_write_config_word(const struct pci_dev *p, int where, u16 v);
 int pci_write_config_dword(const struct pci_dev *p, int where, u32 v);
-#define pcie_capability_read_word(p, w, v) (*(v) = 0, 0)
-#define pcie_capability_clear_word(p, w, c) 0
-#define pcie_capability_set_word(p, w, s) 0
-#define pcie_capability_clear_and_set_word(p, w, c, s) 0
+
+/* capabilities: the offsets are found when the device is probed */
+u8 pci_find_capability(struct pci_dev *p, int cap);
+static inline bool pci_is_pcie(struct pci_dev *p) { return p->pcie_cap != 0; }
+static inline int pci_pcie_cap(struct pci_dev *p) { return p->pcie_cap; }
+int pcie_capability_read_word(struct pci_dev *p, int pos, u16 *v);
+int pcie_capability_write_word(struct pci_dev *p, int pos, u16 v);
+int pcie_capability_clear_and_set_word(struct pci_dev *p, int pos, u16 clear, u16 set);
+#define pcie_capability_set_word(p, pos, set) pcie_capability_clear_and_set_word(p, pos, 0, set)
+#define pcie_capability_clear_word(p, pos, clr) pcie_capability_clear_and_set_word(p, pos, clr, 0)
+int pcie_get_readrq(struct pci_dev *p);
+int pcie_set_readrq(struct pci_dev *p, int rq);
+static inline bool pci_is_enabled(struct pci_dev *p) { (void)p; return true; }
+static inline bool pci_device_is_present(struct pci_dev *p)
+{ u16 v; pci_read_config_word(p, PCI_VENDOR_ID, &v); return v != 0xffff; }
+static inline u16 pci_dev_id(struct pci_dev *p) { return (p->bus_number << 8) | p->devfn; }
+
+/* MSI and MSI-X are not offered: the daemon handles the legacy interrupt */
+static inline int pci_enable_msi(struct pci_dev *p) { (void)p; return -ENOSYS; }
+static inline void pci_disable_msi(struct pci_dev *p) { (void)p; }
+struct msix_entry { u32 vector; u16 entry; };
+static inline int pci_enable_msix_range(struct pci_dev *p, struct msix_entry *e, int min, int max)
+{ (void)p; (void)e; (void)min; (void)max; return -ENOSYS; }
+static inline void pci_disable_msix(struct pci_dev *p) { (void)p; }
+
+/* Only the driver's own device is visible: no other device, bridge or peer
+ * function is found (drivers use these for chipset quirks) */
+static inline struct pci_dev *pci_get_device(unsigned int v, unsigned int d, struct pci_dev *from)
+{ (void)v; (void)d; (void)from; return NULL; }
+static inline struct pci_dev *pci_get_slot(struct pci_bus *b, unsigned int devfn)
+{ (void)b; (void)devfn; return NULL; }
+static inline void pci_dev_put(struct pci_dev *p) { (void)p; }
+static inline bool pci_dev_present(const struct pci_device_id *ids) { (void)ids; return false; }
+
+/* Vital product data: not read (drivers fall back to defaults) */
+static inline void *pci_vpd_alloc(struct pci_dev *p, unsigned int *size)
+{ (void)p; (void)size; return ERR_PTR(-ENODEV); }
+static inline int pci_vpd_find_ro_info_keyword(const void *buf, unsigned int len, const char *kw, unsigned int *size)
+{ (void)buf; (void)len; (void)kw; (void)size; return -ENOENT; }
+static inline int pci_vpd_check_csum(const void *buf, unsigned int len) { (void)buf; (void)len; return 1; }
 
 /* ---- DMA ---- */
 enum dma_data_direction {

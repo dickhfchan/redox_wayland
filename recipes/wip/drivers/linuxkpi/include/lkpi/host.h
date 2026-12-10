@@ -22,6 +22,10 @@ u32 lkpi_host_config_read(u16 offset);   /* dword aligned */
 void lkpi_host_config_write(u16 offset, u32 value);
 u64 lkpi_host_now_ns(void);              /* monotonic */
 void lkpi_host_sleep_ns(u64 ns);
+/* Read a whole file (firmware): a malloc'd buffer and its length, or NULL.
+ * Only works while the driver starts, before the daemon drops its
+ * namespace. */
+void *lkpi_host_read_file(const char *path, size_t *len);
 /* level: 0 emerg .. 7 debug */
 void lkpi_host_log(int level, const char *msg);
 void lkpi_host_abort(const char *msg) __attribute__((noreturn));

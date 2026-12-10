@@ -526,6 +526,93 @@ void pci_unregister_driver(struct pci_driver *drv)
 	the_driver = NULL;
 }
 
+/* Walk the capability list (PCI 3.0 6.7) */
+u8 pci_find_capability(struct pci_dev *p, int cap)
+{
+	u16 status;
+	u8 pos;
+	pci_read_config_word(p, PCI_STATUS, &status);
+	if (!(status & PCI_STATUS_CAP_LIST))
+		return 0;
+	pci_read_config_byte(p, PCI_CAPABILITY_LIST, &pos);
+	for (int n = 0; n < 48 && pos >= 0x40; n++) {
+		u8 id;
+		pos &= ~3;
+		pci_read_config_byte(p, pos, &id);
+		if (id == 0xff)
+			return 0;
+		if (id == cap)
+			return pos;
+		pci_read_config_byte(p, pos + 1, &pos);
+	}
+	return 0;
+}
+
+int pcie_capability_read_word(struct pci_dev *p, int pos, u16 *v)
+{
+	if (!p->pcie_cap) {
+		*v = 0;
+		return -EINVAL;
+	}
+	return pci_read_config_word(p, p->pcie_cap + pos, v);
+}
+
+int pcie_capability_write_word(struct pci_dev *p, int pos, u16 v)
+{
+	if (!p->pcie_cap)
+		return -EINVAL;
+	return pci_write_config_word(p, p->pcie_cap + pos, v);
+}
+
+int pcie_capability_clear_and_set_word(struct pci_dev *p, int pos, u16 clear, u16 set)
+{
+	u16 v;
+	int err = pcie_capability_read_word(p, pos, &v);
+	if (err)
+		return err;
+	return pcie_capability_write_word(p, pos, (v & ~clear) | set);
+}
+
+int pcie_get_readrq(struct pci_dev *p)
+{
+	u16 ctl;
+	pcie_capability_read_word(p, PCI_EXP_DEVCTL, &ctl);
+	return 128 << ((ctl & PCI_EXP_DEVCTL_READRQ) >> 12);
+}
+
+int pcie_set_readrq(struct pci_dev *p, int rq)
+{
+	int v = 0;
+	if (rq < 128 || rq > 4096 || (rq & (rq - 1)))
+		return -EINVAL;
+	while ((128 << v) < rq)
+		v++;
+	return pcie_capability_clear_and_set_word(p, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL_READRQ, v << 12);
+}
+
+/* D0..D3hot through the power management capability; the waits are the
+ * PCI PM 1.2 (5.6.1) recovery times */
+int pci_set_power_state(struct pci_dev *p, pci_power_t state)
+{
+	u16 pmcsr;
+	int cur;
+	if (!p->pm_cap || state < PCI_D0 || state > PCI_D3hot)
+		return 0;
+	pci_read_config_word(p, p->pm_cap + PCI_PM_CTRL, &pmcsr);
+	cur = pmcsr & PCI_PM_CTRL_STATE_MASK;
+	if (cur == state)
+		return 0;
+	pci_write_config_word(p, p->pm_cap + PCI_PM_CTRL,
+			      (pmcsr & ~PCI_PM_CTRL_STATE_MASK) | state);
+	if (cur == PCI_D3hot || state == PCI_D3hot)
+		msleep(10);
+	else if (cur == 2 || state == 2)
+		udelay(200);
+	return 0;
+}
+
+static struct pci_bus the_bus;
+
 int lkpi_pci_probe(const struct lkpi_pci_info *info)
 {
 	struct pci_dev *p = &the_pdev;
@@ -551,6 +638,15 @@ int lkpi_pci_probe(const struct lkpi_pci_info *info)
 		p->resource[i].flags = b->is_io ? IORESOURCE_IO
 				     : IORESOURCE_MEM | (b->is_64 ? IORESOURCE_MEM_64 : 0);
 	}
+
+	the_bus.number = info->bus;
+	p->bus = &the_bus;
+	p->error_state = pci_channel_io_normal;
+	p->dma_mask = DMA_BIT_MASK(64);
+	p->pm_cap = pci_find_capability(p, PCI_CAP_ID_PM);
+	p->msi_cap = pci_find_capability(p, PCI_CAP_ID_MSI);
+	p->msix_cap = pci_find_capability(p, PCI_CAP_ID_MSIX);
+	p->pcie_cap = pci_find_capability(p, PCI_CAP_ID_EXP);
 
 	int err = lkpi_module_init();
 	if (err)
@@ -1016,6 +1112,83 @@ void *__pskb_pull_tail(struct sk_buff *s, int delta)
 	return s->tail;
 }
 
+/* A linear copy, data and fragments, with headroom and tailroom */
+struct sk_buff *skb_copy_expand(const struct sk_buff *s, int headroom, int tailroom, gfp_t gfp)
+{
+	struct sk_buff *n = alloc_skb(headroom + s->len + tailroom, gfp);
+	const struct skb_shared_info *sh = skb_shinfo(s);
+	long off;
+	if (!n)
+		return NULL;
+	skb_reserve(n, headroom);
+	memcpy(skb_put(n, skb_headlen(s)), s->data, skb_headlen(s));
+	for (int i = 0; i < sh->nr_frags; i++)
+		memcpy(skb_put(n, sh->frags[i].bv_len), skb_frag_address(&sh->frags[i]), sh->frags[i].bv_len);
+	/* header offsets count from head: keep them where they were relative to data */
+	off = (n->data - n->head) - (s->data - s->head);
+	n->mac_header = s->mac_header + off;
+	n->network_header = s->network_header + off;
+	n->transport_header = s->transport_header + off;
+	n->dev = s->dev;
+	n->protocol = s->protocol;
+	n->ip_summed = s->ip_summed;
+	n->csum_start = s->csum_start + off;
+	n->csum_offset = s->csum_offset;
+	n->queue_mapping = s->queue_mapping;
+	n->vlan_present = s->vlan_present;
+	n->vlan_proto = s->vlan_proto;
+	n->vlan_tci = s->vlan_tci;
+	n->no_fcs = s->no_fcs;
+	return n;
+}
+
+struct sk_buff *skb_copy(const struct sk_buff *s, gfp_t gfp)
+{
+	return skb_copy_expand(s, skb_headroom(s), 0, gfp);
+}
+
+/* kmalloc'd buffers are not DMA memory here: drivers only build these for
+ * jumbo frames, which the daemon doesn't use */
+struct sk_buff *slab_build_skb(void *data)
+{
+	(void)data;
+	pr_err("lkpi: slab_build_skb is not supported\n");
+	return NULL;
+}
+
+int request_firmware(const struct firmware **fw, const char *name, struct device *d)
+{
+	char path[256];
+	size_t len;
+	struct firmware *f;
+	void *data;
+	(void)d;
+	*fw = NULL;
+	snprintf(path, sizeof(path), "/usr/lib/firmware/%s", name);
+	data = lkpi_host_read_file(path, &len);
+	if (!data) {
+		pr_info("lkpi: firmware %s not found\n", path);
+		return -ENOENT;
+	}
+	f = kzalloc(sizeof(*f), GFP_KERNEL);
+	if (!f) {
+		free(data);
+		return -ENOMEM;
+	}
+	f->data = data;
+	f->size = len;
+	*fw = f;
+	return 0;
+}
+
+void release_firmware(const struct firmware *fw)
+{
+	if (fw) {
+		free((void *)fw->data);
+		kfree(fw);
+	}
+}
+
 /* ------------------------------------------------------------------ */
 /* network devices                                                     */
 
@@ -1088,6 +1261,29 @@ void unregister_netdev(struct net_device *d)
 	d->running = false;
 	if (the_netdev == d)
 		the_netdev = NULL;
+}
+
+void dev_close(struct net_device *d)
+{
+	if (d->running && d->netdev_ops->ndo_stop)
+		d->netdev_ops->ndo_stop(d);
+	d->running = false;
+	d->flags &= ~IFF_UP;
+}
+
+u32 ethtool_op_get_link(struct net_device *d)
+{
+	return netif_carrier_ok(d);
+}
+
+void netdev_rss_key_fill(void *buf, size_t len)
+{
+	u8 *b = buf;
+	u64 r = lkpi_host_now_ns();
+	for (size_t i = 0; i < len; i++) {
+		r = r * 6364136223846793005ULL + 1442695040888963407ULL;
+		b[i] = r >> 56;
+	}
 }
 
 int eth_validate_addr(struct net_device *d)

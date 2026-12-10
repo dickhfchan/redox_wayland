@@ -1,0 +1,4 @@
+# Linux v6.12 tg3 (GPL-2.0), fetched at build time: paths in the Linux tree, SHA-256.
+b9c8ff3927100f3b4768898144caf1f5c8c94591c1ea33b2c40745e1850a7d16  drivers/net/ethernet/broadcom/tg3.c
+d763c979e75be1a1a33e3c361fa4e71d87bd53de896822a5c2deb8fdca4eb9ff  drivers/net/ethernet/broadcom/tg3.h
+1d037d2ff687eb0a7ac90266fd79342e0ab9ccda9851dce369f368786d160ef1  include/linux/brcmphy.h

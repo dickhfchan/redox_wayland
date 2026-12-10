@@ -175,6 +175,9 @@ typedef struct { long counter; } atomic64_t;
 #define ENODATA 61
 #define ETIME 62
 #define EOPNOTSUPP 95
+#ifndef EPROTONOSUPPORT
+#define EPROTONOSUPPORT 93
+#endif
 #define EADDRNOTAVAIL 99
 #define ENETDOWN 100
 #define ENOBUFS 105
@@ -199,6 +202,9 @@ static inline bool IS_ERR_OR_NULL(const void *p) { return !p || IS_ERR(p); }
 #define be16_to_cpu(x) __builtin_bswap16((u16)(x))
 #define be32_to_cpu(x) __builtin_bswap32((u32)(x))
 #define be64_to_cpu(x) __builtin_bswap64((u64)(x))
+#define swab16(x) __builtin_bswap16((u16)(x))
+#define swab32(x) __builtin_bswap32((u32)(x))
+#define swab64(x) __builtin_bswap64((u64)(x))
 #define htons(x) cpu_to_be16(x)
 #define ntohs(x) be16_to_cpu(x)
 #define htonl(x) cpu_to_be32(x)
@@ -346,6 +352,10 @@ struct mutex { int locked; };
 #define preempt_enable() do { } while (0)
 #define might_sleep() do { } while (0)
 #define cond_resched() do { } while (0)
+/* one thread, no signals: waits never end early */
+#define need_resched() false
+#define signal_pending(t) ((void)(t), false)
+#define current ((void *)0)
 #define in_interrupt() 0
 #define smp_processor_id() 0
 #define num_online_cpus() 1
@@ -367,6 +377,11 @@ void *memset(void *, int, size_t);
 int memcmp(const void *, const void *, size_t);
 size_t strlen(const char *);
 char *strcpy(char *, const char *);
+char *strcat(char *, const char *);
+char *strncat(char *, const char *, size_t);
+/* drivers' ioctl paths: no user space boundary here */
+#define copy_from_user(to, from, n) (memcpy(to, from, n), 0UL)
+#define copy_to_user(to, from, n) (memcpy(to, from, n), 0UL)
 char *strncpy(char *, const char *, size_t);
 int strcmp(const char *, const char *);
 int strncmp(const char *, const char *, size_t);
