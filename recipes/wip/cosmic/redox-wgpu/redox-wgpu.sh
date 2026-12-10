@@ -18,6 +18,9 @@
 # - cosmic-freedesktop-icons (freedesktop-icons-dir-cache.patch), when the
 #   app uses it: icon lookups list each directory once instead of a stat per
 #   theme directory and extension (seconds of startup on Redox).
+# - trash 5.2.6 (trash-redox-mounts.patch), when the app uses it: Redox has
+#   no mount table, so every trash operation failed ("Mount points cannot be
+#   determined"); Files' Delete / Move to trash did nothing.
 #
 # Build the app with its `wgpu` feature; iced still falls back to tiny-skia
 # when there is no GPU (ICED_BACKEND=tiny-skia forces it).
@@ -46,6 +49,19 @@ redox_wgpu() {
         patch -d "${dir}/freedesktop-icons" -p1 < "${REDOX_WGPU_DIR}/freedesktop-icons-dir-cache.patch"
         if ! grep -q "^cosmic-freedesktop-icons = { path = '${dir}/freedesktop-icons' }" "${manifest}"; then
             printf "\n[patch.'https://github.com/pop-os/freedesktop-icons']\ncosmic-freedesktop-icons = { path = '%s/freedesktop-icons' }\n" "${dir}" >> "${manifest}"
+        fi
+    fi
+
+    # Trash: the crates.io release the apps lock
+    if grep -A1 '^name = "trash"$' "$(dirname "${manifest}")/Cargo.lock" 2>/dev/null | grep -q '^version = "5.2.6"$'; then
+        cp -r "$(ls -d "${cargo_home}"/registry/src/*/trash-5.2.6 | head -n 1)" "${dir}/trash"
+        patch -d "${dir}/trash" -p1 < "${REDOX_WGPU_DIR}/trash-redox-mounts.patch"
+        if ! grep -q "^trash = { path = '${dir}/trash' }" "${manifest}"; then
+            if grep -q '^\[patch\.crates-io\]' "${manifest}"; then
+                sed -i "/^\[patch\.crates-io\]/a trash = { path = '${dir}/trash' }" "${manifest}"
+            else
+                printf "\n[patch.crates-io]\ntrash = { path = '%s/trash' }\n" "${dir}" >> "${manifest}"
+            fi
         fi
     fi
 

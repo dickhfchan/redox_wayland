@@ -1,0 +1,25 @@
+diff -ru a/src/freedesktop.rs b/src/freedesktop.rs
+--- a/src/freedesktop.rs	2026-12-09 21:18:21
++++ b/src/freedesktop.rs	2026-12-09 21:18:21
+@@ -908,12 +908,20 @@
+     Ok(result)
+ }
+ 
++#[cfg(target_os = "redox")]
++fn get_mount_points() -> Result<Vec<MountPoint>, Error> {
++    // Redox has no mount table: files live in one file system at "/"
++    // (other schemes are not under the file path namespace).
++    Ok(vec![MountPoint { mnt_dir: "/".into(), _mnt_type: "redoxfs".into(), _mnt_fsname: "file".into() }])
++}
++
+ #[cfg(not(any(
+     target_os = "linux",
+     target_os = "dragonfly",
+     target_os = "freebsd",
+     target_os = "openbsd",
+-    target_os = "netbsd"
++    target_os = "netbsd",
++    target_os = "redox"
+ )))]
+ fn get_mount_points() -> Result<Vec<MountPoint>, Error> {
+     // On platforms that don't have support yet, return an error
