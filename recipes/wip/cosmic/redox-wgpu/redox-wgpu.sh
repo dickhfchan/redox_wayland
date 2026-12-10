@@ -32,6 +32,22 @@ redox_wgpu() {
     local dir="${PWD}/redox-wgpu-crates"
     local cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
 
+    # Drop the path patches an earlier build added: the copies they point to
+    # are made again below, after the fetch (an interrupted build can leave
+    # them missing, and then cargo cannot even load the manifest). Section
+    # headers left empty go too, so they can be added again without
+    # duplicating a table.
+    awk -v d="path = '${dir}/" '
+        index($0, d) { next }
+        { lines[n++] = $0 }
+        END {
+            for (i = 0; i < n; i++) {
+                if (lines[i] ~ /^\[patch/ && (i + 1 == n || lines[i + 1] ~ /^[[:space:]]*$/ || lines[i + 1] ~ /^\[/))
+                    continue
+                print lines[i]
+            }
+        }' "${manifest}" > "${manifest}.tmp" && mv "${manifest}.tmp" "${manifest}"
+
     cargo fetch --manifest-path "${manifest}"
     rm -rf "${dir}"
     mkdir -p "${dir}"
