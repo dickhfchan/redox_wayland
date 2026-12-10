@@ -36,6 +36,8 @@ cosmic-files-wayland = "source"
 virgl-test = "source"
 # Orbital terminal for the no-cosmic fallback (cosmic-term is a Wayland client now)
 orbterm = "source"
+# Linux e1000 through linuxkpi (QEMU -device e1000-82544gc)
+linuxkpi = "source"
 
 # Deps of the above: force prebuilt so we don't rebuild llvm/mesa
 mesa = "source"

@@ -1,0 +1,8 @@
+# Linux e1000 through linuxkpi. Only devices Redox's own e1000d does not claim
+# (pcid-spawner picks the first matching entry); for now the 82544, which
+# QEMU emulates as `-device e1000-82544gc`.
+[[drivers]]
+name = "Linux e1000 (linuxkpi)"
+class = 0x02
+ids = { 0x8086 = [0x1008, 0x1009, 0x100c, 0x100d] }
+command = ["lkpi-e1000d"]

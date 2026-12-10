@@ -1,0 +1,46 @@
+# linuxkpi: Linux drivers as Redox userspace driver daemons (see README.md).
+# Builds Linux's e1000 (fetched at build time, GPL-2.0) into lkpi-e1000d.
+[package]
+description = "Linux drivers on Redox through a Linux kernel API layer (linuxkpi): e1000"
+
+[build]
+template = "custom"
+dependencies = ["base"]
+script = """
+LKPI="${COOKBOOK_RECIPE}"
+LINUX_TAG=v6.12
+
+# Linux driver sources: pinned tag, checked against linux-sources. Kept in a
+# cache under build/ so rebuilds don't download them again.
+LINUX_CACHE="${COOKBOOK_ROOT}/build/linux-sources/${LINUX_TAG}"
+fetch_linux() { # driver linux-dir
+    local cache="${LINUX_CACHE}/$2"
+    mkdir -p "${cache}" "linux/$1"
+    grep -v '^#' "${LKPI}/drivers/$1/linux-sources" | while read -r sum file; do
+        if ! echo "${sum}  ${cache}/${file}" | sha256sum -c --status 2>/dev/null; then
+            curl -fsSL --retry 3 -o "${cache}/${file}" \
+                "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/$2/${file}?h=${LINUX_TAG}" ||
+            curl -fsSL --retry 3 -o "${cache}/${file}" \
+                "https://raw.githubusercontent.com/torvalds/linux/${LINUX_TAG}/$2/${file}"
+        fi
+        cp "${cache}/${file}" "linux/$1/${file}"
+    done
+    (cd "linux/$1" && grep -v '^#' "${LKPI}/drivers/$1/linux-sources" | sha256sum -c --quiet)
+}
+fetch_linux e1000 drivers/net/ethernet/intel/e1000
+
+# The daemon is built as a member of base's workspace, with base's driver
+# crates and lockfile
+rsync -a --delete --exclude target "${COOKBOOK_ROOT}/recipes/core/base/source/" base/
+rsync -a --delete "${LKPI}/daemon/" base/lkpi-netd/
+sed -i 's/^members = \\[/members = [\\n    "lkpi-netd",/' base/Cargo.toml
+
+LKPI_ROOT="${LKPI}" LKPI_DRIVER=e1000 LKPI_DRIVER_SRC="${PWD}/linux/e1000" \
+CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_PANIC=abort \
+    "${COOKBOOK_CARGO}" build --release --manifest-path base/Cargo.toml \
+        --target-dir "${PWD}/target" -p lkpi-netd -j "${COOKBOOK_MAKE_JOBS}"
+
+mkdir -p "${COOKBOOK_STAGE}/usr/lib/drivers" "${COOKBOOK_STAGE}/usr/lib/pcid.d"
+cp -v "target/${TARGET}/release/lkpi-netd" "${COOKBOOK_STAGE}/usr/lib/drivers/lkpi-e1000d"
+cp -v "${LKPI}/drivers/e1000/pcid.toml" "${COOKBOOK_STAGE}/usr/lib/pcid.d/lkpi-e1000.toml"
+"""

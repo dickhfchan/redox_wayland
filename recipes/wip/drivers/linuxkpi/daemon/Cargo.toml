@@ -1,0 +1,23 @@
+# Built as a member of the base workspace (see ../recipe.toml), so it uses
+# base's driver crates and lockfile.
+[package]
+name = "lkpi-netd"
+description = "Linux network drivers on Redox through linuxkpi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+build = "build.rs"
+
+[dependencies]
+log.workspace = true
+libredox.workspace = true
+redox_event.workspace = true
+redox_syscall.workspace = true
+
+common = { path = "../drivers/common" }
+daemon = { path = "../daemon" }
+driver-network = { path = "../drivers/net/driver-network" }
+pcid = { path = "../drivers/pcid" }
+
+[build-dependencies]
+cc = "1"
