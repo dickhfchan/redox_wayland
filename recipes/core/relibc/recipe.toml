@@ -21,6 +21,9 @@ patches = [
     "redox-exec-cloexec.patch",
     # connect(AF_UNIX): accept a path without NUL inside addrlen (libdbus)
     "redox-unix-connect-len.patch",
+    # ld.so and exec: map read-only segments from the file (pages shared between
+    # processes through the file system cache) instead of copying them into each process
+    "redox-ldso-file-map.patch",
 ]
 
 [build]

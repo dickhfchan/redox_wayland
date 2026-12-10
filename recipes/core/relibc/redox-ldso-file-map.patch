@@ -1,0 +1,261 @@
+diff -ru a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+--- a/redox-rt/src/proc.rs	2026-12-09 19:29:28
++++ b/redox-rt/src/proc.rs	2026-12-09 19:29:28
+@@ -217,14 +217,6 @@
+                     return Err(Error::new(ENOEXEC));
+                 }
+ 
+-                mmap_anon_remote(
+-                    &grants_fd,
+-                    0,
+-                    base_addr + vaddr,
+-                    total_page_count * PAGE_SIZE,
+-                    flags | MapFlags::MAP_FIXED,
+-                )?;
+-
+                 if segment.p_offset <= header.e_phoff
+                     && header.e_phoff < segment.p_offset + segment.p_filesz
+                 {
+@@ -232,7 +224,34 @@
+                         (header.e_phoff - segment.p_offset + segment.p_vaddr) as usize + base_addr;
+                 }
+ 
+-                // TODO: Attempt to mmap with MAP_PRIVATE directly from the image file instead.
++                // A segment that is never written is mapped straight from the image file, so
++                // every process running the same program shares its pages (the file system
++                // keeps them cached). Writable ones are copied: private file mappings share
++                // their pages with that cache.
++                let file_mapped = segment.p_flags & PF_W == 0
++                    && filesz > 0
++                    && segment.p_filesz == segment.p_memsz
++                    && segment.p_offset as usize % PAGE_SIZE == voff
++                    && mmap_remote(
++                        &grants_fd,
++                        &image_file,
++                        segment.p_offset as usize - voff,
++                        base_addr + vaddr,
++                        total_page_count * PAGE_SIZE,
++                        flags | MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
++                    )
++                    .is_ok();
++                if file_mapped {
++                    continue;
++                }
++
++                mmap_anon_remote(
++                    &grants_fd,
++                    0,
++                    base_addr + vaddr,
++                    total_page_count * PAGE_SIZE,
++                    flags | MapFlags::MAP_FIXED,
++                )?;
+ 
+                 if filesz > 0 {
+                     let (_guard, dst_memory) = unsafe {
+diff -ru a/src/ld_so/dso.rs b/src/ld_so/dso.rs
+--- a/src/ld_so/dso.rs	2026-12-09 19:29:28
++++ b/src/ld_so/dso.rs	2026-12-09 19:29:28
+@@ -21,7 +21,10 @@
+     c_str::CStr,
+     header::{dl_tls::__tls_get_addr, sys_mman},
+     ld_so::debug::LinkMapGuard,
+-    platform::{Pal, Sys, types::c_void},
++    platform::{
++        Pal, Sys,
++        types::{c_int, c_void, off_t},
++    },
+ };
+ use alloc::{
+     boxed::Box,
+@@ -475,6 +478,7 @@
+     pub fn new(
+         path: &str,
+         data: &[u8],
++        fd: Option<c_int>,
+         base_addr: Option<usize>,
+         dlopened: bool,
+         load_symbols: bool,
+@@ -487,7 +491,7 @@
+         let path_c = CString::new(path).map_err(|err| err.to_string())?;
+         let path_cc = CStr::borrow(&path_c);
+         let (mmap, link_guard, tcb_master, dynamic) =
+-            DSO::mmap_and_copy(path, &path_cc, &elf, data, base_addr, tls_offset)?;
++            DSO::mmap_and_copy(path, &path_cc, &elf, data, fd, base_addr, tls_offset)?;
+ 
+         let name = match dynamic.soname {
+             Some(soname) => soname,
+@@ -677,6 +681,7 @@
+         path_c: &CStr,
+         elf: &ElfFile<'a>,
+         data: &'a [u8],
++        fd: Option<c_int>,
+         base_addr: Option<usize>,
+         tls_offset: usize,
+     ) -> Result<
+@@ -783,6 +788,10 @@
+         let skip_load_segment_copy = base_addr.is_some();
+         let mut tcb_master = None;
+ 
++        // Read-only segments are mapped straight from the file (shared with every other
++        // process that maps the same file), instead of copied into private memory.
++        let file_map_ok = fd.is_some() && !skip_load_segment_copy && !has_textrel(elf, data);
++
+         // Copy data
+         let mut dynamic = None;
+         for ph in elf.elf_program_headers() {
+@@ -833,6 +842,16 @@
+                         _voff,
+                         obj_data.len()
+                     );
++                    if file_map_ok
++                        && Self::map_segment_from_file(
++                            elf,
++                            ph,
++                            fd.expect("checked by file_map_ok"),
++                            mmap_data.as_mut_ptr(),
++                        )
++                    {
++                        continue;
++                    }
+                     mmap_data.copy_from_slice(obj_data);
+                 }
+                 elf::PT_TLS => {
+@@ -910,6 +929,97 @@
+         ))
+     }
+ 
++    /// Map a read-only `PT_LOAD` segment from the file at `dst` (where its file data goes),
++    /// replacing the anonymous memory there. Returns false, leaving `dst` untouched, if the
++    /// segment cannot be mapped that way: it must never be written, since private file
++    /// mappings share their pages with the file system's cache.
++    fn map_segment_from_file(
++        elf: &ElfFile<'_>,
++        seg: &ProgramHeader,
++        fd: c_int,
++        dst: *mut u8,
++    ) -> bool {
++        let endian = elf.endian();
++        let page = Sys::getpagesize();
++        let flags = seg.p_flags(endian);
++        let Ok(offset) = usize::try_from(seg.p_offset(endian)) else {
++            return false;
++        };
++        let Ok(vaddr) = usize::try_from(seg.p_vaddr(endian)) else {
++            return false;
++        };
++        let Ok(filesz) = usize::try_from(seg.p_filesz(endian)) else {
++            return false;
++        };
++        if flags & elf::PF_W != 0
++            || filesz == 0
++            || seg.p_memsz(endian) != seg.p_filesz(endian)
++            || offset % page != vaddr % page
++            || (dst as usize) % page != vaddr % page
++        {
++            return false;
++        }
++        let voff = vaddr % page;
++        let first = vaddr - voff;
++        let end = (vaddr + filesz).next_multiple_of(page);
++        // No page of the mapping may hold anything that is written: the dynamic section
++        // (DT_DEBUG is patched in) or part of a writable segment.
++        for other in elf.elf_program_headers() {
++            let (t, f) = (other.p_type(endian), other.p_flags(endian));
++            if !(t == elf::PT_DYNAMIC || (t == elf::PT_LOAD && f & elf::PF_W != 0)) {
++                continue;
++            }
++            let o_start = usize::try_from(other.p_vaddr(endian)).unwrap_or(0) / page * page;
++            let o_end = usize::try_from(other.p_vaddr(endian) + other.p_memsz(endian))
++                .unwrap_or(usize::MAX)
++                .next_multiple_of(page);
++            if o_start < end && first < o_end {
++                return false;
++            }
++        }
++        let mut prot = sys_mman::PROT_READ;
++        if flags & elf::PF_X != 0 {
++            prot |= sys_mman::PROT_EXEC;
++        }
++        let addr = unsafe { dst.sub(voff) };
++        let res = unsafe {
++            Sys::mmap(
++                addr.cast(),
++                end - first,
++                prot,
++                sys_mman::MAP_PRIVATE | sys_mman::MAP_FIXED,
++                fd,
++                (offset - voff) as off_t,
++            )
++        };
++        match res {
++            Ok(p) if p == addr.cast() => {
++                log::trace!("  file map {:p}, {:#x} @ {:#x}", addr, end - first, offset - voff);
++                true
++            }
++            Ok(p) => {
++                // Should not happen with MAP_FIXED; put anonymous memory back to copy into.
++                let _ = unsafe { Sys::munmap(p, end - first) };
++                false
++            }
++            Err(_) => {
++                // MAP_FIXED may already have dropped the anonymous memory: restore it.
++                let _ = unsafe {
++                    Sys::mmap(
++                        addr.cast(),
++                        end - first,
++                        sys_mman::PROT_READ | sys_mman::PROT_WRITE,
++                        sys_mman::MAP_ANONYMOUS | sys_mman::MAP_PRIVATE | sys_mman::MAP_FIXED,
++                        -1,
++                        0,
++                    )
++                }
++                .expect("[ld.so]: failed to restore memory after a failed file mapping");
++                false
++            }
++        }
++    }
++
+     fn map_debug_symbols(&mut self, elf: &ElfFile<'_>, data: &[u8]) -> Option<MemoryMapHandle> {
+         let link = self.link.as_mut()?;
+         Self::map_debug_symbols_raw(link, elf, data)
+@@ -1622,6 +1732,29 @@
+             }
+         }
+     }
++}
++
++/// Whether relocations write into read-only segments (DT_TEXTREL / DF_TEXTREL).
++fn has_textrel(elf: &ElfFile<'_>, data: &[u8]) -> bool {
++    let endian = elf.endian();
++    for ph in elf.elf_program_headers() {
++        if ph.p_type(endian) != elf::PT_DYNAMIC {
++            continue;
++        }
++        let Ok(Some(entries)) = ph.dynamic(endian, data) else {
++            return true;
++        };
++        for d in entries {
++            let tag = d.d_tag(endian) as u64;
++            let val = d.d_val(endian) as u64;
++            if tag == elf::DT_TEXTREL as u64
++                || (tag == elf::DT_FLAGS as u64 && val & elf::DF_TEXTREL as u64 != 0)
++            {
++                return true;
++            }
++        }
++    }
++    false
+ }
+ 
+ fn is_pie_enabled(elf: &ElfFile) -> bool {
+diff -ru a/src/ld_so/linker.rs b/src/ld_so/linker.rs
+--- a/src/ld_so/linker.rs	2026-12-09 19:29:28
++++ b/src/ld_so/linker.rs	2026-12-09 19:29:28
+@@ -934,6 +934,7 @@
+         let (obj, tcb_master, elf) = DSO::new(
+             &path,
+             data,
++            Some(file.fd),
+             base_addr,
+             dlopened,
+             load_symbols,
