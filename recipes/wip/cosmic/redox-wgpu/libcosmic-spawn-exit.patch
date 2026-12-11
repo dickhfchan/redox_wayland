@@ -1,0 +1,23 @@
+--- a/src/process.rs
++++ b/src/process.rs
+@@ -5,7 +5,7 @@
+ use smol::io::AsyncReadExt;
+ use std::io;
+ use std::os::fd::OwnedFd;
+-use std::process::{Command, Stdio, exit};
++use std::process::{Command, Stdio};
+ #[cfg(feature = "tokio")]
+ use tokio::io::AsyncReadExt;
+ 
+@@ -73,7 +73,10 @@
+                 let _ = rustix::io::write(write, &child.id().to_be_bytes());
+             }
+ 
+-            exit(0)
++            // _exit, not exit: this is a copy of a multithreaded (GPU) process, and
++            // exit() would run its exit handlers -- Mesa's teardown among them, on the
++            // Wayland connection and DRM device it shares with the parent.
++            unsafe { libc::_exit(0) }
+         }
+ 
+         ..=-1 => {
