@@ -27,6 +27,9 @@ patches = [
     # dlclose: run and drop the unloaded object's exit handlers (__cxa_atexit/atexit),
     # so exit() never calls into an unmapped library (Mesa's driver after eglTerminate)
     "redox-dlclose-finalize.patch",
+    # fork: other threads mapping/unmapping while fork lists the parent's shared grants
+    # made fork fail with EINVAL/EEXIST/EBADF; skip such grants and re-read until stable
+    "redox-fork-grant-race.patch",
 ]
 
 [build]

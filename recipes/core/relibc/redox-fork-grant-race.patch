@@ -1,0 +1,193 @@
+diff --git a/redox-rt/src/proc.rs b/redox-rt/src/proc.rs
+index 946a6ba..88d75b0 100644
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -1067,6 +1067,125 @@ pub(crate) unsafe fn fork_child_release_locks() {
+     fork_alloc_hook(false);
+ }
+ 
++/// Re-map the parent's shared scheme grants (the snapshot leaves them out) into the
++/// child's address space.
++///
++/// The kernel lists the parent's *live* address space, 16 grants per read, by index.
++/// Other threads can map and unmap while we read, which shifts the listing: a listed
++/// grant may be gone (`grant-fd-` gives EINVAL, or EBADF when an anonymous grant now
++/// sits at that address), may be listed twice or overlap something the snapshot
++/// already gave the child (EEXIST), or may be skipped. Such a grant changed
++/// concurrently with the fork, so it is skipped (as if the change came first), and
++/// the listing is read again until it is stable, to catch grants a shift skipped.
++/// Failing the whole fork here made spawns from GPU apps fail with EINVAL at random.
++fn remap_shared_grants(
++    cur_thr_fd: &FdGuardUpper,
++    first_fd: &FdGuardUpper,
++    new_addr_space_fd: &FdGuardUpper,
++) -> Result<()> {
++    const MAX_PASSES: usize = 4;
++    for pass in 0..MAX_PASSES {
++        // Each read of the listing needs a fresh fd: the read position is the grant index.
++        let fd = if pass == 0 {
++            None
++        } else {
++            Some(cur_thr_fd.dup_into_upper(b"addrspace")?)
++        };
++        let (seen, disturbed) =
++            grant_pass(fd.as_ref().unwrap_or(first_fd), Some((new_addr_space_fd, pass)))?;
++        // Cheap check (reads only) that nothing changed while we were mapping.
++        let check_fd = cur_thr_fd.dup_into_upper(b"addrspace")?;
++        let (now, _) = grant_pass(&check_fd, None)?;
++        if !disturbed && seen == now {
++            return Ok(());
++        }
++    }
++    Ok(())
++}
++
++/// One read of the grant listing. With `map`, re-maps each shared scheme grant into
++/// the child. Returns a hash of the listing as read, and whether any grant had to be
++/// skipped (or, after the first pass, was newly mapped).
++fn grant_pass(
++    addr_space_fd: &FdGuardUpper,
++    map: Option<(&FdGuardUpper, usize)>,
++) -> Result<(u64, bool)> {
++    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
++    let mut disturbed = false;
++    let mut grant_desc_buf = [GrantDesc::default(); 16];
++    loop {
++        let bytes_read = {
++            let buf = unsafe {
++                core::slice::from_raw_parts_mut(
++                    grant_desc_buf.as_mut_ptr().cast(),
++                    grant_desc_buf.len() * size_of::<GrantDesc>(),
++                )
++            };
++            addr_space_fd.read(buf)?
++        };
++        if bytes_read == 0 {
++            break;
++        }
++
++        let grants = &grant_desc_buf[..bytes_read / size_of::<GrantDesc>()];
++
++        for grant in grants {
++            for v in [grant.base, grant.size, grant.flags.bits(), grant.offset as usize] {
++                hash = (hash ^ v as u64).wrapping_mul(0x0000_0100_0000_01b3);
++            }
++            let Some((new_addr_space_fd, pass)) = map else {
++                continue;
++            };
++            if !grant.flags.contains(GrantFlags::GRANT_SCHEME)
++                || !grant.flags.contains(GrantFlags::GRANT_SHARED)
++            {
++                continue;
++            }
++
++            // Format "grant-fd-<zero-padded hex base>" on the stack, without allocating.
++            const PREFIX: &[u8] = b"grant-fd-";
++            const DIGITS: usize = 2 * size_of::<usize>();
++            let mut name = [0u8; PREFIX.len() + DIGITS];
++            name[..PREFIX.len()].copy_from_slice(PREFIX);
++            for i in 0..DIGITS {
++                let nibble = (grant.base >> (4 * (DIGITS - 1 - i))) & 0xf;
++                name[PREFIX.len() + i] = b"0123456789abcdef"[nibble];
++            }
++
++            let grant_fd = match addr_space_fd.dup_into_upper(&name[..]) {
++                Ok(fd) => fd,
++                Err(err) if err.errno == EINVAL || err.errno == EBADF => {
++                    disturbed = true;
++                    continue;
++                }
++                Err(err) => return Err(err),
++            };
++
++            let mut flags = MAP_SHARED | MAP_FIXED_NOREPLACE;
++
++            flags.set(PROT_READ, grant.flags.contains(GrantFlags::GRANT_READ));
++            flags.set(PROT_WRITE, grant.flags.contains(GrantFlags::GRANT_WRITE));
++            flags.set(PROT_EXEC, grant.flags.contains(GrantFlags::GRANT_EXEC));
++
++            match mmap_remote(
++                new_addr_space_fd,
++                &grant_fd,
++                grant.offset as usize,
++                grant.base,
++                grant.size,
++                flags,
++            ) {
++                // After the first pass, mapping something means an earlier pass missed it.
++                Ok(_) => disturbed |= pass > 0,
++                // Already mapped by an earlier pass (or the range changed meanwhile).
++                Err(err) if err.errno == EEXIST => disturbed |= pass == 0,
++                Err(err) => return Err(err),
++            }
++        }
++    }
++    Ok((hash, disturbed))
++}
++
+ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
+     let (cur_filetable_fd, new_filetable_fd, new_proc_fd, new_thr_fd, new_pid);
+ 
+@@ -1123,61 +1242,7 @@ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {
+             let cur_addr_space_fd = cur_thr_fd.dup_into_upper(b"addrspace")?;
+             let new_addr_space_fd = snapshot_addr_space(&cur_addr_space_fd)?;
+ 
+-            let mut grant_desc_buf = [GrantDesc::default(); 16];
+-            loop {
+-                let bytes_read = {
+-                    let buf = unsafe {
+-                        core::slice::from_raw_parts_mut(
+-                            grant_desc_buf.as_mut_ptr().cast(),
+-                            grant_desc_buf.len() * size_of::<GrantDesc>(),
+-                        )
+-                    };
+-                    cur_addr_space_fd.read(buf)?
+-                };
+-                if bytes_read == 0 {
+-                    break;
+-                }
+-
+-                let grants = &grant_desc_buf[..bytes_read / size_of::<GrantDesc>()];
+-
+-                for grant in grants {
+-                    if !grant.flags.contains(GrantFlags::GRANT_SCHEME)
+-                        || !grant.flags.contains(GrantFlags::GRANT_SHARED)
+-                    {
+-                        continue;
+-                    }
+-
+-                    // Format "grant-fd-<zero-padded hex base>" on the stack: fork() holds
+-                    // the allocator lock (so a forked child can't inherit it locked
+-                    // by another thread), so nothing here may allocate.
+-                    const PREFIX: &[u8] = b"grant-fd-";
+-                    const DIGITS: usize = 2 * size_of::<usize>();
+-                    let mut name = [0u8; PREFIX.len() + DIGITS];
+-                    name[..PREFIX.len()].copy_from_slice(PREFIX);
+-                    for i in 0..DIGITS {
+-                        let nibble = (grant.base >> (4 * (DIGITS - 1 - i))) & 0xf;
+-                        name[PREFIX.len() + i] = b"0123456789abcdef"[nibble];
+-                    }
+-                    let buf = &name[..];
+-
+-                    let grant_fd = cur_addr_space_fd.dup_into_upper(buf)?;
+-
+-                    let mut flags = MAP_SHARED | MAP_FIXED_NOREPLACE;
+-
+-                    flags.set(PROT_READ, grant.flags.contains(GrantFlags::GRANT_READ));
+-                    flags.set(PROT_WRITE, grant.flags.contains(GrantFlags::GRANT_WRITE));
+-                    flags.set(PROT_EXEC, grant.flags.contains(GrantFlags::GRANT_EXEC));
+-
+-                    mmap_remote(
+-                        &new_addr_space_fd,
+-                        &grant_fd,
+-                        grant.offset as usize,
+-                        grant.base,
+-                        grant.size,
+-                        flags,
+-                    )?;
+-                }
+-            }
++            remap_shared_grants(cur_thr_fd, &cur_addr_space_fd, &new_addr_space_fd)?;
+             #[cfg(any(
+                 target_arch = "x86_64",
+                 target_arch = "aarch64",
