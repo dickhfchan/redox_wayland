@@ -24,6 +24,9 @@ patches = [
     # ld.so and exec: map read-only segments from the file (pages shared between
     # processes through the file system cache) instead of copying them into each process
     "redox-ldso-file-map.patch",
+    # dlclose: run and drop the unloaded object's exit handlers (__cxa_atexit/atexit),
+    # so exit() never calls into an unmapped library (Mesa's driver after eglTerminate)
+    "redox-dlclose-finalize.patch",
 ]
 
 [build]

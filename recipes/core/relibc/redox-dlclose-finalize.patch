@@ -1,0 +1,91 @@
+diff --git a/src/cxa.rs b/src/cxa.rs
+index c1d77247..c67a34e3 100644
+--- a/src/cxa.rs
++++ b/src/cxa.rs
+@@ -74,6 +74,35 @@ pub unsafe extern "C" fn __cxa_finalize(dso: *mut c_void) {
+     }
+ }
+ 
++/// Run, then forget, every exit handler that belongs to a shared object being unloaded
++/// (`dlclose`), which occupies `[start, end)`: the handlers it registered itself (its
++/// `__dso_handle` lies in that range) and any other handler whose code lies there.
++/// Like glibc's `__cxa_finalize` at `dlclose`; without it `exit()` later calls into
++/// memory that no longer holds that code.
++pub(crate) unsafe fn cxa_finalize_range(start: usize, end: usize) {
++    let in_range = |addr: usize| start <= addr && addr < end;
++    loop {
++        // A handler may itself register or finalize handlers: run each one unlocked.
++        let entry = {
++            let mut funcs = CXA_ATEXIT_FUNCS.lock();
++            funcs
++                .iter_mut()
++                .rev()
++                .find(|slot| {
++                    slot.as_ref()
++                        .is_some_and(|e| in_range(e.dso) || in_range(e.func as usize))
++                })
++                .and_then(Option::take)
++        };
++        let Some(entry) = entry else { break };
++        (entry.func)(entry.arg as *mut c_void);
++    }
++    CXA_ATEXIT_FUNCS.lock().retain(Option::is_some);
++
++    // Plain atexit() handlers that live in the object.
++    unsafe { crate::header::stdlib::atexit_finalize_range(start, end) };
++}
++
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn __cxa_thread_atexit_impl(
+     func: extern "C" fn(*mut c_void),
+diff --git a/src/header/dlfcn/mod.rs b/src/header/dlfcn/mod.rs
+index 9b5459c0..e7aeb766 100644
+--- a/src/header/dlfcn/mod.rs
++++ b/src/header/dlfcn/mod.rs
+@@ -214,8 +214,19 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
+         return -1;
+     }
+ 
+-    let mut linker = unsafe { (*tcb.linker_ptr).lock() };
+     let obj = unsafe { Arc::from_raw(handle.cast::<DSO>()) };
++    // The linker unmaps the object when this is the last reference (ours plus the
++    // linker's own). Its exit handlers live in libc's lists (ld.so has its own copy of
++    // those statics), so run and drop them here, while its code is still mapped, and
++    // before taking the linker lock (a handler may call into the dynamic linker).
++    if obj.dlopened
++        && Arc::strong_count(&obj) == 2
++        && let Some(mmap) = &obj.mmap
++    {
++        let start = mmap.as_ptr() as usize;
++        unsafe { crate::cxa::cxa_finalize_range(start, start + mmap.size()) };
++    }
++    let mut linker = unsafe { (*tcb.linker_ptr).lock() };
+     linker.unload(obj);
+     0
+ }
+diff --git a/src/header/stdlib/mod.rs b/src/header/stdlib/mod.rs
+index 08bbc007..21d01435 100644
+--- a/src/header/stdlib/mod.rs
++++ b/src/header/stdlib/mod.rs
+@@ -179,6 +179,21 @@ pub unsafe extern "C" fn atexit(func: Option<extern "C" fn()>) -> c_int {
+     1
+ }
+ 
++/// Run, then forget, the atexit() handlers whose code lies in `[start, end)`: a shared
++/// object being unloaded (see `cxa::cxa_finalize_range`).
++pub(crate) unsafe fn atexit_finalize_range(start: usize, end: usize) {
++    for i in (0..unsafe { ATEXIT_FUNCS.unsafe_ref().len() }).rev() {
++        let slot = &mut (unsafe { ATEXIT_FUNCS.unsafe_mut() })[i];
++        if let Some(func) = *slot
++            && start <= func as usize
++            && (func as usize) < end
++        {
++            *slot = None;
++            func();
++        }
++    }
++}
++
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/atof.html>.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn atof(s: *const c_char) -> c_double {
