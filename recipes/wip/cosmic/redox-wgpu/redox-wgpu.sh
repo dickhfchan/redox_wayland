@@ -14,7 +14,11 @@
 #   draw nothing on virgl over ANGLE/Metal, so all text was invisible.
 # - libcosmic at the given rev, for its iced (iced-wgpu.patch): device
 #   limits an ES 3.0 GPU meets, a 16-byte uniform, and a log line when the
-#   renderer falls back to tiny-skia.
+#   renderer falls back to tiny-skia. Also libcosmic-spawn-exit.patch: the
+#   fork child of cosmic::process::spawn (dock and launcher app launches)
+#   left with exit(), running the GPU process's exit handlers (Mesa's
+#   teardown, on the parent's Wayland connection) in the copy; it crashed
+#   every launch and sometimes got the dock disconnected. Now _exit().
 # - cosmic-freedesktop-icons (freedesktop-icons-dir-cache.patch), when the
 #   app uses it: icon lookups list each directory once instead of a stat per
 #   theme directory and extension (seconds of startup on Redox).
@@ -84,6 +88,8 @@ redox_wgpu() {
     if [ -n "${rev}" ]; then
         cp -r "$(ls -d "${cargo_home}"/git/checkouts/libcosmic-*/"${rev}" | head -n 1)" "${dir}/libcosmic"
         patch -d "${dir}/libcosmic" -p1 < "${REDOX_WGPU_DIR}/iced-wgpu.patch"
+        # cosmic::process::spawn: the forked child leaves with _exit, not exit
+        patch -d "${dir}/libcosmic" -p1 < "${REDOX_WGPU_DIR}/libcosmic-spawn-exit.patch"
         # Every jackpot51/libcosmic git reference (rev or branch, as a
         # dependency or a [patch] entry) becomes the patched copy; other keys
         # such as features stay. The caller's lock must point at ${rev}.
