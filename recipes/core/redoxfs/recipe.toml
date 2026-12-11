@@ -3,6 +3,11 @@ description = "Official filesystem of the Redox project"
 
 [source]
 git = "https://gitlab.redox-os.org/redox-os/redoxfs.git"
+# Pinned to the revision the patch was made against
+rev = "581378a4d6f4e2750478c1d010a65cdaca24cf03"
+# A deleted node's mmap page cache stayed keyed by its id, so the next file
+# given that id read (and wrote back on unmap) the old file's pages
+patches = ["redox-freed-node-fmap.patch"]
 
 [build]
 template = "custom"

@@ -1,0 +1,99 @@
+diff --git a/src/filesystem.rs b/src/filesystem.rs
+index 1b44b41..5638661 100644
+--- a/src/filesystem.rs
++++ b/src/filesystem.rs
+@@ -29,6 +29,10 @@ pub struct FileSystem<D: Disk> {
+     pub(crate) cipher_opt: Option<Xts128<Aes128>>,
+     pub(crate) compress_cache: Vec<u8>,
+     pub node_usages: BTreeMap<u32, u64>,
++    /// Ids of nodes deallocated since the last `take_freed_nodes`. A freed id
++    /// can be handed out again to a new node, so per-node caches keyed by the
++    /// id (such as the Redox scheme's mmap page cache) must be dropped.
++    pub freed_nodes: Vec<u32>,
+ }
+ 
+ impl<D: Disk> FileSystem<D> {
+@@ -97,6 +101,7 @@ impl<D: Disk> FileSystem<D> {
+                 cipher_opt,
+                 compress_cache: compress_cache(),
+                 node_usages: BTreeMap::new(),
++                freed_nodes: Vec::new(),
+             };
+ 
+             unsafe { fs.reset_allocator().await? };
+@@ -180,6 +185,7 @@ impl<D: Disk> FileSystem<D> {
+             cipher_opt,
+             compress_cache: compress_cache(),
+             node_usages: BTreeMap::new(),
++            freed_nodes: Vec::new(),
+         };
+ 
+         // Write header generation zero
+diff --git a/src/mount/redox/resource.rs b/src/mount/redox/resource.rs
+index 3d23532..9f4f614 100644
+--- a/src/mount/redox/resource.rs
++++ b/src/mount/redox/resource.rs
+@@ -452,6 +452,15 @@ impl FileMmapInfo {
+         self.open_fds > 0 || self.ranges.iter().any(|(_, fmap)| fmap.rc > 0)
+     }
+ 
++    /// Drop the cached pages of a node that no longer exists.
++    pub fn release(self) {
++        if !self.base.is_null() {
++            if let Err(e) = unsafe { libredox::call::munmap(self.base as *mut _, self.size) } {
++                log::error!("Munmap error {e}");
++            }
++        }
++    }
++
+     pub fn stale(&self) -> bool {
+         // TODO: should this be any?
+         // TODO: stale by duration/memory pressure
+diff --git a/src/mount/redox/scheme.rs b/src/mount/redox/scheme.rs
+index a140e59..69415bf 100644
+--- a/src/mount/redox/scheme.rs
++++ b/src/mount/redox/scheme.rs
+@@ -434,6 +434,10 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
+         };
+ 
+         let node_ptr = handle.resource().unwrap().node_ptr();
++        // A deleted node's id is reused by the next node created, so its page
++        // cache must not be found under that id: the new file would read (and
++        // could write back) the old file's contents.
++        self.drop_freed_fmaps();
+         {
+             let fmap_info = self
+                 .fmap
+@@ -455,6 +459,20 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
+         })
+     }
+ 
++    fn drop_freed_fmaps(&mut self) {
++        for node_id in core::mem::take(&mut self.fs.freed_nodes) {
++            let Some(fmap_info) = self.fmap.remove(&node_id) else {
++                continue;
++            };
++            if fmap_info.in_use() {
++                log::error!("node {node_id} freed while its fmap is in use");
++                self.fmap.insert(node_id, fmap_info);
++                continue;
++            }
++            fmap_info.release();
++        }
++    }
++
+     fn open_external(&mut self, redox_path: RedoxPath<'_>, flags: usize) -> Result<OpenResult> {
+         if flags & syscall::O_SYMLINK == 0 || flags & syscall::O_CREAT != 0 {
+             // Handle::ResourceExternal is relibc internal behavior which relibc should resolve
+diff --git a/src/transaction.rs b/src/transaction.rs
+index 78ea311..76c579b 100644
+--- a/src/transaction.rs
++++ b/src/transaction.rs
+@@ -1373,6 +1373,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+             unsafe {
+                 self.deallocate(&mut FsCtx, node_addr);
+             }
++            self.fs.freed_nodes.push(node_ptr.id());
+         }
+         Ok(())
+     }
