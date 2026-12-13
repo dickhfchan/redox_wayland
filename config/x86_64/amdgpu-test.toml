@@ -14,3 +14,20 @@ filesystem_size = 512
 relibc = "source"
 base = "source"
 amdgpu = "source"
+
+# M5a: once amdgpud serves /scheme/display.amdgpu, query it as a client.
+# amdgpu-info writes "[amdgpu-info] ..." lines to the serial console and
+# ends with "[amdgpu-info] RESULT: PASS|FAIL" (vfio-gpu-test.sh stops there).
+[[files]]
+path = "/usr/lib/init.d/90_amdgpu-info.service"
+data = """
+[unit]
+description = "amdgpu render node test (amdgpu-info)"
+requires_weak = [
+    "00_pcid-spawner.service",
+]
+
+[service]
+cmd = "/usr/bin/amdgpu-info"
+type = "oneshot_async"
+"""

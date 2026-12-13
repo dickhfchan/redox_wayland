@@ -523,6 +523,55 @@ GUI-idle wait in rlc_stop times out with a warning; Linux also only warns.
   `amdgpu_test` from libdrm tests, then `glxinfo`/`eglinfo`, `vulkaninfo`,
   piglit/deqp subsets (V).
 
+M5 split (2026-12-13), each step tested on the VFIO GPU before the next:
+
+**M5a Render node up, INFO.** amdgpud stays running after its self-tests
+(M2-M4c) and serves `display.amdgpu` through driver-graphics with no
+CRTCs (render-only; M1 adds display). It builds against this tree's
+patched driver-graphics (the `driver_ioctl` hook comes from
+`redox-virgl.patch`, not upstream), as a cargo `[patch]` to the base
+source. VERSION answers `amdgpu` 3.x. `DRM_AMDGPU_INFO` answers
+ACCEL_WORKING, DEV_INFO, HW_IP_INFO/COUNT (GFX, DMA), FW_VERSION,
+VRAM_GTT, MEMORY and READ_MMR_REG (only `si_allowed_read_registers`).
+Wire format (until relibc marshals it, M5c): the 32-byte `drm_amdgpu_info`
+followed by `return_size` bytes the driver fills. Host: request decoders
+and answer encoders against `amdgpu_drm.h` layouts. Hardware: a test
+client (`amdgpu-info`, in this recipe) sends the scheme call directly
+(metadata = ioctl nr, as relibc does) and prints the answers.
+Review notes kept for later: driver-graphics panics on some malformed calls
+(empty metadata, bad mmap offset); the panic hook parks, so memory stays
+safe but the node dies: harden it in M5c. `daemon.ready()` comes after the
+self-tests, so pcid-spawner waits for them, and a park before it stalls
+the drivers started after amdgpud: revisit for bare metal. Nobody drains
+the IH while serving: M5b's fences will.
+
+M5a on hardware (2026-12-13): amdgpu-info PASS, every check: VERSION amdgpu
+3.59.0; DEV_INFO 0x6810 family 110, external_rev 0x15, 20 CUs, 8 RBs, xclk
+27 MHz, VRAM 2048 MiB GDDR5 256-bit (256 MiB visible), GTT 1024 MiB;
+GFX 6.0 and DMA 1.0 rings; firmware ME 0x91 PFP 0x54 CE 0x3d RLC 0x7 MC
+0xa47500; whitelist enforced (EFAULT), SE 4 refused; GPU clock counter at
+27 MHz. Two findings: GB_ADDR_CONFIG read back 0x10000000 after 0x12011003
+was written, so INFO now reports the programmed values as Linux does
+(tile modes too) and logs a mismatch. And driver-graphics registers every
+scheme as a display with inputd: VTs 1 and 2 moved to the render-only node
+and fbbootlogd/fbcond aborted on its missing dumb-buffer capability (serial
+unaffected). A render-only flag in driver-graphics fixes it (M5c, outside
+this directory).
+
+**M5b Buffers, VM, submission.** GEM_CREATE (GTT, then VRAM), GEM_MMAP,
+per-client VM (VMID 1-15 page tables, `amdgpu_vm.c`), GEM_VA, CTX, BO_LIST,
+CS (IB chunks on the gfx and DMA rings, fence chunk), WAIT_CS. Hardware:
+the test client maps a BO, submits an IB that writes it, waits, checks.
+
+**M5c relibc and libdrm.** Changes outside this directory (section 2):
+relibc picks the amdgpu marshallers by the driver behind the fd and
+flattens CS/INFO/BO_LIST; driver-graphics gains SYNCOBJ_*, GET_CLIENT,
+GEM_FLINK/OPEN; libdrm built with `-Damdgpu=enabled`. Hardware: libdrm's
+`amdgpu_test` basic suites.
+
+**M5d Mesa.** radeonsi, then RADV (needs the R3 decision on LLVM or a
+newer Mesa with ACO-only builds).
+
 ### M6 Power management (SI DPM / SMC)
 - Linux: `pm/legacy-dpm/si_dpm.c` (8k lines), `si_smc.c` (SMC SRAM upload,
   `si_load_smc_ucode`), `legacy_dpm.c`, powerplay table parsing from ATOM

@@ -23,6 +23,8 @@ COOKBOOK_CARGO_PATH=amdgpud
     ${build_flags} -j "${COOKBOOK_MAKE_JOBS}"
 mkdir -p "${COOKBOOK_STAGE}/usr/lib/drivers" "${COOKBOOK_STAGE}/usr/lib/pcid.d"
 cp "target/${TARGET}/${build_type}/amdgpud" "${COOKBOOK_STAGE}/usr/lib/drivers/amdgpud"
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+cp "target/${TARGET}/${build_type}/amdgpu-info" "${COOKBOOK_STAGE}/usr/bin/amdgpu-info"
 cp "${COOKBOOK_SOURCE}/amdgpud/config.toml" "${COOKBOOK_STAGE}/usr/lib/pcid.d/amdgpud.toml"
 
 # MC microcode + licence from linux-firmware, fetched once per build dir

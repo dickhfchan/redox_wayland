@@ -25,6 +25,7 @@ pub mod rom_bar;
 pub mod sdma;
 pub mod si;
 pub mod step;
+pub mod uapi;
 pub mod ucode;
 pub mod vfct;
 pub mod vm;

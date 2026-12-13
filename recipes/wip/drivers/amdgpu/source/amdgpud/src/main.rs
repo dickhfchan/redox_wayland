@@ -14,13 +14,16 @@
 //!
 //! Options: `--vbios <path>` (or `AMDGPUD_VBIOS=<path>`) gives a VBIOS file
 //! to use when neither ACPI VFCT nor the ROM BAR has one (QEMU development).
+mod adapter;
 mod firmware;
+mod info;
 mod irq;
 mod m2;
 mod m3;
 mod m4;
 mod m4c;
 mod mmio;
+mod serve;
 mod steps;
 mod vbios;
 mod vram;
@@ -68,8 +71,8 @@ fn map_mmio(pcid: &mut PciFunctionHandle) -> Mmio {
     unsafe { Mmio::new(mapped.ptr, mapped.bar_size) }
 }
 
-/// Log the VBIOS identity Linux prints at probe time.
-fn log_vbios(image: &VbiosImage<'_>, source: &str) {
+/// Log the VBIOS identity Linux prints at probe time; its clocks.
+fn log_vbios(image: &VbiosImage<'_>, source: &str) -> info::Clocks {
     let h = image.rom_header();
     log::info!(
         "VBIOS from {source}: {} bytes, part {}, built {}, subsystem {:04x}:{:04x}, checksum {}",
@@ -81,16 +84,29 @@ fn log_vbios(image: &VbiosImage<'_>, source: &str) {
         if image.checksum_ok() { "ok" } else { "BAD" },
     );
     match image.firmware_info() {
-        Ok(Some(fw)) => log::info!(
-            "FirmwareInfo {}.{}: boot sclk {} MHz, mclk {} MHz, reference clock {} kHz",
-            fw.format_revision,
-            fw.content_revision,
-            fw.default_engine_clock / 100,
-            fw.default_memory_clock / 100,
-            u32::from(fw.reference_clock) * 10,
-        ),
-        Ok(None) => log::warn!("VBIOS has no FirmwareInfo"),
-        Err(e) => log::warn!("FirmwareInfo: {e}"),
+        Ok(Some(fw)) => {
+            log::info!(
+                "FirmwareInfo {}.{}: boot sclk {} MHz, mclk {} MHz, reference clock {} kHz",
+                fw.format_revision,
+                fw.content_revision,
+                fw.default_engine_clock / 100,
+                fw.default_memory_clock / 100,
+                u32::from(fw.reference_clock) * 10,
+            );
+            info::Clocks {
+                engine: fw.default_engine_clock,
+                memory: fw.default_memory_clock,
+                reference: u32::from(fw.reference_clock),
+            }
+        }
+        Ok(None) => {
+            log::warn!("VBIOS has no FirmwareInfo");
+            info::Clocks::default()
+        }
+        Err(e) => {
+            log::warn!("FirmwareInfo: {e}");
+            info::Clocks::default()
+        }
     }
 }
 
@@ -148,7 +164,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
         fail("no VBIOS found (ACPI VFCT, ROM BAR, --vbios)");
     };
     let image = VbiosImage::parse(&vbios.bytes).unwrap_or_else(|e| fail(&e.to_string()));
-    log_vbios(&image, &vbios.source);
+    let clocks = log_vbios(&image, &vbios.source);
 
     post_if_needed(&mut mmio, image);
     let memsize = mmio.rreg(si::reg::CONFIG_MEMSIZE);
@@ -165,10 +181,50 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
 
     log::info!("amdgpud: M4a done, starting M4c (graphics engine)");
     let m4c = m4c::run(&mut mmio, asic.chip, &mut m2, &mut m3);
-    m4c::finish(&mut mmio, m3, m4c, m4);
 
-    // M4c ends here: nothing is served yet.
-    daemon.ready();
-    log::info!("amdgpud: M0+M2+M3+M4a+M4c complete, exiting");
-    process::exit(0);
+    log::info!("amdgpud: M4c done, starting M5a (render node)");
+    let pci = info::PciIdent {
+        device_id: id.device_id,
+        revision: id.revision,
+        unique: format!("pci:{}", func.addr),
+    };
+    let (mut dev, facts) = info::Device::new(mmio, asic.chip, pci, clocks, m2, m3, m4, m4c);
+    if let Err(e) = facts {
+        log::error!("amdgpud: M5a step device-facts: FAILED: {e}");
+        dev.shutdown();
+        process::exit(1);
+    }
+    log_facts(dev.facts());
+    serve::serve(daemon, dev)
+}
+
+/// The headline of what INFO will report.
+fn log_facts(f: &amdgpu_logic::uapi::DeviceFacts) {
+    log::info!(
+        "amdgpud: M5a device-facts: {:04x} rev {:#x} (rev_id {}), xclk {} kHz, sclk {} MHz, mclk {} MHz, \
+         VRAM {} MiB ({} MiB visible, type {}, {}-bit), GTT {} MiB, RBs {:#x}, CUs {:?}, \
+         fw ME {:#x}/{} PFP {:#x}/{} CE {:#x}/{} RLC {:#x}/{} MC {:#x}",
+        f.device_id,
+        f.pci_rev,
+        f.rev_id,
+        f.xclk * 10,
+        f.default_sclk / 100,
+        f.default_mclk / 100,
+        f.real_vram_size >> 20,
+        f.visible_vram_size >> 20,
+        f.vram_type,
+        f.vram_width,
+        f.gtt_size >> 20,
+        f.backend_enable_mask,
+        f.cu_bitmap,
+        f.fw.me.ver,
+        f.fw.me.feature,
+        f.fw.pfp.ver,
+        f.fw.pfp.feature,
+        f.fw.ce.ver,
+        f.fw.ce.feature,
+        f.fw.rlc.ver,
+        f.fw.rlc.feature,
+        f.fw.mc.ver,
+    );
 }
