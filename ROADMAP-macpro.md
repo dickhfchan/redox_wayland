@@ -47,6 +47,7 @@ SSD.** Pop keeps the whole SSD. Order:
 | B4 | **First boot: firmware and display** | untested | Apple EFI 1.1 (not UEFI 2.x); GOP framebuffer 2560x1440x32 at 0x90180000 in 06:00.0's BAR0 (monitor is 4K). Interim desktop: COSMIC on `vesad` with software rendering until amdgpu drives 06:00.0. No serial port: log to the screen or the ESP |
 | B5 | **Wi-Fi interrupt** | check on first boot | Linux runs the BCM4360 on INTx (GSI 18); `wl-kpid` tries MSI first. Fine if the chip has MSI, else B2 |
 | B6 | Platform differences from Linux | watch | Redox enables x2APIC without interrupt remapping (Linux stays xAPIC; APIC IDs <= 27, probably fine); the acpi crate answers `_OSI("Darwin")` false (Linux true); DMAR init stays off; `ps2d` only logs timeouts (no i8042) |
+| B7 | **Daemons that abort when their device is missing** | planned | seen in the VFIO test VM (2026-12-13): `netstack` and `audiod` abort with an invalid-opcode fault when there is no NIC or audio device, and init logs "exited without notifying readiness". On the Mac, `netstack` will do this until Wi-Fi (`wl-kpid`) is up. Both should wait for a device or exit cleanly |
 
 Not needed: Ethernet (decided), Thunderbolt (stays quiet with no driver),
 MEI, IOAT, SMBus, LPC, gmux, uncore, VT-d.
@@ -58,7 +59,8 @@ MEI, IOAT, SMBus, LPC, gmux, uncore, VT-d.
 | comp, panel, launcher, app-library, workspaces, bg, notifications | done (1.0.x) | |
 | files, term, edit | done (1.0.x) | |
 | settings | partial | |
-| Rebase all COSMIC recipes to 1.12 | planned | needs a newer Rust toolchain and dependency bumps checked first |
+| Size up the 1.12 upgrade | planned, after amdgpu | Starts once amdgpu is done. Per recipe: the pinned commit vs upstream `epoch-1.12.0` (commits and months behind). For jackpot51's `redox` forks of comp, panel and app-library: how many Redox patches each carries and whether they still apply. Rust toolchain and dependency bumps (smithay, iced/libcosmic, wayland-rs). Output: an order of work and an estimate per recipe |
+| Rebase all COSMIC recipes to 1.12 | planned | after the sizing; needs a newer Rust toolchain and dependency bumps checked first |
 | osd, screenshot, xdg-desktop-portal-cosmic | planned | |
 | cosmic-session, greeter, idle, settings-daemon | planned | needs the session services in §3 |
 | XWayland | planned | for X11 apps |
