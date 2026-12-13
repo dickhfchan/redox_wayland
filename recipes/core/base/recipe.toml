@@ -13,6 +13,8 @@ patches = [
     "redox-virgl.patch",
     # virtio-gpud: no fence on the cursor upload (fences never retire on the macOS host)
     "redox-cursor-nofence.patch",
+    # pcid: turn off memory/IO decoding while sizing BARs (QEMU+VFIO aborts otherwise)
+    "redox-pcid-bar-sizing.patch",
 ]
 
 [build]

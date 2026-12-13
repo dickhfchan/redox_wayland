@@ -1,0 +1,43 @@
+diff --git a/drivers/pcid/src/main.rs b/drivers/pcid/src/main.rs
+index c5a8ef12..820cb6a1 100644
+--- a/drivers/pcid/src/main.rs
++++ b/drivers/pcid/src/main.rs
+@@ -33,6 +33,23 @@ fn handle_parsed_header(
+     endpoint_header: EndpointHeader,
+     full_device_id: FullDeviceId,
+ ) {
++    // Sizing a BAR writes all-ones to it. With decoding on, the device briefly
++    // claims that address range (for a 64-bit BAR, 0xffffffff_xxxxxxxx). Under
++    // VFIO, QEMU then maps it into KVM, which refuses, and QEMU aborts. Turn off
++    // memory and I/O decoding while sizing, as Linux does in __pci_read_base.
++    // Only the command half is written: the status half is RW1C, and 0 there
++    // changes nothing.
++    let pci_address = endpoint_header.header().address();
++    let command = {
++        use pci_types::ConfigRegionAccess;
++        (unsafe { pcie.read(pci_address, 0x04) }) & 0xffff
++    };
++    const DECODE_IO_MEM: u32 = 0x3;
++    if command & DECODE_IO_MEM != 0 {
++        use pci_types::ConfigRegionAccess;
++        unsafe { pcie.write(pci_address, 0x04, command & !DECODE_IO_MEM) };
++    }
++
+     let mut bars = [PciBar::None; 6];
+     let mut skip = false;
+     for i in 0..6 {
+@@ -116,7 +133,13 @@ fn handle_parsed_header(
+         })
+     };
+ 
+-    let rom = get_rom(endpoint_header.header().address(), 0x30);
++    let rom = get_rom(pci_address, 0x30);
++
++    if command & DECODE_IO_MEM != 0 {
++        use pci_types::ConfigRegionAccess;
++        unsafe { pcie.write(pci_address, 0x04, command) };
++    }
++
+     if let Some(rom) = rom {
+         debug!("    ROM={:08X}", rom.addr);
+     }
