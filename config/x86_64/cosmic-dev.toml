@@ -16,7 +16,7 @@ pop-launcher = "source"
 cosmic-launcher = "source"
 cosmic-settings = "source"
 cosmic-workspaces = "source"
-tokio-pipe-test = "source"
+tokio-pipe-test = "ignore"  # local: source never committed
 cosmic-app-library = "source"
 libcosmic-wayland = "source"
 iced-wayland = "source"
@@ -34,6 +34,8 @@ cosmic-files = "ignore"
 cosmic-files-wayland = "source"
 # virgl (virtio-gpu 3D) smoke test
 virgl-test = "source"
+# Broadcom wl Wi-Fi (BCM4360) on linux-kpi: starts only when pcid finds the card
+linux-kpi = "source"
 # Orbital terminal for the no-cosmic fallback (cosmic-term is a Wayland client now)
 orbterm = "source"
 
@@ -94,6 +96,10 @@ cosmic-workspaces > /tmp/cosmic-workspaces.log 2>&1 &
 # Restarted if it exits, as upstream cosmic-session does (without the panel
 # there is no dock or App Library button)
 (while true; do cosmic-panel >> /tmp/cosmic-panel.log 2>&1; sleep 2; done) &
+# Driver tests that need the running session (Wayland EGL client, D-Bus)
+if [ -e /home/root/run-driver-tests ]; then
+    (sleep 20; driver-tests session) &
+fi
 wait
 """
 
@@ -208,6 +214,11 @@ export XCURSOR_THEME=Pop
 export XDG_RUNTIME_DIR=/tmp/run/user/0
 mkdir -p /tmp/run/user/0
 glib-compile-schemas /usr/share/glib-2.0/schemas/
+# Driver tests that need the display to themselves (before the compositor);
+# results on the serial console and in /home/root/driver-tests.log
+if [ -e /home/root/run-driver-tests ]; then
+    driver-tests pre
+fi
 # D-Bus session bus (notifications, settings daemon, single-instance apps).
 # Started first so the compositor and everything it spawns get the address.
 mkdir -p /var/lib/dbus
@@ -227,3 +238,138 @@ path = "/usr/lib/init.d/30_console_switch"
 data = """
 """
 
+
+# Driver tests at boot (virgl-test package), on while this file exists:
+# `rm /home/root/run-driver-tests` in the guest to boot without them.
+[[files]]
+path = "/home/root/run-driver-tests"
+data = ""
+
+# driver-tests pre|session: runs the tests of one phase, each with a timeout.
+# Every line goes to the serial console (/scheme/debug, the QEMU terminal) and
+# to /home/root/driver-tests.log; the "pre" phase starts a new log. Each test
+# ends with a "=== NAME: PASS|FAIL|TIMEOUT" line, each phase with a summary.
+# A literal string: TOML must not touch the script's backslashes.
+[[files]]
+path = "/usr/bin/driver-tests"
+mode = 0o755
+data = '''
+#!/usr/bin/env bash
+phase="${1:-pre}"
+LOG=/home/root/driver-tests.log
+OUT=/tmp/driver-test.out
+[ "$phase" = pre ] && : > "$LOG"
+say() { printf '[driver-tests] %s\n' "$*" | tee -a "$LOG" > /scheme/debug; }
+passed=0; failed=0; results=()
+# run NAME TIMEOUT_S CMD...: run CMD, show its output, record the result
+run() {
+    local name="$1" limit="$2" rc start res
+    shift 2
+    say "--- $name: $*"
+    start=$SECONDS
+    # The image has no timeout(1): a watchdog kills the test when time is up
+    rm -f "$OUT.timedout"
+    "$@" > "$OUT" 2>&1 &
+    local pid=$!
+    (sleep "$limit"; kill -9 "$pid" 2> /dev/null && : > "$OUT.timedout") &
+    local wd=$!
+    wait "$pid"; rc=$?
+    kill "$wd" 2> /dev/null
+    [ -e "$OUT.timedout" ] && rc=124
+    while IFS= read -r line; do say "    $line"; done < "$OUT"
+    if [ $rc -eq 0 ]; then res=PASS; passed=$((passed + 1))
+    elif [ $rc -eq 124 ]; then res=TIMEOUT; failed=$((failed + 1))
+    else res=FAIL; failed=$((failed + 1)); fi
+    say "=== $name: $res (exit $rc, $((SECONDS - start)) s)"
+    results+=("$res $name")
+}
+
+say "BEGIN phase $phase"
+case "$phase" in
+pre)
+    say "display schemes: $(ls /scheme | tr '\n' ' ')"
+    # virtio-gpud's virgl ioctls without Mesa: clear on the host GPU, read back
+    run virgl-test 30 virgl-test
+    # GL ES through Mesa (virtio_gpu_dri) on GBM, and on the first EGLDevice
+    run virgl-gltest 90 virgl-gltest
+    run virgl-gltest-device 90 virgl-gltest --device
+    # R8 texture uploads the way wgpu does them (COSMIC text and icons)
+    run virgl-r8test 90 virgl-r8test
+    # Shared mappings of deleted files (Mesa window buffers) on tmpfs and RedoxFS
+    run mmap-unlink-tmp 60 mmap-unlink-test /tmp
+    run mmap-unlink-redoxfs 60 mmap-unlink-test /home/root
+    run poll-test 60 poll-test
+    run spawn-test 60 spawn-test
+    run spawn-test2 60 spawn-test2
+    run coreutils-smoke 180 coreutils-smoke
+    ;;
+session)
+    say "WAYLAND_DISPLAY=$WAYLAND_DISPLAY XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+    # A Wayland client rendering with GL ES through Mesa's Wayland EGL
+    run wl-egl-vsync 60 wl-egl-test 5 1
+    run wl-egl-unthrottled 60 wl-egl-test 5 0
+    # Session bus and cosmic-notifications
+    run notify-send 30 notify-send "Driver tests" "Session phase finished; see /home/root/driver-tests.log" 10000
+    ;;
+*)
+    say "unknown phase $phase (pre or session)"; exit 2 ;;
+esac
+say "SUMMARY phase $phase: $passed passed, $failed failed"
+for r in "${results[@]}"; do say "    $r"; done
+say "END phase $phase"
+[ $failed -eq 0 ]
+'''
+
+
+# Wi-Fi test at boot: does nothing unless wl-kpid registered an adapter (only
+# on the real BCM4360, bare metal or VFIO). Then it retries DHCP until the
+# Wi-Fi link is up (dhcpd makes one 30 s attempt), and tests ping and HTTPS.
+# Lines go to the serial console and /home/root/wifi-test.log, ending with
+# "[wifi-test] RESULT: PASS|FAIL".
+[[files]]
+path = "/usr/lib/init.d/90_wifi-test.service"
+data = """
+[unit]
+description = "Wi-Fi test (wl-kpid)"
+requires_weak = [
+    "10_smolnetd.service",
+]
+
+[service]
+cmd = "/usr/bin/wifi-test"
+type = "oneshot_async"
+"""
+
+[[files]]
+path = "/usr/bin/wifi-test"
+mode = 0o755
+data = """
+#!/usr/bin/env bash
+LOG=/home/root/wifi-test.log
+say() { printf '[wifi-test] %s\\n' "$*" | tee -a "$LOG" > /scheme/debug; }
+adapter=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    for e in /scheme/network.*_wl; do [ -e "$e" ] && adapter="${e#/scheme/}"; done
+    [ -n "$adapter" ] && break
+    sleep 1
+done
+[ -z "$adapter" ] && exit 0
+: > "$LOG"
+say "adapter $adapter"
+ok=0
+for try in 1 2 3 4 5 6; do
+    say "DHCP attempt $try"
+    if dhcpd -v >> "$LOG" 2>&1; then ok=1; break; fi
+    sleep 5
+done
+if [ "$ok" = 1 ]; then
+    say "address: $(cat /scheme/netcfg/ifaces/eth0/addr/list 2>/dev/null | tr '\\n' ' ')"
+    say "route: $(cat /scheme/netcfg/route/list 2>/dev/null | tr '\\n' ' ')"
+fi
+result=PASS
+[ "$ok" = 1 ] || { say "DHCP: FAIL"; result=FAIL; }
+if ping -c 3 1.1.1.1 >> "$LOG" 2>&1; then say "ping 1.1.1.1: PASS"; else say "ping 1.1.1.1: FAIL"; result=FAIL; fi
+code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 https://example.com 2>> "$LOG")
+if [ "$code" = 200 ]; then say "https://example.com: PASS (HTTP 200)"; else say "https://example.com: FAIL ($code)"; result=FAIL; fi
+say "RESULT: $result"
+"""
