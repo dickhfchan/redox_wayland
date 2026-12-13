@@ -2,11 +2,15 @@
 //! self-tests, the facts `DRM_AMDGPU_INFO` reports (gathered once, as Linux
 //! does at init), and the amdgpu ioctl dispatch.
 use std::fmt;
+use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use amdgpu_logic::gfx::config::{self, GfxConfig, RbRead, SpiRead, GRBM_GFX_INDEX_BROADCAST};
 use amdgpu_logic::gfx::regs as gregs;
 use amdgpu_logic::gfx::tiling;
 use amdgpu_logic::gmc::mc_ucode::mc_firmware_name;
+use amdgpu_logic::gmc::setup::VramBo;
 use amdgpu_logic::pci_ids::Chip;
 use amdgpu_logic::si;
 use amdgpu_logic::uapi::{
@@ -14,17 +18,16 @@ use amdgpu_logic::uapi::{
     DeviceFacts, FirmwareVersions, FwVersion, InfoError, InfoHw, LiveState, RbConfig, RingsReady,
 };
 use amdgpu_logic::ucode::{GfxFirmware, McFirmware, RlcFirmware};
-use syscall::{Error, EINVAL};
+use syscall::Error;
 
 use crate::firmware;
+use crate::gem::{self, Accounting};
 use crate::m2::M2;
 use crate::m3::M3;
 use crate::m4::M4;
 use crate::m4c::{self, M4c};
 use crate::mmio::Mmio;
 
-/// `DRM_COMMAND_BASE`: driver ioctl numbers start here.
-const DRM_COMMAND_BASE: u64 = 0x40;
 /// RLC_CAPTURE_GPU_CLOCK_COUNT and RLC_GPU_CLOCK_COUNT_LSB/MSB (gfx_6_0_d.h).
 const RLC_CAPTURE_GPU_CLOCK_COUNT: u32 = 0x30D0;
 const RLC_GPU_CLOCK_COUNT_LSB: u32 = 0x30CE;
@@ -64,6 +67,7 @@ pub struct Device {
     gpu: Option<Gpu>,
     facts: DeviceFacts,
     pub(crate) unique: String,
+    acct: Arc<Accounting>,
 }
 
 impl fmt::Debug for Device {
@@ -105,6 +109,7 @@ impl Device {
             gpu: Some(Gpu { m2, m3, m4, m4c }),
             facts,
             unique: pci.unique,
+            acct: Arc::default(),
         };
         (dev, result)
     }
@@ -122,6 +127,34 @@ impl Device {
         }
     }
 
+    /// Shared with the BOs: their VRAM releases and GTT usage.
+    pub fn accounting(&self) -> Arc<Accounting> {
+        Arc::clone(&self.acct)
+    }
+
+    /// Free the VRAM of BOs dropped since the last call.
+    pub fn reap(&mut self) {
+        let released = self.acct.take_released();
+        let Some(g) = &mut self.gpu else { return };
+        for id in released {
+            if let Err(e) = g.m2.setup.vram.free(id) {
+                log::warn!("amdgpud: freeing VRAM of a closed BO: {e:?}");
+            }
+        }
+    }
+
+    /// `bytes` of cleared, CPU-visible VRAM and its BAR0 mapping.
+    pub fn alloc_vram(&mut self, bytes: u64) -> Option<(VramBo, NonNull<u8>)> {
+        let g = self.gpu.as_mut()?;
+        let bo = g.m2.setup.alloc_visible(bytes).ok()?;
+        let Some(ptr) = g.m2.bar0.range_ptr(bo.offset, bo.bytes) else {
+            let _ = g.m2.setup.vram.free(bo.id);
+            return None;
+        };
+        gem::clear_vram(ptr, usize::try_from(bo.bytes).ok()?);
+        Some((bo, ptr))
+    }
+
     fn live(&self) -> LiveState {
         let mut live = LiveState::default();
         if let Some(g) = &self.gpu {
@@ -130,10 +163,11 @@ impl Device {
             live.vram_usage = u.used_pages * 4096;
             live.vis_vram_usage = u.visible_used_pages * 4096;
         }
+        live.gtt_usage = self.acct.gtt_bytes.load(Ordering::Relaxed);
         live
     }
 
-    fn info(&mut self, payload: &mut [u8]) -> syscall::Result<usize> {
+    pub(crate) fn info(&mut self, payload: &mut [u8]) -> syscall::Result<usize> {
         let req = decode_info(payload).map_err(|e| Error::new(e.errno()))?;
         let live = self.live();
         let bytes =
@@ -146,21 +180,6 @@ impl Device {
         write_answer(payload, &bytes).map_err(|e| Error::new(e.errno()))?;
         Ok(0)
     }
-}
-
-/// amdgpu ioctl `cmd` (DRM_COMMAND_BASE + nr) from client `client`.
-pub fn ioctl(
-    dev: &mut Device,
-    client: u64,
-    cmd: u64,
-    payload: &mut [u8],
-) -> syscall::Result<usize> {
-    let nr = cmd.wrapping_sub(DRM_COMMAND_BASE);
-    if nr == u64::from(uapi::abi::DRM_AMDGPU_INFO) {
-        return dev.info(payload);
-    }
-    log::warn!("amdgpud: client {client}: amdgpu ioctl {nr:#x} not supported yet");
-    Err(Error::new(EINVAL))
 }
 
 /// Register reads INFO does at query time.

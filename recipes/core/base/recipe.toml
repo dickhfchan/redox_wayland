@@ -16,6 +16,9 @@ patches = [
     # driver-graphics: render-only adapters (amdgpud before it drives a
     # display) do not register with inputd, so VTs and the console stay put
     "redox-graphics-render-only.patch",
+    # driver-graphics: mmap stays inside the buffer; an unknown offset is
+    # EINVAL instead of a panic
+    "redox-graphics-mmap-bounds.patch",
 ]
 
 [build]

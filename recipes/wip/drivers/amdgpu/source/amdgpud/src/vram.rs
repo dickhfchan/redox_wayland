@@ -44,6 +44,18 @@ impl Vram {
         self.len
     }
 
+    /// The mapping of `len` bytes at `offset`, if inside the aperture (for
+    /// handing a VRAM BO to a client's mmap).
+    pub fn range_ptr(&self, offset: u64, len: u64) -> Option<NonNull<u8>> {
+        let o = usize::try_from(offset).ok()?;
+        let end = o.checked_add(usize::try_from(len).ok()?)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY: `o <= len` (checked), inside the mapping from `map`.
+        NonNull::new(unsafe { self.base.as_ptr().add(o) })
+    }
+
     fn offset_ok(&self, offset: u64) -> Option<usize> {
         let o = usize::try_from(offset).ok()?;
         (o.is_multiple_of(4) && o.checked_add(4)? <= self.len).then_some(o)

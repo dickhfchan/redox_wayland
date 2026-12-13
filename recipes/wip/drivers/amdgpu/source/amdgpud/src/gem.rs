@@ -1,0 +1,252 @@
+//! GEM buffer objects (M5b1): what a client's handle points at, and the
+//! GEM_CREATE / GEM_MMAP / GEM_WAIT_IDLE ioctls.
+//!
+//! A BO lives in host memory (dumb buffers), in physically contiguous
+//! system memory (GTT; the GPU will reach it through the VM in M5b2), or
+//! in CPU-visible VRAM, cleared through BAR0 when created (Linux 3.59
+//! promises cleared VRAM). driver-graphics holds BOs as `Arc`s and drops
+//! them on GEM_CLOSE or client exit; a VRAM BO cannot reach the allocator
+//! then, so its pages go to a release queue the device drains.
+use std::alloc::{self, Layout};
+use std::fmt;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use amdgpu_logic::gem::{domain, validate_create, GemLimits};
+use amdgpu_logic::gmc::setup::VramBo;
+use amdgpu_logic::mem::AllocId;
+use amdgpu_logic::uapi::gem::{
+    decode_gem_create, decode_gem_mmap, decode_gem_wait_idle, encode_gem_create_out,
+    encode_gem_mmap_out, encode_gem_wait_idle_out,
+};
+use common::dma::Dma;
+use driver_graphics::{Buffer, DriverClient};
+use syscall::{Error, ENOENT, ENOMEM, PAGE_SIZE};
+
+use crate::adapter::AmdgpuAdapter;
+use crate::vram::wc_flush;
+
+/// What GTT and VRAM BOs share with the device: freed VRAM and usage.
+#[derive(Debug, Default)]
+pub struct Accounting {
+    /// VRAM allocations whose BO was dropped, to free in the allocator.
+    released: Mutex<Vec<AllocId>>,
+    /// Bytes of GTT BOs alive.
+    pub gtt_bytes: AtomicU64,
+}
+
+impl Accounting {
+    /// Take the VRAM allocations released since the last call.
+    pub fn take_released(&self) -> Vec<AllocId> {
+        match self.released.lock() {
+            Ok(mut v) => std::mem::take(&mut *v),
+            Err(p) => std::mem::take(&mut *p.into_inner()),
+        }
+    }
+}
+
+enum Backing {
+    Host { ptr: NonNull<u8>, layout: Layout },
+    Gtt { mem: Dma<[u8]> },
+    Vram { bo: VramBo, ptr: NonNull<u8> },
+}
+
+/// A GEM object.
+pub struct GemBo {
+    backing: Backing,
+    size: usize,
+    acct: Option<Arc<Accounting>>,
+}
+
+impl fmt::Debug for GemBo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match &self.backing {
+            Backing::Host { .. } => "host",
+            Backing::Gtt { .. } => "gtt",
+            Backing::Vram { .. } => "vram",
+        };
+        f.debug_struct("GemBo")
+            .field("kind", &kind)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl GemBo {
+    /// A zeroed host-memory buffer (dumb buffers). Clients choose the size:
+    /// allocation failure must not reach `handle_alloc_error`, which aborts
+    /// past the panic hook while the GPU runs, so it panics (and parks).
+    pub fn host(size: usize) -> Self {
+        let size = size.max(1).next_multiple_of(PAGE_SIZE);
+        let layout = Layout::from_size_align(size, PAGE_SIZE).expect("page layout");
+        // SAFETY: the layout has a non-zero size.
+        let ptr = unsafe { alloc::alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(ptr) else {
+            panic!("out of memory for a {size}-byte dumb buffer");
+        };
+        Self {
+            backing: Backing::Host { ptr, layout },
+            size,
+            acct: None,
+        }
+    }
+
+    /// Where the daemon has the BO mapped (driver-graphics shares these
+    /// pages with the client's mmap).
+    pub fn ptr(&self) -> *mut u8 {
+        match &self.backing {
+            Backing::Host { ptr, .. } | Backing::Vram { ptr, .. } => ptr.as_ptr(),
+            Backing::Gtt { mem } => mem.virt().cast::<u8>(),
+        }
+    }
+
+    /// AMDGPU_GEM_DOMAIN_* the BO is in (host memory counts as CPU).
+    pub fn domain(&self) -> u64 {
+        match self.backing {
+            Backing::Host { .. } => domain::CPU,
+            Backing::Gtt { .. } => domain::GTT,
+            Backing::Vram { .. } => domain::VRAM,
+        }
+    }
+}
+
+impl Buffer for GemBo {
+    fn size(&self) -> usize {
+        self.size
+    }
+}
+
+impl Drop for GemBo {
+    fn drop(&mut self) {
+        match &self.backing {
+            // SAFETY: allocated in `host` with this layout.
+            Backing::Host { ptr, layout } => unsafe { alloc::dealloc(ptr.as_ptr(), *layout) },
+            // Dma frees itself.
+            Backing::Gtt { .. } => {
+                if let Some(a) = &self.acct {
+                    a.gtt_bytes.fetch_sub(self.size as u64, Ordering::Relaxed);
+                }
+            }
+            Backing::Vram { bo, ptr } => {
+                log::info!(
+                    "amdgpud: VRAM BO at {:#x} released, contents through BAR0: {:#010x}",
+                    bo.offset,
+                    vram_digest(*ptr, self.size)
+                );
+                if let Some(a) = &self.acct {
+                    match a.released.lock() {
+                        Ok(mut v) => v.push(bo.id),
+                        Err(p) => p.into_inner().push(bo.id),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// XOR of `word[i] ^ i` over the BO, read through the daemon's own BAR0
+/// mapping: what reached VRAM, whatever a client's mapping caches.
+/// amdgpu-info prints the value it expects (M5b1 check, by comparing logs).
+fn vram_digest(ptr: NonNull<u8>, bytes: usize) -> u32 {
+    let words = ptr.as_ptr().cast::<u32>();
+    (0..bytes / 4).fold(0, |acc, i| {
+        // SAFETY: inside the BO's BAR0 range (`alloc_vram` checked it).
+        let w = unsafe { words.add(i).read_volatile() };
+        acc ^ w ^ (i as u32)
+    })
+}
+
+fn err(errno: i32) -> Error {
+    Error::new(errno)
+}
+
+/// `amdgpu_gem_create_ioctl`: validate, place (VRAM if asked and it fits
+/// CPU-visible VRAM, else GTT if allowed), clear, hand out a handle.
+pub fn create(
+    a: &mut AmdgpuAdapter,
+    mut client: DriverClient<'_, AmdgpuAdapter>,
+    payload: &mut [u8],
+) -> syscall::Result<usize> {
+    let args = decode_gem_create(payload).map_err(|e| err(e.errno()))?;
+    let f = a.dev.facts();
+    let gtt_size = f.gtt_size;
+    let limits = GemLimits::si(f.real_vram_size, gtt_size);
+    let plan = validate_create(&args, &limits).map_err(|e| err(e.errno()))?;
+    let size = usize::try_from(plan.size).map_err(|_| err(ENOMEM))?;
+    let acct = Some(a.dev.accounting());
+    let mut placed = None;
+    if plan.domains & domain::VRAM != 0 {
+        placed = a.dev.alloc_vram(plan.size).map(|(bo, ptr)| GemBo {
+            backing: Backing::Vram { bo, ptr },
+            size,
+            acct: acct.clone(),
+        });
+    }
+    // CPU-domain BOs are system pages in Linux too; here contiguous ones,
+    // so the GPU can reach them through the VM later.
+    if placed.is_none() && plan.allowed_domains & (domain::GTT | domain::CPU) != 0 {
+        let used = a.dev.accounting().gtt_bytes.load(Ordering::Relaxed);
+        // Linux's GTT manager: never more than gtt_size in GTT.
+        if used.saturating_add(plan.size) <= gtt_size {
+            placed = gtt(size, acct);
+        }
+    }
+    let Some(bo) = placed else {
+        log::warn!(
+            "amdgpud: client {}: GEM_CREATE of {size} bytes in domains {:#x}: no memory",
+            client.id,
+            plan.domains
+        );
+        return Err(err(ENOMEM));
+    };
+    let kind = bo.domain();
+    let handle = client.add_buffer(bo);
+    encode_gem_create_out(payload, handle).map_err(|e| err(e.errno()))?;
+    log::debug!(
+        "amdgpud: client {}: BO {handle}: {size} bytes, domain {kind:#x}",
+        client.id
+    );
+    Ok(0)
+}
+
+fn gtt(size: usize, acct: Option<Arc<Accounting>>) -> Option<GemBo> {
+    let mem = Dma::<[u8]>::zeroed_slice(size).ok()?;
+    // SAFETY: zeroed bytes are valid u8s.
+    let mem = unsafe { mem.assume_init() };
+    if let Some(a) = &acct {
+        a.gtt_bytes.fetch_add(size as u64, Ordering::Relaxed);
+    }
+    Some(GemBo {
+        backing: Backing::Gtt { mem },
+        size,
+        acct,
+    })
+}
+
+/// Zero a fresh VRAM BO through BAR0.
+pub fn clear_vram(ptr: NonNull<u8>, bytes: usize) {
+    // SAFETY: `ptr..ptr+bytes` is a BAR0 range checked by the caller.
+    unsafe { ptr.as_ptr().write_bytes(0, bytes) };
+    wc_flush();
+}
+
+/// `amdgpu_gem_mmap_ioctl`: the fake offset driver-graphics resolves.
+pub fn mmap(client: DriverClient<'_, AmdgpuAdapter>, payload: &mut [u8]) -> syscall::Result<usize> {
+    let handle = decode_gem_mmap(payload).map_err(|e| err(e.errno()))?;
+    let offset = client.map_offset(handle)?;
+    encode_gem_mmap_out(payload, offset).map_err(|e| err(e.errno()))?;
+    Ok(0)
+}
+
+/// `amdgpu_gem_wait_idle_ioctl`: nothing runs on BOs yet, so idle
+/// (status 0); Linux leaves `domain` zero.
+pub fn wait_idle(
+    client: DriverClient<'_, AmdgpuAdapter>,
+    payload: &mut [u8],
+) -> syscall::Result<usize> {
+    let args = decode_gem_wait_idle(payload).map_err(|e| err(e.errno()))?;
+    client.buffer(args.handle).ok_or(err(ENOENT))?;
+    encode_gem_wait_idle_out(payload, 0, 0).map_err(|e| err(e.errno()))?;
+    Ok(0)
+}

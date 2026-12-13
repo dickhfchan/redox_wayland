@@ -1,4 +1,4 @@
-//! Milestone M5a: the render node. After the self-tests (M2-M4c) the GPU
+//! Milestones M5a/M5b: the render node. After the self-tests (M2-M4c) the GPU
 //! stays up and amdgpud serves `display.amdgpu` through driver-graphics,
 //! with no CRTCs or connectors yet (M1 adds display). Generic DRM ioctls
 //! (VERSION, GET_CAP, GEM_CLOSE, PRIME) are driver-graphics'; the amdgpu
@@ -7,16 +7,18 @@
 //! Wire format until relibc marshals amdgpu ioctls (M5c): metadata[0] is
 //! the ioctl nr (as relibc sends it), the payload the request followed by
 //! room for the answer (see `amdgpu_logic::uapi`).
-use std::alloc::{self, Layout};
-use std::ptr::NonNull;
-
+use amdgpu_logic::uapi::abi;
 use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcState};
 use driver_graphics::kms::objects::{KmsObjectId, KmsObjects};
 use driver_graphics::kms::plane::{KmsPlane, KmsPlaneState};
-use driver_graphics::{Buffer, Damage, DriverClient, DumbBufferConfig, GraphicsAdapter};
+use driver_graphics::{Damage, DriverClient, DumbBufferConfig, GraphicsAdapter};
 use syscall::{Error, EINVAL, PAGE_SIZE};
 
+use crate::gem::{self, GemBo};
 use crate::info::{self, Device};
+
+/// `DRM_COMMAND_BASE`: driver ioctl numbers start here.
+const DRM_COMMAND_BASE: u64 = 0x40;
 
 /// The DRM device amdgpud presents.
 #[derive(Debug)]
@@ -24,53 +26,12 @@ pub struct AmdgpuAdapter {
     pub(crate) dev: Device,
 }
 
-/// A buffer in system memory (dumb buffers only, until M5b's GEM BOs).
-#[derive(Debug)]
-pub struct HostBuffer {
-    ptr: NonNull<u8>,
-    size: usize,
-}
-
-impl HostBuffer {
-    fn layout(size: usize) -> Layout {
-        // PAGE_SIZE is a power of two and sizes are page multiples.
-        Layout::from_size_align(size, PAGE_SIZE).expect("buffer layout")
-    }
-
-    /// A zeroed buffer of at least `size` bytes. Clients choose the size:
-    /// an allocation failure must not reach `handle_alloc_error`, which
-    /// aborts past the panic hook (the GPU would then write into freed
-    /// memory), so it panics, and the hook parks the daemon.
-    fn new(size: usize) -> Self {
-        let size = size.max(1).next_multiple_of(PAGE_SIZE);
-        // SAFETY: the layout has a non-zero size.
-        let ptr = unsafe { alloc::alloc_zeroed(Self::layout(size)) };
-        let Some(ptr) = NonNull::new(ptr) else {
-            panic!("out of memory for a {size}-byte dumb buffer");
-        };
-        Self { ptr, size }
-    }
-}
-
-impl Drop for HostBuffer {
-    fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout.
-        unsafe { alloc::dealloc(self.ptr.as_ptr(), Self::layout(self.size)) };
-    }
-}
-
-impl Buffer for HostBuffer {
-    fn size(&self) -> usize {
-        self.size
-    }
-}
-
 impl GraphicsAdapter for AmdgpuAdapter {
     type Connector = ();
     type Crtc = ();
     type Plane = ();
 
-    type Buffer = HostBuffer;
+    type Buffer = GemBo;
     type Framebuffer = ();
 
     fn name(&self) -> &'static [u8] {
@@ -125,14 +86,14 @@ impl GraphicsAdapter for AmdgpuAdapter {
         let (_, max_w, _, max_h) = self.min_max_fb_size();
         if width > max_w || height > max_h {
             log::warn!("amdgpud: dumb buffer {width}x{height} over {max_w}x{max_h}: refused");
-            return (HostBuffer::new(PAGE_SIZE), 0);
+            return (GemBo::host(PAGE_SIZE), 0);
         }
         let pitch = width * 4;
-        (HostBuffer::new(pitch as usize * height as usize), pitch)
+        (GemBo::host(pitch as usize * height as usize), pitch)
     }
 
     fn map_dumb_buffer(&mut self, buffer: &Self::Buffer) -> *mut u8 {
-        buffer.ptr.as_ptr()
+        buffer.ptr()
     }
 
     fn create_framebuffer(&mut self, _buffer: &Self::Buffer) -> Self::Framebuffer {}
@@ -163,6 +124,23 @@ impl GraphicsAdapter for AmdgpuAdapter {
         cmd: u64,
         payload: &mut [u8],
     ) -> syscall::Result<usize> {
-        info::ioctl(&mut self.dev, client.id, cmd, payload)
+        self.dev.reap();
+        let nr = cmd.wrapping_sub(DRM_COMMAND_BASE);
+        let Ok(nr) = u32::try_from(nr) else {
+            return Err(Error::new(EINVAL));
+        };
+        match nr {
+            abi::DRM_AMDGPU_INFO => self.dev.info(payload),
+            abi::DRM_AMDGPU_GEM_CREATE => gem::create(self, client, payload),
+            abi::DRM_AMDGPU_GEM_MMAP => gem::mmap(client, payload),
+            abi::DRM_AMDGPU_GEM_WAIT_IDLE => gem::wait_idle(client, payload),
+            _ => {
+                log::warn!(
+                    "amdgpud: client {}: amdgpu ioctl {nr:#x} not supported yet",
+                    client.id
+                );
+                Err(Error::new(EINVAL))
+            }
+        }
     }
 }

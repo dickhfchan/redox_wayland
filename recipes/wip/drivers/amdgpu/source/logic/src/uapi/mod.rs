@@ -16,6 +16,7 @@ pub mod abi;
 mod answer;
 mod dev_info;
 mod facts;
+pub mod gem;
 mod hw_decode;
 mod mmr;
 mod request;

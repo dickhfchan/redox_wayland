@@ -16,6 +16,7 @@
 //! to use when neither ACPI VFCT nor the ROM BAR has one (QEMU development).
 mod adapter;
 mod firmware;
+mod gem;
 mod info;
 mod irq;
 mod m2;

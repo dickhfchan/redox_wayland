@@ -1,0 +1,29 @@
+diff --git a/drivers/graphics/driver-graphics/src/handle.rs b/drivers/graphics/driver-graphics/src/handle.rs
+index ae61714b..2030ea0e 100644
+--- a/drivers/graphics/driver-graphics/src/handle.rs
++++ b/drivers/graphics/driver-graphics/src/handle.rs
+@@ -187,16 +187,21 @@ impl<T: GraphicsAdapter> ResourceSync for DrmHandle<T> {
+         &mut self,
+         scheme_data: &mut Self::SchemeData,
+         offset: u64,
+-        _size: usize,
++        size: usize,
+         _flags: MapFlags,
+     ) -> syscall::Result<usize> {
+         // log::trace!("KSMSG MMAP {} {:?} {} {}", id, _flags, _offset, _size);
+         let framebuffer = self
+             .buffers
+             .get(&((offset as usize / MAP_FAKE_OFFSET_MULTIPLIER) as u32))
+-            .ok_or(Error::new(EINVAL))
+-            .unwrap();
++            .ok_or(Error::new(EINVAL))?;
+         let offset = offset & (MAP_FAKE_OFFSET_MULTIPLIER as u64 - 1);
++        // The mapping must stay inside the buffer: the pages after it are
++        // the driver's (another client's buffer, or the GPU's own memory).
++        let limit = crate::Buffer::size(&**framebuffer).next_multiple_of(syscall::PAGE_SIZE);
++        if (offset as usize).checked_add(size).is_none_or(|end| end > limit) {
++            return Err(Error::new(EINVAL));
++        }
+         let ptr = T::map_dumb_buffer(&mut scheme_data.adapter, framebuffer);
+         Ok(unsafe { ptr.add(offset as usize) } as usize)
+     }

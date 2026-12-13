@@ -1,4 +1,4 @@
-//! amdgpu-info: M5a's client-side test of amdgpud's render node.
+//! amdgpu-info: the M5a/M5b client-side test of amdgpud's render node.
 //!
 //! Waits for `/scheme/display.amdgpu`, asks DRM_IOCTL_VERSION through
 //! relibc, then sends `DRM_AMDGPU_INFO` as a scheme call the way relibc
@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use amdgpu_logic::uapi::abi::*;
 use syscall::CallFlags;
+
+mod gem;
 
 const NODE: &str = "/scheme/display.amdgpu/1";
 /// `DRM_COMMAND_BASE + DRM_AMDGPU_INFO`.
@@ -84,8 +86,14 @@ fn info(fd: &File, query: u32, arg: [u32; 4], size: u32) -> Result<Vec<u8>, usiz
 }
 
 fn raw_call(fd: &File, payload: &mut [u8]) -> Result<usize, usize> {
+    call(fd, INFO_NR, payload)
+}
+
+/// An amdgpu ioctl in the M5 wire format: metadata[0] is the nr, the
+/// payload the ioctl's struct; Err is the errno.
+fn call(fd: &File, nr: u64, payload: &mut [u8]) -> Result<usize, usize> {
     let raw = usize::try_from(fd.as_raw_fd()).map_err(|_| 9usize)?;
-    syscall::call_rw(raw, payload, CallFlags::empty(), &[INFO_NR]).map_err(|e| e.errno as usize)
+    syscall::call_rw(raw, payload, CallFlags::empty(), &[nr]).map_err(|e| e.errno as usize)
 }
 
 fn u32_at(b: &[u8], off: usize) -> u32 {
@@ -375,6 +383,7 @@ fn main() {
     registers(&mut out, &fd);
     timestamps(&mut out, &fd);
     bad_requests(&mut out, &fd);
+    gem::run(&mut out, &fd);
     let verdict = if out.failed == 0 { "PASS" } else { "FAIL" };
     out.say(&format!("{} check(s) failed", out.failed));
     out.say(&format!("RESULT: {verdict}"));

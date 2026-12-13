@@ -566,6 +566,44 @@ per-client VM (VMID 1-15 page tables, `amdgpu_vm.c`), GEM_VA, CTX, BO_LIST,
 CS (IB chunks on the gfx and DMA rings, fence chunk), WAIT_CS. Hardware:
 the test client maps a BO, submits an IB that writes it, waits, checks.
 
+M5b in two hardware steps:
+- **M5b1 buffers.** GEM_CREATE (GTT: physically contiguous system pages;
+  VRAM: the VRAM allocator, CPU-visible ones mapped through BAR0, which
+  also answers risk R5), GEM_MMAP (driver-graphics' fake offset),
+  GEM_WAIT_IDLE (idle: nothing runs yet), GEM_CLOSE (driver-graphics).
+  Hardware: amdgpu-info creates GTT and VRAM BOs, maps them twice, checks
+  a pattern written through one mapping reads back through the other.
+  Review (independent, before hardware): fixed: mmap ignored the BO size,
+  so a 4 KiB VRAM BO could map all of BAR0 (GART table, rings) and any
+  made-up offset panicked the daemon (`redox-graphics-mmap-bounds.patch`);
+  GTT had no total cap and VRAM requests fell back to GTT unchecked (now
+  capped at gtt_size); GEM_WAIT_IDLE now leaves `domain` 0 like Linux;
+  CPU-domain BOs are placed (as GTT). Two mappings in one process may
+  alias through the cache, so the client also prints the digest it
+  expects and amdgpud logs the digest it reads through its own BAR0
+  mapping on release: equal means the writes reached VRAM. Accepted
+  risks: a client mapping outlives GEM_CLOSE (Linux zaps it with
+  `drm_vma_node_unmap`; Redox has no revocation, so freed VRAM may be
+  reused while still mapped: quarantine or revocation before M5c);
+  alignment above a page is ignored (M5b2, tiling); BOs of 256 MiB and
+  more cannot be mapped (driver-graphics' fake-offset stride).
+  Hardware (FirePro D300 by VFIO): amdgpu-info PASS. GTT and VRAM BOs of
+  64 KiB create, map twice, read zero, read back 16384 of 16384 words;
+  usage up by 64 KiB and back after GEM_CLOSE; refusals as Linux (EINVAL,
+  ENOMEM, ENOENT). amdgpud's BAR0 digest of the released VRAM BO
+  (0xe6b40000) equals the client's: a client mapping of BAR0 reaches VRAM
+  (risk R5 answered for CPU-visible VRAM).
+- **M5b2 VM and submission.** Per-client VMID (1-15, one per open client)
+  and page directory/tables in VRAM (`vm::PageTables`), GEM_VA map/unmap,
+  CTX alloc/free/query, BO_LIST, CS (IB and BO-handle chunks on the gfx
+  ring: VM flush (`gfx_v6_0_ring_emit_vm_flush`), IB with the VMID,
+  interrupting fence), WAIT_CS, with the serve loop draining the IH and
+  retiring fences. Wire format for CS (nested chunk pointers) flattened
+  into one payload, decoded in amdgpu-logic. Hardware: the client maps
+  two BOs, submits an IB (in a BO, at its VA) that writes the other BO
+  through the VM, waits, checks through mmap; then a VM fault is
+  reported, not fatal.
+
 **M5c relibc and libdrm.** Changes outside this directory (section 2):
 relibc picks the amdgpu marshallers by the driver behind the fd and
 flattens CS/INFO/BO_LIST; driver-graphics gains SYNCOBJ_*, GET_CLIENT,
