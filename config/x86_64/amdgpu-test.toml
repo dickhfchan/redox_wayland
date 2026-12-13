@@ -1,0 +1,16 @@
+# Headless test image for amdgpud on a passed-through AMD GPU (VFIO):
+#   make image CONFIG_NAME=amdgpu-test ...
+#   sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-test.sh
+# Its own image (build/x86_64/amdgpu-test), so GPU tests never touch the
+# desktop image. amdgpud logs to the serial console.
+
+include = ["../minimal.toml"]
+
+[general]
+filesystem_size = 512
+
+[packages]
+# Local builds: base carries the pcid BAR-sizing fix VFIO needs
+relibc = "source"
+base = "source"
+amdgpu = "source"
