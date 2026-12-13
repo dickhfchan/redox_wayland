@@ -5,6 +5,7 @@
 
 pub mod asm;
 pub mod host;
+pub mod rng;
 
 pub const IMAGE_SIZE: usize = 0x1000;
 pub const PCIR_OFFSET: usize = 0x100;

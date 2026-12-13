@@ -2,7 +2,10 @@
 
 Status: M0 host-testable part done (logic crate: VBIOS/VFCT parsing, ATOM
 interpreter, FirmwareInfo/ASIC_Init, SI POST detection; `amdgpud` M0 skeleton).
-M0 hardware steps open. Nothing is cooked or wired into an image yet.
+M2/M3 host-testable logic done (VRAM/GTT allocator, GMC v6 layout and
+register lists, SI PTE/PDE + page-table builder, IH ring, fences, GEM_CREATE
+validation); not yet used by `amdgpud`. M0, M2 and M3 hardware steps open.
+Nothing is cooked or wired into an image yet.
 
 ## 1. Goal and fixed decisions
 
@@ -210,6 +213,61 @@ Still needing hardware (VFIO/bare metal) for M0:
   encoding, VA range validation for `GEM_VA`, MC firmware header parsing (H).
   GART + VM page-walk on hardware via CPU-written PTEs and a DMA copy (V).
 
+M2 host-testable part (done, `logic/src/{mem,gmc,vm,gem.rs}`):
+- `mem::RangeAllocator`: one page-granular allocator for VRAM and the GART
+  aperture (contiguous or scattered, power-of-two alignment, bottom-up or
+  top-down, `limit_pages` = TTM `lpfn` for CPU-visible placement, exact
+  reservations, merge on free, used / visible-used / reserved counters).
+  **Design: interval free list** (sorted `BTreeMap` of free extents, first
+  fit, last fit for top-down) rather than drm_buddy. Reasons: reservations
+  at arbitrary offsets (stolen VGA, 9 MiB + a viewport-sized tail) and the
+  GTT's drm_mm-style use need exact ranges, which a buddy splits into many
+  blocks; contiguous requests need no power-of-two rounding (a buddy wastes up
+  to half); live BOs number in the thousands, so O(free extents) first fit is
+  cheap; and the invariants (no overlap, counters = extents) are simple
+  enough to fuzz. Cost: worse fragmentation behaviour than a buddy under
+  long random churn; revisit if `largest_free_pages` shows it on hardware.
+  Scattered requests take aligned pieces from successive holes and are
+  all-or-nothing.
+- `mem::vram`: `gmc_v6_0_get_vbios_fb_size`, `amdgpu_gmc_init_vga_resv_regions`
+  (split at 9 MiB, nothing if < 8 MiB would be left) and the SR-IOV-only
+  `VRAM_UsageByFirmware` reservation (plain usage only sizes ATOM scratch).
+- `gmc::mc_layout` / `vm_config`: VRAM at `(FB_LOCATION & 0xFFFF) << 24`,
+  GART placed LOW (gart_location), AGP disabled, 40-bit mc_mask; VM size from
+  RAM x3 (64 GiB RAM -> 256 GB, PD + PT, block size 10, fragment 9: matches
+  the Mac Pro's dmesg). `gmc::program`: `gmc_v6_0_mc_program` and
+  `gmc_v6_0_gart_enable` as `RegWrite` lists, values checked against hand
+  computation.
+- `vm`: PTE/PDE encode/decode (SI drops EXECUTABLE/PRT, 40-bit 4 KiB
+  addresses, unknown bits rejected), `bo_pte_flags` / `mapping_pte_flags`,
+  `VmLayout` (PD/PT sizes), `PageTables` (reports missing PTs, `add_pt`
+  returns the PDE write, `map`/`unmap` return PTE runs like
+  `update(pe, addr, count, incr, flags)`, fragments per
+  `amdgpu_vm_pte_fragment`), `walk` for round-trip tests.
+- `gem::validate_create`: GEM_CREATE flags/domains/TMZ/GDS checks, page
+  rounding, `amdgpu_bo_validate_size`, errno mapping.
+- Deviations from Linux (all stricter): zero-size BOs, non-power-of-two or
+  > 1 GiB alignments, overflowing sizes are rejected; fragments are also
+  limited by the physical alignment (Linux trusts VA alignment); a pre-OS FB
+  larger than VRAM reserves nothing (Linux's u64 subtraction wraps).
+
+Still needing hardware for M2:
+1. Read MC_VM_FB_LOCATION / CONFIG_MEMSIZE / D1VGA_CONTROL / VIEWPORT_SIZE
+   under VFIO and on bare metal; check `mc_layout` gives VRAM at
+   0xF400000000 and the stolen reservation matches the GOP mode.
+2. Replay `mc_program_writes` + MC firmware load + `gart_enable_writes`,
+   then a DMA copy through a GART mapping and through a VM (VMID 1) mapping
+   built by `PageTables` (CPU-written PTEs).
+3. Verify (flagged): PTEs for VRAM hold the **VRAM offset**
+   (`vram_base_offset` = 0 on dGPUs) while PDEs and the page-table base
+   registers hold **MC addresses** (`amdgpu_bo_gpu_offset`); the fragment
+   field with the L2 BIGK settings; the unnamed `0xA << 7` in
+   MC_VM_MX_L1_TLB_CNTL and registers 0x575..0x577; that
+   VM_CONTEXT1_PAGE_TABLE_END_ADDR = max_pfn - 1 with block size 10.
+4. Not done: MC microcode header parsing/upload (`gmc_v6_0_mc_load_microcode`),
+   VGA lock-out RMW, MC idle waits, GART table BO/dummy page in the daemon,
+   GEM_VA / VM ioctl validation, BO eviction.
+
 ### M3 IH interrupts and fences
 - Linux: `si_ih.c` (IH ring, `si_ih_decode_iv`), `amdgpu_ih.c`,
   `amdgpu_irq.c` (src_id dispatch), `amdgpu_fence.c` (seqno in writeback,
@@ -217,6 +275,30 @@ Still needing hardware (VFIO/bare metal) for M0:
 - Redox: MSI via pcid, `/scheme/irq`, event loop; writeback page in DMA memory.
 - Tests: IV decoding, ring wrap/rptr/wptr math, fence seqno wraparound (H).
   Real IRQ delivery and the SRBM soft reset path (V).
+
+M3 host-testable part (done, `logic/src/{ih,fence.rs}`):
+- `ih`: `decode_iv` (src_id 7:0, src_data 27:0, ring_id, vmid; no PASID on
+  SI), `classify` for CRTC vblank/vline 1..6, page flip 8..18, HPD 42,
+  VM fault 146/147, CP EOP 181 (ring 0 gfx, 1/2 compute), CP privileged
+  register 184 / instruction 185, DMA trap 224/244. `IhRing`: wptr overflow
+  bit handling as `si_ih_get_wptr` (rptr = wptr + 16, then the
+  OVERFLOW_CLEAR set/clear writes), wrap, `drain` with a per-pass limit,
+  `irq_init_writes` = `si_ih_irq_init`. Deviation: wptr is masked to whole
+  16-byte entries and the ring memory length is checked, so a hostile
+  writeback value cannot make the decoder read past the ring (Linux indexes
+  `ring[rptr/4 + 3]` unchecked).
+- `fence::FenceRing`: emit/process/is_signaled across the 32-bit wrap,
+  force_completion, `RingFull` instead of waiting, read-back values outside
+  `last_seq ..= sync_seq` rejected (Linux trusts them), timeouts as ticks
+  without progress.
+- Fuzz: `ih_fuzz` (random ring sizes, contents, lengths and raw wptrs incl.
+  the overflow bit) and a fence invariant test; soak in release: 200k
+  iterations, 35M entries decoded, no panic.
+
+Still needing hardware for M3: MSI through pcid and `/scheme/irq`, the
+writeback page, that wptr writeback arrives with bit 0 as RB_OVERFLOW, the
+IH_CNTL credit values, which src_data the DMA trap carries, and the
+RPTR_REARM behaviour with MSI.
 
 ### M4 Firmware, GFX + DMA rings, IB submission
 - Linux: `amdgpu_ucode.c` (`amdgpu_ucode_validate`, header v1), `gfx_v6_0.c`
@@ -340,12 +422,15 @@ SET_CLIENT_CAP, GEM_CLOSE (virtio path), PRIME_*.
 ## 9. Testing strategy
 
 - Host: `cargo test` in `source/logic` via the podman helper (98 tests at
-  end of M0's host part; `cargo clippy --all-targets -D warnings` and
+  end of M0's host part, 188 after M2/M3's; `cargo clippy --all-targets -D warnings` and
   `cargo fmt --check` clean). The daemon is only type-checked for
   `x86_64-unknown-redox` (`cargo check -Zbuild-std`), never run on the host. Synthetic
   fixtures only (no AMD VBIOS or firmware bytes in the repo). Target >= 80%
   line coverage of `amdgpu-logic` (no llvm-cov in the container yet; adding
   `llvm-tools` to the shared toolchain needs the user's OK).
+- Seeded fuzz/property tests (`ih_fuzz`, `mem_fuzz`, `vm_pt`, `fence`) take
+  `AMDGPU_FUZZ_ITERS=<n>` for longer soaks (`--release`); the ATOM fuzz test
+  keeps its own `ATOM_FUZZ_ITERS`.
 - Register-level IP code: run against a mock `RegisterIo` that records
   writes and scripts reads; compare to sequences derived from the Linux code.
 - Hardware: VFIO of 02:00.0 into Redox QEMU (user runs it). Per milestone, a
