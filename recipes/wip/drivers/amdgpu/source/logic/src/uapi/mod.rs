@@ -14,17 +14,23 @@ use core::fmt;
 
 pub mod abi;
 mod answer;
+pub mod cs;
+pub mod ctx;
 mod dev_info;
 mod facts;
 pub mod gem;
 mod hw_decode;
 mod mmr;
 mod request;
+pub mod va;
+pub mod wait_cs;
 mod wire;
 
 pub use answer::{answer, InfoHw};
 pub use dev_info::{DevInfo, DEV_INFO_BYTES};
-pub use facts::{DeviceFacts, FirmwareVersions, FwVersion, LiveState, RbConfig, RingsReady};
+pub use facts::{
+    DeviceFacts, FirmwareVersions, FwVersion, GpuvmFault, LiveState, RbConfig, RingsReady,
+};
 pub use hw_decode::{
     external_rev_id, rev_id_from_straps, si_xclk, vram_type, vram_width, CC_DRM_ID_STRAPS,
     CG_CLKPIN_CNTL, CG_CLKPIN_CNTL_2, MC_SEQ_MISC0, MC_SHARED_CHMAP,
@@ -42,8 +48,18 @@ pub mod errno {
     pub const ENOENT: i32 = 2;
     /// EFAULT.
     pub const EFAULT: i32 = 14;
+    /// ENOMEM.
+    pub const ENOMEM: i32 = 12;
+    /// EACCES.
+    pub const EACCES: i32 = 13;
+    /// EBUSY.
+    pub const EBUSY: i32 = 16;
     /// EINVAL.
     pub const EINVAL: i32 = 22;
+    /// ENOSPC.
+    pub const ENOSPC: i32 = 28;
+    /// ETIME.
+    pub const ETIME: i32 = 62;
 }
 
 /// The DRM driver version `DRM_IOCTL_VERSION` reports.

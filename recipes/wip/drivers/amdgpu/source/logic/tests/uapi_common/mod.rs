@@ -5,7 +5,7 @@
 use amdgpu_logic::gfx::config::GfxConfig;
 use amdgpu_logic::pci_ids::Chip;
 use amdgpu_logic::uapi::{
-    DeviceFacts, FirmwareVersions, FwVersion, InfoHw, LiveState, RbConfig, RingsReady,
+    DeviceFacts, FirmwareVersions, FwVersion, GpuvmFault, InfoHw, LiveState, RbConfig, RingsReady,
 };
 
 /// A Pitcairn with one CU harvested in SE1/SH1 (19 CUs), 2 GiB GDDR5.
@@ -99,6 +99,11 @@ pub fn live() -> LiveState {
         num_evictions: 3,
         num_vram_cpu_page_faults: 5,
         vram_lost_counter: 1,
+        gpuvm_fault: GpuvmFault {
+            addr: 0x80_0000,
+            status: 0x0300_0010,
+            vmhub: 0,
+        },
     }
 }
 

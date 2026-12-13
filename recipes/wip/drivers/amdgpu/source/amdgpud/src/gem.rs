@@ -20,6 +20,7 @@ use amdgpu_logic::uapi::gem::{
     decode_gem_create, decode_gem_mmap, decode_gem_wait_idle, encode_gem_create_out,
     encode_gem_mmap_out, encode_gem_wait_idle_out,
 };
+use amdgpu_logic::vm::pte::Domain as PteDomain;
 use common::dma::Dma;
 use driver_graphics::{Buffer, DriverClient};
 use syscall::{Error, ENOENT, ENOMEM, PAGE_SIZE};
@@ -98,6 +99,18 @@ impl GemBo {
         match &self.backing {
             Backing::Host { ptr, .. } | Backing::Vram { ptr, .. } => ptr.as_ptr(),
             Backing::Gtt { mem } => mem.virt().cast::<u8>(),
+        }
+    }
+
+    /// Where the GPU finds the BO through a VM: its PTE domain and the
+    /// address PTEs take (VRAM: the offset in VRAM, as radeon's
+    /// `si_vm_init` sets vram_base_offset 0; GTT: the bus address, which
+    /// is the physical address here). Host buffers have none.
+    pub fn gpu_target(&self) -> Option<(PteDomain, u64)> {
+        match &self.backing {
+            Backing::Host { .. } => None,
+            Backing::Gtt { mem } => Some((PteDomain::Gtt { cached: true }, mem.physical() as u64)),
+            Backing::Vram { bo, .. } => Some((PteDomain::Vram, bo.offset)),
         }
     }
 
@@ -239,14 +252,16 @@ pub fn mmap(client: DriverClient<'_, AmdgpuAdapter>, payload: &mut [u8]) -> sysc
     Ok(0)
 }
 
-/// `amdgpu_gem_wait_idle_ioctl`: nothing runs on BOs yet, so idle
-/// (status 0); Linux leaves `domain` zero.
+/// `amdgpu_gem_wait_idle_ioctl` (see [`crate::jobs::gem_wait_idle`]);
+/// Linux leaves `domain` zero.
 pub fn wait_idle(
+    a: &mut AmdgpuAdapter,
     client: DriverClient<'_, AmdgpuAdapter>,
     payload: &mut [u8],
 ) -> syscall::Result<usize> {
     let args = decode_gem_wait_idle(payload).map_err(|e| err(e.errno()))?;
     client.buffer(args.handle).ok_or(err(ENOENT))?;
-    encode_gem_wait_idle_out(payload, 0, 0).map_err(|e| err(e.errno()))?;
+    let idle = crate::jobs::gem_wait_idle(&mut a.dev, args.timeout);
+    encode_gem_wait_idle_out(payload, u32::from(!idle), 0).map_err(|e| err(e.errno()))?;
     Ok(0)
 }

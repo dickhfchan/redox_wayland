@@ -3,6 +3,7 @@
 mod layout;
 mod pt;
 pub mod pte;
+pub mod space;
 
 pub use layout::{walk, Translation, VmLayout, WalkError};
 pub use pt::{Backing, Mapping, PageTables, TableWrite};

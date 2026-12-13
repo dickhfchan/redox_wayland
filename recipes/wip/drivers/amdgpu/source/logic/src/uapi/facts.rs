@@ -136,4 +136,17 @@ pub struct LiveState {
     pub num_vram_cpu_page_faults: u64,
     /// `adev->vram_lost_counter`.
     pub vram_lost_counter: u32,
+    /// The asking client's last VM fault (`vm->fault_info`).
+    pub gpuvm_fault: GpuvmFault,
+}
+
+/// `struct drm_amdgpu_info_gpuvm_fault`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuvmFault {
+    /// The faulting address.
+    pub addr: u64,
+    /// VM_CONTEXT1_PROTECTION_FAULT_STATUS.
+    pub status: u32,
+    /// AMDGPU_GFXHUB(0) on SI: 0.
+    pub vmhub: u32,
 }

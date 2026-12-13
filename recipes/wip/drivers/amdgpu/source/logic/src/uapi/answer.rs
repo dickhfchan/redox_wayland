@@ -130,7 +130,14 @@ pub fn answer(
             w.u32s(&MAX_IBS);
             w.finish()
         }
-        q @ (Q::CrtcFromId { .. } | Q::Vbios { .. } | Q::NumHandles { .. } | Q::GpuvmFault) => {
+        Q::GpuvmFault => {
+            let f = live.gpuvm_fault;
+            let mut w = Writer::with_capacity(16);
+            w.u64(f.addr);
+            w.u32s(&[f.status, f.vmhub]);
+            w.finish()
+        }
+        q @ (Q::CrtcFromId { .. } | Q::Vbios { .. } | Q::NumHandles { .. }) => {
             return Err(InfoError::Unsupported(q.id()))
         }
     };

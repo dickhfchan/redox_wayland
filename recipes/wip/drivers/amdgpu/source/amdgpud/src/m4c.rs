@@ -12,7 +12,7 @@
 //! Differs from Linux: the GUI idle interrupt stays off after the CP
 //! starts (Linux re-enables it at the end of `gfx_v6_0_cp_resume`), so the
 //! only interrupts the tests see are their own end-of-pipe ones.
-mod ring;
+pub(crate) mod ring;
 
 use std::sync::atomic::{fence, Ordering};
 use std::thread;
@@ -76,6 +76,18 @@ fn live<T>(mmio: &mut Mmio, name: &str, result: StepResult<T>) -> T {
         }
     }
     live_in("M4c", mmio, name, result)
+}
+
+impl M4c {
+    /// The last fence value put on the gfx ring (`sync_seq`).
+    pub(crate) fn last_seq(&self) -> u32 {
+        self.seq
+    }
+
+    /// Record `seq` as emitted, once its frame is on the ring.
+    pub(crate) fn set_seq(&mut self, seq: u32) {
+        self.seq = seq;
+    }
 }
 
 /// Run M4c. The memory it returns must outlive [`finish`].

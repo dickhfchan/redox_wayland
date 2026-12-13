@@ -16,6 +16,7 @@ use syscall::{Error, EINVAL, PAGE_SIZE};
 
 use crate::gem::{self, GemBo};
 use crate::info::{self, Device};
+use crate::{jobs, vmm};
 
 /// `DRM_COMMAND_BASE`: driver ioctl numbers start here.
 const DRM_COMMAND_BASE: u64 = 0x40;
@@ -118,6 +119,10 @@ impl GraphicsAdapter for AmdgpuAdapter {
         Err(Error::new(EINVAL))
     }
 
+    fn client_closed(&mut self, client_id: u64) {
+        self.dev.client_closed(client_id);
+    }
+
     fn driver_ioctl(
         &mut self,
         client: DriverClient<'_, Self>,
@@ -130,10 +135,14 @@ impl GraphicsAdapter for AmdgpuAdapter {
             return Err(Error::new(EINVAL));
         };
         match nr {
-            abi::DRM_AMDGPU_INFO => self.dev.info(payload),
+            abi::DRM_AMDGPU_INFO => self.dev.info(client.id, payload),
+            abi::DRM_AMDGPU_CTX => jobs::ctx(&mut self.dev, client.id, payload),
+            abi::DRM_AMDGPU_CS => jobs::cs(self, &client, payload),
+            abi::DRM_AMDGPU_WAIT_CS => jobs::wait_cs(&mut self.dev, client.id, payload),
+            abi::DRM_AMDGPU_GEM_VA => vmm::gem_va(self, &client, payload),
             abi::DRM_AMDGPU_GEM_CREATE => gem::create(self, client, payload),
             abi::DRM_AMDGPU_GEM_MMAP => gem::mmap(client, payload),
-            abi::DRM_AMDGPU_GEM_WAIT_IDLE => gem::wait_idle(client, payload),
+            abi::DRM_AMDGPU_GEM_WAIT_IDLE => gem::wait_idle(self, client, payload),
             _ => {
                 log::warn!(
                     "amdgpud: client {}: amdgpu ioctl {nr:#x} not supported yet",

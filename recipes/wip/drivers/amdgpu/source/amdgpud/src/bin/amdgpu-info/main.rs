@@ -1,4 +1,4 @@
-//! amdgpu-info: the M5a/M5b client-side test of amdgpud's render node.
+//! amdgpu-info: the M5a/M5b1/M5b2 client-side test of amdgpud's render node.
 //!
 //! Waits for `/scheme/display.amdgpu`, asks DRM_IOCTL_VERSION through
 //! relibc, then sends `DRM_AMDGPU_INFO` as a scheme call the way relibc
@@ -17,6 +17,7 @@ use amdgpu_logic::uapi::abi::*;
 use syscall::CallFlags;
 
 mod gem;
+mod submit;
 
 const NODE: &str = "/scheme/display.amdgpu/1";
 /// `DRM_COMMAND_BASE + DRM_AMDGPU_INFO`.
@@ -384,6 +385,7 @@ fn main() {
     timestamps(&mut out, &fd);
     bad_requests(&mut out, &fd);
     gem::run(&mut out, &fd);
+    submit::run(&mut out, &fd);
     let verdict = if out.failed == 0 { "PASS" } else { "FAIL" };
     out.say(&format!("{} check(s) failed", out.failed));
     out.say(&format!("RESULT: {verdict}"));

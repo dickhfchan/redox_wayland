@@ -15,10 +15,12 @@
 //! Options: `--vbios <path>` (or `AMDGPUD_VBIOS=<path>`) gives a VBIOS file
 //! to use when neither ACPI VFCT nor the ROM BAR has one (QEMU development).
 mod adapter;
+mod client;
 mod firmware;
 mod gem;
 mod info;
 mod irq;
+mod jobs;
 mod m2;
 mod m3;
 mod m4;
@@ -27,6 +29,7 @@ mod mmio;
 mod serve;
 mod steps;
 mod vbios;
+mod vmm;
 mod vram;
 
 use std::path::PathBuf;

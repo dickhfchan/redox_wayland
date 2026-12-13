@@ -10,20 +10,20 @@ use amdgpu_logic::uapi::abi::*;
 
 use super::{call, info, u32_at, u64_at, Out};
 
-const DOMAIN_GTT: u64 = 0x2;
-const DOMAIN_VRAM: u64 = 0x4;
-const CPU_ACCESS_REQUIRED: u64 = 0x1;
+pub(super) const DOMAIN_GTT: u64 = 0x2;
+pub(super) const DOMAIN_VRAM: u64 = 0x4;
+pub(super) const CPU_ACCESS_REQUIRED: u64 = 0x1;
 const BO_BYTES: usize = 64 * 1024;
 /// `DRM_IOCTL_GEM_CLOSE`: _IOW('d', 0x09, struct drm_gem_close) (8 bytes).
 const DRM_IOCTL_GEM_CLOSE: libc::c_ulong = 0x4008_6409;
 const ENOENT: usize = 2;
 const EINVAL: usize = 22;
 
-fn nr(n: u32) -> u64 {
+pub(super) fn nr(n: u32) -> u64 {
     0x40 + u64::from(n)
 }
 
-fn create(fd: &File, size: u64, domains: u64, flags: u64) -> Result<u32, usize> {
+pub(super) fn create(fd: &File, size: u64, domains: u64, flags: u64) -> Result<u32, usize> {
     let mut p = [0u8; 32];
     p[0..8].copy_from_slice(&size.to_le_bytes());
     p[8..16].copy_from_slice(&4096u64.to_le_bytes());
@@ -33,7 +33,7 @@ fn create(fd: &File, size: u64, domains: u64, flags: u64) -> Result<u32, usize> 
     Ok(u32_at(&p, 0))
 }
 
-fn map_offset(fd: &File, handle: u32) -> Result<u64, usize> {
+pub(super) fn map_offset(fd: &File, handle: u32) -> Result<u64, usize> {
     let mut p = [0u8; 8];
     p[0..4].copy_from_slice(&handle.to_le_bytes());
     call(fd, nr(DRM_AMDGPU_GEM_MMAP), &mut p)?;
@@ -48,7 +48,7 @@ fn wait_idle(fd: &File, handle: u32) -> Result<(u32, u32), usize> {
     Ok((u32_at(&p, 0), u32_at(&p, 4)))
 }
 
-fn close(fd: &File, handle: u32) -> bool {
+pub(super) fn close(fd: &File, handle: u32) -> bool {
     let mut arg = [handle, 0u32];
     // SAFETY: DRM_IOCTL_GEM_CLOSE reads 8 bytes from `arg`.
     unsafe { libc::ioctl(fd.as_raw_fd(), DRM_IOCTL_GEM_CLOSE, arg.as_mut_ptr()) == 0 }
@@ -59,13 +59,13 @@ fn usage(fd: &File, query: u32) -> u64 {
 }
 
 /// A shared mapping of BO bytes `0..len` at the fake `offset`.
-struct Map {
+pub(super) struct Map {
     ptr: *mut u32,
     len: usize,
 }
 
 impl Map {
-    fn new(fd: &File, offset: u64, len: usize) -> Option<Self> {
+    pub(super) fn new(fd: &File, offset: u64, len: usize) -> Option<Self> {
         let off = libc::off_t::try_from(offset).ok()?;
         // SAFETY: a fresh shared mapping; amdgpud resolves the offset.
         let ptr = unsafe {
@@ -88,12 +88,12 @@ impl Map {
         self.len / 4
     }
 
-    fn read(&self, i: usize) -> u32 {
+    pub(super) fn read(&self, i: usize) -> u32 {
         // SAFETY: i < words() (callers loop below it); mapped while self lives.
         unsafe { self.ptr.add(i).read_volatile() }
     }
 
-    fn write(&self, i: usize, v: u32) {
+    pub(super) fn write(&self, i: usize, v: u32) {
         // SAFETY: as in `read`.
         unsafe { self.ptr.add(i).write_volatile(v) }
     }

@@ -593,16 +593,69 @@ M5b in two hardware steps:
   ENOMEM, ENOENT). amdgpud's BAR0 digest of the released VRAM BO
   (0xe6b40000) equals the client's: a client mapping of BAR0 reaches VRAM
   (risk R5 answered for CPU-visible VRAM).
-- **M5b2 VM and submission.** Per-client VMID (1-15, one per open client)
-  and page directory/tables in VRAM (`vm::PageTables`), GEM_VA map/unmap,
-  CTX alloc/free/query, BO_LIST, CS (IB and BO-handle chunks on the gfx
-  ring: VM flush (`gfx_v6_0_ring_emit_vm_flush`), IB with the VMID,
-  interrupting fence), WAIT_CS, with the serve loop draining the IH and
-  retiring fences. Wire format for CS (nested chunk pointers) flattened
-  into one payload, decoded in amdgpu-logic. Hardware: the client maps
-  two BOs, submits an IB (in a BO, at its VA) that writes the other BO
-  through the VM, waits, checks through mmap; then a VM fault is
-  reported, not fatal.
+- **M5b2 VM and submission.** Design:
+  - *Per-client VM*: created on a client's first GEM_VA or CS. One VMID per
+    client, 1..=15, fixed for its life (Linux shares VMIDs dynamically; a
+    16th client gets ENOSPC, recorded). PD and PTs in CPU-visible VRAM,
+    updated by the CPU through BAR0 (Linux's `vm_update_mode` CPU path),
+    then an HDP flush; `vm::PageTables` computes the writes. PTEs: VRAM
+    as the offset in VRAM (radeon `si_vm_init`: vram_base_offset 0), GTT
+    as the bus address with SYSTEM|SNOOPED; PDEs and the base register
+    take MC addresses. A mapping holds its BO (`Arc`) until unmapped.
+  - *Ioctls*: GEM_VA (MAP/UNMAP/CLEAR/REPLACE, Linux's checks and
+    errnos; PRT refused), CTX (ALLOC/FREE/QUERY_STATE(2), priorities
+    above NORMAL EACCES as without CAP_SYS_NICE), CS, WAIT_CS. BO_LIST
+    is not implemented: Mesa sends a BO_HANDLES chunk instead.
+  - *CS wire format* (relibc flattens it in M5c): the 24-byte
+    `drm_amdgpu_cs_in` (its `chunks` pointer ignored), then per chunk
+    `chunk_id`, `length_dw` and `length_dw` dwords of data inline; a
+    BO_HANDLES chunk carries its `drm_amdgpu_bo_list_in` then the
+    entries. The `out.handle` overwrites the first 8 bytes. Chunks: IB
+    (GFX ring 0 only; DMA later), BO_HANDLES, DEPENDENCIES (checked,
+    then satisfied by the single in-order ring), CP_GFX_SHADOW (ignored);
+    FENCE and SYNCOBJ_* refused until M5c.
+  - *Job frame* (`amdgpu_ib_schedule` for gfx_v6_0): pipeline sync on
+    the previous fence, VM flush (PD base + invalidate + wait +
+    PFP_SYNC_ME), HDP flush, context control, the IBs (VMID in the IB
+    packet; PREAMBLE IBs always run, as in v6.12), HDP invalidate,
+    interrupting fence. Handles are per context (Linux:
+    per entity), 1-based, a window of 32 (amdgpu_sched_jobs); older ones
+    count as signaled.
+  - *Waits*: the daemon polls the fence writeback, draining the IH
+    meanwhile (VM-fault IVs read and clear VM_CONTEXT1_PROTECTION_FAULT_*,
+    kept per VMID for INFO GPUVM_FAULT), capped at the client's timeout
+    and at 10 s (Linux's gfx job timeout; logged as a hang). The daemon
+    is single-threaded: a wait blocks the other clients (M5c+).
+  - *Review* (independent, before hardware), fixed: the test IB used
+    WRITE_DATA DST_SEL(5), which SI lacks (now DST_SEL(1), as radeon and
+    Mesa do on GFX6); a refused REPLACE had already cleared the range
+    (now verified first, as `amdgpu_vm_bo_replace_map`); a client closing
+    with a hung job dropped its VM and BOs while the GPU might use them
+    (now kept as a zombie, VMID included); PTE write failures could drop
+    BOs still in PTEs (now kept); GEM_WAIT_IDLE answered idle with jobs
+    in flight (now waits for the ring: a superset of the BO's fences);
+    preamble skipping keyed on reusable ctx ids (dropped, as v6.12);
+    GET_STABLE_PSTATE with flags is EINVAL. Accepted: WAIT_CS on an
+    infinite timeout answers busy after 10 s (Linux resets the GPU and
+    signals the fence with an error; no reset here yet); GEM_CLOSE leaves
+    the BO's mappings (driver-graphics has no hook; Linux removes them;
+    Mesa unmaps first); IB size 0 or not a dword multiple is EINVAL
+    (Linux truncates); IBs are not parsed, so a client IB can write
+    privileged registers such as a VMID's page-table base (Linux amdgpu
+    does not parse SI IBs either; radeon's `si_ib_parse` did): risk R6.
+  - *Hardware test*: amdgpu-info maps an IB BO and two target BOs (GTT,
+    VRAM), submits an IB of WRITE_DATA packets through its VM, waits,
+    checks the targets through mmap; then an IB writing an unmapped VA:
+    the job completes, GPUVM_FAULT reports the address, a further job
+    still runs; plus the refusals.
+
+  Hardware (FirePro D300 by VFIO): amdgpu-info PASS. Client VM on VMID 1
+  (PD 128 KiB at MC 0xf400212000); one IB wrote 16 words into a GTT and
+  a VRAM BO through the VM, job done in 104 us, both read back through
+  mmap; a write to unmapped 0x800000 faulted (VMID 1, client id 0x30,
+  protections 0x2, status 0x03030002), the job still completed (9.8 ms:
+  the faulting write's retries), GPUVM_FAULT reported the page, and the
+  next job ran in 100 us; refusals as Linux; VM freed on close.
 
 **M5c relibc and libdrm.** Changes outside this directory (section 2):
 relibc picks the amdgpu marshallers by the driver behind the fd and

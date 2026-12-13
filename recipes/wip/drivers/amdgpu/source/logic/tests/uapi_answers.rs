@@ -370,11 +370,20 @@ fn unsupported_queries_are_distinct_and_einval() {
             InfoQuery::NumHandles { ip_type: 3 },
             AMDGPU_INFO_NUM_HANDLES,
         ),
-        (InfoQuery::GpuvmFault, AMDGPU_INFO_GPUVM_FAULT),
     ];
     for (q, id) in cases {
         let e = ask(q, 16).unwrap_err();
         assert_eq!(e, InfoError::Unsupported(id));
         assert_eq!(e.errno(), errno::EINVAL);
     }
+}
+
+#[test]
+fn gpuvm_fault_is_the_clients_last() {
+    // struct drm_amdgpu_info_gpuvm_fault: addr u64, status u32, vmhub u32.
+    let b = ask(InfoQuery::GpuvmFault, 16).unwrap();
+    assert_eq!(b.len(), 16);
+    assert_eq!(u64_at(&b, 0), 0x80_0000);
+    assert_eq!(u32_at(&b, 8), 0x0300_0010);
+    assert_eq!(u32_at(&b, 12), 0);
 }

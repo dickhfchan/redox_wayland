@@ -1,6 +1,7 @@
 //! GMC v6 (SI memory controller): MC address layout, VM sizing and the
 //! register programming of gmc_v6_0.c, the MC microcode upload and the
 //! bring-up setup, as pure functions (M2).
+pub mod fault;
 pub mod gart;
 pub mod hw_init;
 mod layout;

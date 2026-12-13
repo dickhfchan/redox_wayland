@@ -20,6 +20,7 @@ use amdgpu_logic::uapi::{
 use amdgpu_logic::ucode::{GfxFirmware, McFirmware, RlcFirmware};
 use syscall::Error;
 
+use crate::client::Users;
 use crate::firmware;
 use crate::gem::{self, Accounting};
 use crate::m2::M2;
@@ -54,20 +55,22 @@ pub struct Clocks {
 }
 
 /// The engines the self-tests left running, and their memory.
-struct Gpu {
-    m2: M2,
-    m3: M3,
-    m4: M4,
-    m4c: M4c,
+pub(crate) struct Gpu {
+    pub(crate) m2: M2,
+    pub(crate) m3: M3,
+    pub(crate) m4: M4,
+    pub(crate) m4c: M4c,
 }
 
 /// The device: registers, running engines, INFO facts.
 pub struct Device {
-    mmio: Mmio,
-    gpu: Option<Gpu>,
+    pub(crate) mmio: Mmio,
+    pub(crate) gpu: Option<Gpu>,
     facts: DeviceFacts,
     pub(crate) unique: String,
     acct: Arc<Accounting>,
+    /// Clients' contexts and VMs, jobs in flight, VM faults (M5b2).
+    pub(crate) users: Users,
 }
 
 impl fmt::Debug for Device {
@@ -110,6 +113,7 @@ impl Device {
             facts,
             unique: pci.unique,
             acct: Arc::default(),
+            users: Users::default(),
         };
         (dev, result)
     }
@@ -167,9 +171,11 @@ impl Device {
         live
     }
 
-    pub(crate) fn info(&mut self, payload: &mut [u8]) -> syscall::Result<usize> {
+    pub(crate) fn info(&mut self, client: u64, payload: &mut [u8]) -> syscall::Result<usize> {
         let req = decode_info(payload).map_err(|e| Error::new(e.errno()))?;
-        let live = self.live();
+        self.service();
+        let mut live = self.live();
+        live.gpuvm_fault = self.users.fault_of(client);
         let bytes =
             answer(&req, &self.facts, &live, &mut MmioInfo(&mut self.mmio)).map_err(|e| {
                 if let InfoError::Unsupported(id) = e {

@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use amdgpu_logic::gfx::cp::{self, regs as cpregs, GfxRingInit};
+use amdgpu_logic::gfx::pm4::GfxError;
 use amdgpu_logic::gfx::regs::GFX_STATUS_REGS;
 use amdgpu_logic::gfx::rlc::regs as rlcregs;
 use amdgpu_logic::gfx::{clearstate, pm4};
@@ -21,7 +22,7 @@ use crate::steps::{self, StepResult};
 
 /// Writeback dwords after M3's: the CP's rptr, the gfx fence.
 const WB_CP_RPTR: usize = 256;
-const WB_GFX_FENCE: usize = 320;
+pub(crate) const WB_GFX_FENCE: usize = 320;
 /// How long the CP gets to read what was submitted.
 const CP_WAIT: Duration = Duration::from_millis(100);
 /// How long IVs are drained, waiting for an end-of-pipe one.
@@ -32,7 +33,7 @@ const FENCES: u32 = 3;
 const SCRATCH_DONE: u32 = 0xDEAD_BEEF;
 
 /// Where the CP is: for the logs of a failure.
-fn cp_state(mmio: &mut Mmio, m3: &M3, g: &M4c) -> String {
+pub(crate) fn cp_state(mmio: &mut Mmio, m3: &M3, g: &M4c) -> String {
     let mut out: Vec<String> = GFX_STATUS_REGS
         .iter()
         .map(|&(name, reg)| format!("{name} {:#010x}", mmio.rreg(reg)))
@@ -52,6 +53,32 @@ fn cp_state(mmio: &mut Mmio, m3: &M3, g: &M4c) -> String {
 fn submit(mmio: &mut Mmio, g: &mut M4c, dwords: &[u32]) -> StepResult<()> {
     let rptr = mmio.rreg(cpregs::CP_RB0_RPTR);
     let s = g.ring.submit(dwords, rptr).map_err(dbg)?;
+    place(mmio, g, &s)
+}
+
+/// [`submit`] for jobs: while the ring is full, wait up to `wait` for the
+/// CP to read on.
+pub(crate) fn submit_waiting(
+    mmio: &mut Mmio,
+    g: &mut M4c,
+    dwords: &[u32],
+    wait: Duration,
+) -> StepResult<()> {
+    let start = Instant::now();
+    loop {
+        let rptr = mmio.rreg(cpregs::CP_RB0_RPTR);
+        match g.ring.submit(dwords, rptr) {
+            Ok(s) => return place(mmio, g, &s),
+            Err(GfxError::RingFull) if start.elapsed() < wait => {
+                thread::sleep(Duration::from_micros(50));
+            }
+            Err(e) => return Err(format!("gfx ring: {e:?} (rptr {rptr:#x})")),
+        }
+    }
+}
+
+/// Write a submission's ring entries, then WPTR.
+fn place(mmio: &mut Mmio, g: &mut M4c, s: &cp::Submission) -> StepResult<()> {
     let base = g.ring_mem.virt().cast::<u32>();
     for &(i, v) in &s.entries {
         let i = i as usize;

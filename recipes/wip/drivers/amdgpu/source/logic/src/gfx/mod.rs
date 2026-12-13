@@ -7,6 +7,7 @@ pub mod clearstate;
 pub mod config;
 pub mod cp;
 pub mod golden;
+pub mod job;
 pub mod pm4;
 pub mod regs;
 pub mod rlc;
