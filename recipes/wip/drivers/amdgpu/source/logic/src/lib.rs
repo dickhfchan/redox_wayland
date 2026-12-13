@@ -20,6 +20,7 @@ pub mod ih;
 pub mod mem;
 pub mod pci_ids;
 mod reg;
+pub mod rom_bar;
 pub mod si;
 pub mod step;
 pub mod ucode;

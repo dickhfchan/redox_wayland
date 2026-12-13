@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use amdgpu_logic::atom::VbiosImage;
+use amdgpu_logic::rom_bar;
 use amdgpu_logic::vfct::{self, PciLocation};
 use common::{MemoryType, PhysBorrowed, Prot};
 use pcid_interface::{PciFunction, PciFunctionHandle};
@@ -88,10 +89,16 @@ fn from_vfct(func: &PciFunction) -> Option<Vec<u8>> {
 /// Copy the expansion ROM: enable its decode, map it, copy, restore.
 fn from_rom_bar(pcid: &mut PciFunctionHandle, func: &PciFunction) -> Option<Vec<u8>> {
     let rom = func.rom?;
-    let size = usize::try_from(rom.size).ok()?.min(MAX_ROM);
-    if rom.addr == 0 || size == 0 {
+    if let Err(why) = rom_bar::assigned(rom.addr, rom.size) {
+        log::info!(
+            "PCI ROM BAR: {:#010x} ({} KiB) is not assigned ({why:?})",
+            rom.addr,
+            rom.size / 1024
+        );
         return None;
     }
+    let size = usize::try_from(rom.size).ok()?.min(MAX_ROM);
+    log::info!("PCI ROM BAR: {:#010x}, {} KiB", rom.addr, rom.size / 1024);
     // SAFETY: config space access through pcid; 0x30 is the ROM BAR of a
     // type-0 header, and the original value is written back below.
     let saved = unsafe { pcid.read_config(ROM_BAR) };
