@@ -4,8 +4,11 @@ Status: M0 host-testable part done (logic crate: VBIOS/VFCT parsing, ATOM
 interpreter, FirmwareInfo/ASIC_Init, SI POST detection; `amdgpud` M0 skeleton).
 M2/M3 host-testable logic done (VRAM/GTT allocator, GMC v6 layout and
 register lists, SI PTE/PDE + page-table builder, IH ring, fences, GEM_CREATE
-validation); not yet used by `amdgpud`. M0, M2 and M3 hardware steps open.
-Nothing is cooked or wired into an image yet.
+validation, MC firmware header + microcode upload, register-step executor,
+VRAM test plan). `amdgpud` now runs M0 then the M2 memory-controller
+bring-up (section 5, "M2 bring-up in amdgpud") and exits; not run on
+hardware yet. M3 hardware steps open. The recipe fetches the MC firmware;
+nothing is cooked yet.
 
 ## 1. Goal and fixed decisions
 
@@ -264,9 +267,70 @@ Still needing hardware for M2:
    field with the L2 BIGK settings; the unnamed `0xA << 7` in
    MC_VM_MX_L1_TLB_CNTL and registers 0x575..0x577; that
    VM_CONTEXT1_PAGE_TABLE_END_ADDR = max_pfn - 1 with block size 10.
-4. Not done: MC microcode header parsing/upload (`gmc_v6_0_mc_load_microcode`),
-   VGA lock-out RMW, MC idle waits, GART table BO/dummy page in the daemon,
-   GEM_VA / VM ioctl validation, BO eviction.
+4. Not done: GEM_VA / VM ioctl validation, BO eviction, a DMA copy through
+   the GART / a VM (needs M4's DMA ring), VM fault interrupts (M3).
+
+M2 bring-up in amdgpud (`amdgpud/src/m2.rs`, after M0's POST; pure parts in
+`logic/src/{ucode.rs,step.rs,gmc/{setup,hw_init,mc_ucode}.rs,mem/vram_test.rs}`):
+- `step::RegStep` (write, read-modify-write, posting read, poll with a
+  timeout that warns or fails) and `step::run_steps`, the one executor; the
+  daemon only implements `RegIo` (MMIO + udelay). Polls are Linux's
+  `usec_timeout` loops (100000 reads, 1 us apart).
+- `ucode::McFirmware`: `common_firmware_header` + `mc_firmware_header_v1_0`
+  (amdgpu_ucode.h), `size_bytes == file size` (amdgpu_ucode_validate), and,
+  stricter than Linux: version 1.0 only, arrays inside the file and after the
+  header, whole dwords / whole io_debug pairs, non-empty ucode. Both real
+  files (pitcairn_mc.bin v0xa47500: 36 pairs, 7775 dwords; si58_mc.bin
+  v0xa77850: 36 pairs, 7986 dwords) parse (checked once, not in the tests).
+- `gmc::mc_ucode`: `mc_firmware_name` (`si58_mc.bin` when
+  MC_SEQ_MISC0[31:24] == 0x58, any chip) and `mc_load_steps` =
+  `gmc_v6_0_mc_load_microcode` (None if MC_SEQ_SUP_CNTL.RUN is set).
+- `gmc::setup::mc_setup`: layout from FB_LOCATION / CONFIG_MEMSIZE / BAR0,
+  GART 1 GiB (Hainan 256 MiB), pre-OS reservations (`keep_stolen` = Apple
+  subsystem vendor and VRAM at MC 0), scratch page; `alloc_gart_table`
+  (8 bytes per GPU page: 2 MiB, contiguous, CPU-visible). VM size uses
+  `vm_config(0)` (64 GiB minimum; RAM size is not read yet).
+- `gmc::hw_init`: `mc_program_steps` (HDP init, idle wait, VGA lock-out
+  RMWs when the chip has a display, apertures, idle wait, then
+  `BIF_FB_EN = READ|WRITE`, which SI does in gfx_v6_0_constants_init and
+  gmc_v7 right after the apertures), `hdp_flush_steps` (si_flush_hdp),
+  `readback_checks`, fault status/address registers.
+- `mem::vram_test`: 64 probe pages spread over the free part of the visible
+  window (never a reservation, the scratch page or later the GART table),
+  4 patterns (0x55.., 0xAA.., walking ones, address ^ salt); every page of a
+  pass is written before any is read, so aliasing shows.
+
+Sequence (`amdgpud: M2 step <name>: ok`, or `...: FAILED: <reason>` at
+ERROR level, then exit(1) without the remaining steps):
+
+| Step | What | Linux |
+| --- | --- | --- |
+| `mc-setup` | read FB_LOCATION, CONFIG_MEMSIZE, D1VGA_CONTROL, VIEWPORT_SIZE, PCI subsystem vendor; layout, reservations, scratch page; log HDP_NONSURFACE_BASE vs VRAM base >> 8 | gmc_v6_0_mc_init, amdgpu_gmc_get_vbios_allocations, mem_scratch_init |
+| `mc-firmware` | MC_SEQ_MISC0 -> file, read `/usr/lib/firmware/amdgpu/<file>` (<= 1 MiB), parse. Missing/bad: warning if the sequencer runs, else FAILED | gmc_v6_0_init_microcode |
+| `mc-program` | mc_program_steps (idle waits only warn, as Linux) | gmc_v6_0_mc_program (+ BIF_FB_EN) |
+| `mc-ucode` | upload unless MC_SEQ_SUP_CNTL.RUN; TRAIN_DONE D0/D1 waits warn; afterwards RUN must read 1 | gmc_v6_0_mc_load_microcode |
+| `mc-idle` | SRBM_STATUS MC busy bits clear within 100 ms, else FAILED | gmc_v6_0_wait_for_idle |
+| `vram-map` | map BAR0 write-combined (pcid passes WC to physmap); must cover visible VRAM | amdgpu_bo_init / aper_base |
+| `vram-test` | 64 pages x 4 patterns through BAR0, mismatch -> FAILED with offset, written and read value | (none; emu-mode amdgpu_gmc_vram_checking is the closest) |
+| `gart-table` | allocate 2 MiB in visible VRAM, zero it through BAR0, check one dword per page, HDP flush | gmc_v6_0_gart_init, amdgpu_gart_table_vram_alloc |
+| `gart-enable` | dummy page = one `common::dma` page; gart_enable_writes | gmc_v6_0_gart_enable |
+| `vm-check` | VM_CONTEXT0/1_PROTECTION_FAULT_STATUS == 0; L1 TLB, L2 CNTL/CNTL3, CONTEXT0 base, CONTEXT0/1 CNTL read back as written | (checks only) |
+
+Then `amdgpud: M0+M2 complete, exiting` (tools/vfio-gpu-test.sh stops on
+that line, on `ERROR].*amdgpud`, or on a panic). Order note: Linux runs
+mc_program before the microcode upload (hw_init), and so does amdgpud; the
+extra fatal `mc-idle` comes after the upload.
+
+What the next VFIO run verifies, in order: (1) M0 as before (BAR2, VBIOS
+from the ROM BAR, ASIC_Init, CONFIG_MEMSIZE 2048); (2) FB_LOCATION gives
+VRAM at 0xF400000000 and HDP_NONSURFACE_BASE matches it; (3) MC_SEQ_MISC0
+memory type (expect 0x5 = GDDR5 in bits 31:28) and which MC file applies;
+(4) whether ASIC_Init left the MC sequencer running (then no upload, as on
+Linux) or the upload runs and trains (TRAIN_DONE warnings show if not);
+(5) MC idle; (6) BAR0 can be mapped WC and 64 pages read back all four
+patterns; (7) the 2 MiB GART table clears; (8) gart_enable's registers read
+back and no protection fault is latched. Not verified yet: any GPU access
+through the GART/VM (needs a DMA or GFX ring, M4).
 
 ### M3 IH interrupts and fences
 - Linux: `si_ih.c` (IH ring, `si_ih_decode_iv`), `amdgpu_ih.c`,
@@ -353,11 +417,16 @@ amdgpu `common_firmware_header`. Pitcairn (rev 0x00 => not the `_k` SMC):
   the licence text. (Confirm in linux-firmware's `WHENCE` which licence line
   covers the `amdgpu/pitcairn_*` entries; older `radeon/` copies are under
   `LICENSE.radeon`, same terms.)
-- Recipe (`recipes/wip/firmware/amdgpu-si-firmware`, later): `[source] tar =
-  https://gitlab.com/kernel-firmware/linux-firmware/-/archive/<tag>/...` with
-  `blake3 = ...` (cookbook pins tarballs by blake3), install only the files
-  above (resolving symlinks) to `/usr/lib/firmware/amdgpu/` plus
-  `LICENSE.amdgpu`. Additionally verify each blob's header in the driver
+- Recipe: the `amdgpu` recipe's build script fetches single files from
+  linux-firmware at commit `c46910a4cbd8332ac45205424c5383dfbcb99ac5` (tag
+  20261124) with curl, checks SHA-256 (`sha256sum -c`), and installs them to
+  `/usr/lib/firmware/amdgpu/` and the licence to
+  `/usr/share/doc/amdgpud/LICENSE.amdgpu` (in linux-firmware it is
+  `LICENSES/LICENSE.amdgpu`; WHENCE lists `amdgpu/pitcairn_mc.bin` and
+  `amdgpu/si58_mc.bin` under it). M2 needs only the MC files:
+  `pitcairn_mc.bin` 620ba646..46f9, `si58_mc.bin` 5c97da8a..ec9b,
+  `LICENSE.amdgpu` 57287259..2eee. The GFX/SMC files join the list in M4/M6
+  (or move to a separate firmware recipe then). Additionally verify each blob's header in the driver
   (`amdgpu-logic` firmware validator) before upload; never trust sizes from
   the blob. The daemon reads firmware from the filesystem
   (`/scheme/initfs` is not needed: amdgpud starts after rootfs).
@@ -422,7 +491,7 @@ SET_CLIENT_CAP, GEM_CLOSE (virtio path), PRIME_*.
 ## 9. Testing strategy
 
 - Host: `cargo test` in `source/logic` via the podman helper (98 tests at
-  end of M0's host part, 188 after M2/M3's; `cargo clippy --all-targets -D warnings` and
+  end of M0's host part, 188 after M2/M3's, 236 with the M2 bring-up logic; `cargo clippy --all-targets -D warnings` and
   `cargo fmt --check` clean). The daemon is only type-checked for
   `x86_64-unknown-redox` (`cargo check -Zbuild-std`), never run on the host. Synthetic
   fixtures only (no AMD VBIOS or firmware bytes in the repo). Target >= 80%

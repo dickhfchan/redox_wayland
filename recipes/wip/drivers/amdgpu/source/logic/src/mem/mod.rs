@@ -3,6 +3,7 @@
 mod range;
 mod request;
 pub mod vram;
+pub mod vram_test;
 
 pub use range::{AllocId, RangeAllocator};
 pub use request::{AllocError, AllocRequest, Extent, Usage, PAGE_SHIFT, PAGE_SIZE};

@@ -2,14 +2,19 @@
 //!
 //! Milestone M0 (recipes/wip/drivers/amdgpu/PLAN.md): attach through pcid,
 //! map the register BAR, fetch and validate the VBIOS, POST the GPU with the
-//! VBIOS ASIC_Init table if nobody has, and log what was found. Everything
-//! that parses device data or interprets VBIOS bytecode is in amdgpu-logic;
-//! this crate only touches hardware.
+//! VBIOS ASIC_Init table if nobody has, and log what was found. Then M2
+//! (`m2.rs`): bring up the memory controller, test VRAM through BAR0 and
+//! enable the GART, checking each step, and exit. Everything that parses
+//! device data, interprets VBIOS bytecode or builds register sequences is in
+//! amdgpu-logic; this crate only touches hardware.
 //!
 //! Options: `--vbios <path>` (or `AMDGPUD_VBIOS=<path>`) gives a VBIOS file
 //! to use when neither ACPI VFCT nor the ROM BAR has one (QEMU development).
+mod firmware;
+mod m2;
 mod mmio;
 mod vbios;
+mod vram;
 
 use std::path::PathBuf;
 use std::process;
@@ -140,8 +145,11 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
     let memsize = mmio.rreg(si::reg::CONFIG_MEMSIZE);
     log::info!("VRAM: {} MiB", si::vram_bytes(memsize) >> 20);
 
-    // M0 ends here: nothing is served yet.
+    log::info!("amdgpud: M0 done, starting M2 (memory controller)");
+    let _m2 = m2::run(&mut mmio, &mut pcid, asic.chip);
+
+    // M2 ends here: nothing is served yet.
     daemon.ready();
-    log::info!("amdgpud: M0 complete, exiting");
+    log::info!("amdgpud: M0+M2 complete, exiting");
     process::exit(0);
 }

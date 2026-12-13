@@ -1,11 +1,12 @@
 //! Register access over the MMIO BAR, and the [`AtomHost`] the ATOM
-//! interpreter runs against. The only `unsafe` in the daemon besides BAR
-//! and ROM mapping lives here.
+//! interpreter runs against, and the [`RegIo`] register steps run on. The
+//! register `unsafe` of the daemon lives here (VRAM access: `vram.rs`).
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use amdgpu_logic::atom::AtomHost;
 use amdgpu_logic::si::{self, reg, RegAccess};
+use amdgpu_logic::step::RegIo;
 
 /// The register aperture (SI: BAR 2).
 pub struct Mmio {
@@ -92,6 +93,21 @@ impl AtomHost for Mmio {
 
     fn reg_write(&mut self, reg: u32, value: u32) {
         self.wreg(reg, value);
+    }
+
+    fn udelay(&mut self, us: u32) {
+        delay(us);
+    }
+}
+
+/// The executor of amdgpu-logic's register steps.
+impl RegIo for Mmio {
+    fn rreg(&mut self, reg: u32) -> u32 {
+        Mmio::rreg(self, reg)
+    }
+
+    fn wreg(&mut self, reg: u32, value: u32) {
+        Mmio::wreg(self, reg, value);
     }
 
     fn udelay(&mut self, us: u32) {

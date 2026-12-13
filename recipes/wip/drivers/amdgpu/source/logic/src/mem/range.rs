@@ -152,6 +152,14 @@ impl RangeAllocator {
         }
     }
 
+    /// The free extents, in address order.
+    pub fn free_extents(&self) -> Vec<Extent> {
+        self.free
+            .iter()
+            .map(|(&start, &pages)| Extent { start, pages })
+            .collect()
+    }
+
     /// Number of free extents (1 when nothing is allocated).
     pub fn free_extent_count(&self) -> usize {
         self.free.len()

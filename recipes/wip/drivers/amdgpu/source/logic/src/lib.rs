@@ -20,6 +20,8 @@ pub mod mem;
 pub mod pci_ids;
 mod reg;
 pub mod si;
+pub mod step;
+pub mod ucode;
 pub mod vfct;
 pub mod vm;
 
