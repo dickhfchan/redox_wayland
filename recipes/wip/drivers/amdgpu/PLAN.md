@@ -1,0 +1,350 @@
+# amdgpu for Redox: native Rust driver for AMD GCN, Southern Islands first
+
+Status: planning + M0 started (host-tested logic crate). Nothing is cooked or
+wired into an image yet.
+
+## 1. Goal and fixed decisions
+
+- Target hardware: Mac Pro 2013 (MacPro6,1), 2x FirePro D300 = **Pitcairn**
+  (`1002:6810`, subsystem `106b:012b`, rev 0x00), GCN 1.0, "SI" in Linux.
+  2 GiB GDDR5 (256-bit), 256 MiB BAR0 (VRAM aperture), 256 KiB BAR2 (MMIO),
+  BAR4 I/O, 128 KiB expansion ROM BAR (disabled).
+- A **native Rust daemon** (`amdgpud`) ported from Linux `amdgpu`, structured
+  like amdgpu's IP-block design (one module per IP block behind a common
+  trait) so CIK/VI/... can be added later.
+- It serves the **amdgpu DRM uAPI** so that libdrm_amdgpu, radeonsi and RADV
+  run unchanged.
+- Hardware testing: VFIO passthrough of `0000:02:00.0` (host `card1`, headless)
+  into a Redox QEMU VM, run by the user.
+
+What Linux does on this machine today (from `dmesg`, read-only): IP blocks
+`si_common, gmc_v6_0, si_ih, gfx_v6_0, si_dma, si_dpm, dm (DC on DCE 6.0),
+uvd_v3_1, vce_v1_0`; "Fetched VBIOS from VFCT"; ATOM BIOS `113-C4012PA-012`
+(2016/08/26); VM 256 GB, 2 levels; VRAM at MC 0xF400000000; GART 1 GiB at MC 0.
+
+## 2. How DRM ioctls reach a driver on Redox (this tree)
+
+- A graphics driver registers a scheme `display.<name>` through
+  `driver-graphics` (`recipes/core/base/source/drivers/graphics/driver-graphics`).
+  libdrm (`recipes/libs/libdrm/redox.patch`) opens `/scheme/display.<driver>/<vt>`
+  and treats it as both card and render node.
+- `ioctl(fd, DRM_IOCTL_*)` is handled in **relibc**
+  (`src/header/sys_ioctl/redox/drm.rs`): it matches the DRM ioctl **nr only**
+  (`func: u8`), serialises the argument with `redox-ioctl`'s
+  `define_ioctl_data!` (flat struct + one level of counted arrays copied
+  inline) and sends it with `sys_call_rw(fd, buf, flags, &[nr])`.
+- The driver receives it in `GraphicsAdapter::driver_ioctl(client, cmd, payload)`
+  for `cmd >= DRM_COMMAND_BASE (0x40)`; generic/KMS ioctls are handled by
+  `driver-graphics` itself. GEM mmap uses a fake offset
+  (`handle * MAP_FAKE_OFFSET_MULTIPLIER`) resolved in `mmap_prep`.
+  virtio-gpud's virgl support is the precedent (`virtio-gpud/src/virgl.rs`).
+
+Consequences for amdgpu (all need changes outside this directory, in
+relibc + redox-ioctl + driver-graphics + libdrm):
+
+1. **Number collision.** amdgpu's driver ioctls are `0x40 + 0x00..0x15`;
+   virtio-gpu's are `0x41..0x4b`. relibc dispatches on nr alone, so it must
+   learn the driver behind the fd (cache `DRM_IOCTL_VERSION.name` or the
+   scheme name from `fpath`, per fd) and pick the marshaller per driver.
+2. **Nested pointers.** `DRM_AMDGPU_CS` passes an array of pointers to chunks,
+   each with a pointer to chunk data; `DRM_AMDGPU_INFO` has a `return_pointer`
+   plus sub-query unions; `BO_LIST` has a strided array; `WAIT_FENCES` and the
+   syncobj ioctls have handle arrays. `define_ioctl_data!` handles one level
+   only. Plan: hand-written marshallers in relibc that flatten these into a
+   self-describing wire format (header + chunk table + payloads), and a
+   matching **pure-Rust decoder in `amdgpu-logic`** (host-tested, treats every
+   length/offset as hostile).
+3. **Generic ioctls missing in driver-graphics**: `GET_CLIENT`, `GEM_FLINK`,
+   `GEM_OPEN`, and the whole `SYNCOBJ_*` family (needed by RADV; also by
+   radeonsi for fences). These are generic DRM, so they belong in
+   driver-graphics (with a driver hook for fence signalling), not in amdgpud.
+4. libdrm: build with `-Damdgpu=enabled` (installs `libdrm_amdgpu` and
+   `amdgpu.ids`). Mesa: add `radeonsi` to gallium drivers and `amd` to
+   vulkan drivers (see risk R3 about LLVM).
+
+## 3. Licensing of the Linux sources being ported
+
+Checked in a sparse clone of torvalds/linux at
+`239844758791b9204d574c61f67b87e9a08c6b43` (2026-12-12):
+
+- Every file under `drivers/gpu/drm/amd/amdgpu/` that this plan uses carries
+  the **MIT/X11 permission notice** (no SPDX line) or `SPDX: MIT` or
+  `GPL-2.0 OR MIT`: `amdgpu_bios.c, atom.c, amdgpu_atombios.c, si.c,
+  gmc_v6_0.c, gfx_v6_0.c, si_dma.c, si_ih.c, dce_v6_0.c, amdgpu_drv.c,
+  amdgpu_kms.c, amdgpu_cs.c, amdgpu_gem.c, amdgpu_vm.c, amdgpu_vm_pt.c
+  (GPL-2.0 OR MIT), amdgpu_ring.c, amdgpu_fence.c, amdgpu_ucode.c,
+  amdgpu_gart.c, amdgpu_ttm.c, amdgpu_ib.c, amdgpu_ctx.c, amdgpu_bo_list.c,
+  amdgpu_irq.c, amdgpu_ih.c, amdgpu_device.c, amdgpu_object.c,
+  amdgpu_vram_mgr.c, uvd_v3_1.c, vce_v1_0.c (SPDX MIT), sid.h, si_enums.h`.
+- `drivers/gpu/drm/amd/include/` (atombios.h, asic_reg/...): MIT.
+- `drivers/gpu/drm/amd/pm/legacy-dpm/` (si_dpm.c, si_smc.c, legacy_dpm.c,
+  sislands_smc.h, ppsmc.h): MIT. `display/dc/dce60/`: MIT.
+- `include/uapi/drm/amdgpu_drm.h` and `drm.h`: MIT.
+- GPL-only exceptions found: `amdgpu_atpx_handler.c` (PowerXpress, laptops),
+  `amdgpu_vkms.c/.h`. Not needed.
+- Not ported, re-implemented instead: DRM core / TTM / drm_mm / dma-fence /
+  drm_syncobj / GPU scheduler (mixed licences, and Linux-kernel-shaped);
+  Redox equivalents live in driver-graphics and amdgpud.
+
+**Finding:** porting amdgpu's SI code to an MIT Redox driver is licence-
+compatible. Keep the MIT notice ("Copyright 20xx Advanced Micro Devices,
+Inc." + permission text) in a `LICENSE-AMD` / per-module header wherever code
+is translated closely, and record the source file/function per module (done
+in module docs). The GPL code paths must not be consulted while writing.
+
+## 4. Architecture
+
+```
+recipes/wip/drivers/amdgpu/
+  PLAN.md
+  source/logic/     amdgpu-logic: no_std, no deps, host `cargo test`
+                    (parsers, address math, packet encoders, ioctl decoders)
+  source/amdgpud/   (later) the daemon: pcid attach, MMIO, IRQ, DMA,
+                    GraphicsAdapter impl, IP blocks
+  recipe.toml       (later, not cooked yet)
+```
+
+Note: the repo `.gitignore` ignores every `source` directory, so files under
+`source/` must be added with `git add -f` (as `virgl-test` did in 7edf8baa8).
+
+- `amdgpu-logic` holds everything that can be tested without hardware,
+  including IP-block logic written against a `RegisterIo` trait
+  (`rreg32/wreg32`, indexed `SMC/PCIE/MC` access) so host tests drive it with
+  a recording mock register file and check exact write sequences.
+- `amdgpud` implements `trait IpBlock { kind(); early_init; sw_init;
+  hw_init; late_init; hw_fini; suspend; resume; is_idle; wait_for_idle;
+  soft_reset; set_clockgating; set_powergating }`, mirroring
+  `amd_ip_funcs`, plus `trait Asic` (`si.c`: `read_register` whitelist,
+  `reset`, `get_xclk`, `read_bios_from_rom`, `set_ip_blocks`). Family SI
+  provides `Common, GmcV6, IhSi, GfxV6, DmaSi, SmuSi, DceV6, UvdV3_1, VceV1`.
+- The daemon implements `driver_graphics::GraphicsAdapter` (KMS via DCE6 +
+  `driver_ioctl` for the amdgpu uAPI).
+- Display: port legacy **`dce_v6_0.c`** + `atombios_crtc.c`,
+  `atombios_encoders.c`, `atombios_dp.c`, `amdgpu_connectors.c`,
+  `amdgpu_display.c`, not the DC (`display/dc`) stack Linux uses today:
+  far smaller, same hardware.
+
+## 5. Milestone ladder (SI / Pitcairn)
+
+Legend: **H** = host-testable in `amdgpu-logic`; **V** = needs VFIO/bare metal.
+
+### M0 PCI attach, MMIO, VBIOS fetch + ATOM parse (in progress)
+- Linux: `amdgpu_drv.c` (pciidlist), `amdgpu_device.c` (`amdgpu_device_init`
+  up to `amdgpu_get_bios`), `amdgpu_bios.c` (`check_atom_bios`,
+  `amdgpu_acpi_vfct_bios`, `amdgpu_read_bios`, `si.c: si_read_bios_from_rom`),
+  `atom.c` (`amdgpu_atom_parse`, `amdgpu_atom_execute_table`),
+  `amdgpu_atombios.c` (firmware info, clocks, GPIO/I2C, connector tables).
+  All MIT.
+- Redox: pcid-spawner `config.toml` matching class 0x03 + SI IDs; `pcid`
+  handle -> map BAR2 (MMIO) and BAR0 (VRAM aperture, WC); VBIOS from
+  `/scheme/acpi/tables/VFCT` (acpid exposes tables), else the ROM BAR via
+  pcid config space, else `SMC`/`ROM_INDEX` read (`si_read_bios_from_rom`).
+- Steps: (a) DONE: image/ROM header/master tables/table headers, VFCT parser,
+  SI PCI IDs (H). (b) FirmwareInfo / GPIO_I2C / Object_Header / VRAM_Info
+  data-table decoders (H). (c) **ATOM bytecode interpreter** (`atom.c`
+  port) against `RegisterIo`, with synthetic bytecode tests (H); needed to
+  run `ASIC_Init` because the passed-through GPU is not POSTed by the guest.
+  (d) daemon attach: read `mmCONFIG_MEMSIZE`, `GRBM_STATUS`, print VBIOS
+  part number, POST if `amdgpu_device_need_post` (V).
+
+### M1 Display: DCE6 modeset of a linear framebuffer (replaces vesad on this GPU)
+- Linux: `dce_v6_0.c` (crtc/encoder/connector/plane, `dce_v6_0_crtc_do_set_base`),
+  `atombios_crtc.c` (SetPixelClock, EnableCRTC, SetCRTC_Timing),
+  `atombios_encoders.c`, `atombios_dp.c` (DP link training), `amdgpu_i2c.c`
+  + `amdgpu_connectors.c` (DDC/EDID, HPD), `amdgpu_display.c`. MIT.
+- Redox: `GraphicsAdapter` (connectors/CRTCs/planes, dumb buffers in VRAM
+  through BAR0), hotplug events, cursor via DCE cursor regs.
+- Tests: EDID parser, DP link-training state machine, PLL divider
+  computation (`amdgpu_pll_compute`), mode-to-CRTC timing (H). Scanout (V).
+  NOTE risk R1: the VFIO GPU has no monitor wired.
+
+### M2 Memory: GMC v6, GART, VM, VRAM manager, GEM BOs
+- Linux: `gmc_v6_0.c` (MC init, `gmc_v6_0_mc_load_microcode` with `*_mc.bin`,
+  VM contexts 0..15, `gmc_v6_0_gart_enable`), `amdgpu_gart.c`,
+  `amdgpu_vm.c`/`amdgpu_vm_pt.c`/`amdgpu_vm_cpu.c` (2-level page tables on
+  SI, PDE/PTE format, `amdgpu_vm_bo_update`), `amdgpu_vram_mgr.c`,
+  `amdgpu_object.c`, `amdgpu_gem.c`. MIT (vm_pt: GPL-2.0 OR MIT).
+- Redox: GTT pages from `common::sgl`/`dma` (scatter-gather, like virtio-gpud);
+  VRAM sub-allocator in the daemon; client mmap through `mmap_prep`.
+- Tests: VRAM allocator (buddy/range, alignment, fragmentation), GART/PTE
+  encoding, VA range validation for `GEM_VA`, MC firmware header parsing (H).
+  GART + VM page-walk on hardware via CPU-written PTEs and a DMA copy (V).
+
+### M3 IH interrupts and fences
+- Linux: `si_ih.c` (IH ring, `si_ih_decode_iv`), `amdgpu_ih.c`,
+  `amdgpu_irq.c` (src_id dispatch), `amdgpu_fence.c` (seqno in writeback,
+  `amdgpu_fence_process`). MIT.
+- Redox: MSI via pcid, `/scheme/irq`, event loop; writeback page in DMA memory.
+- Tests: IV decoding, ring wrap/rptr/wptr math, fence seqno wraparound (H).
+  Real IRQ delivery and the SRBM soft reset path (V).
+
+### M4 Firmware, GFX + DMA rings, IB submission
+- Linux: `amdgpu_ucode.c` (`amdgpu_ucode_validate`, header v1), `gfx_v6_0.c`
+  (`gfx_v6_0_cp_gfx_load_microcode`, `gfx_v6_0_rlc_resume`, `gfx_v6_0_ring_*`
+  PM4 emitters, golden registers, `gfx_v6_0_constants_init` tiling setup),
+  `si_dma.c` (DMA ring, `si_dma_ring_emit_ib`, copy/fill packets),
+  `amdgpu_ring.c`, `amdgpu_ib.c`. MIT.
+- Tests: firmware header validation (size/offset/CRC fields as untrusted),
+  PM4 type-3 and SI DMA packet encoders, golden-register tables (H). Ring
+  test (`SCRATCH_REG0` write) and IB test (V).
+
+### M5 amdgpu uAPI for libdrm_amdgpu, radeonsi, then RADV
+- Linux: `amdgpu_kms.c` (`amdgpu_info_ioctl`, `amdgpu_driver_open_kms`),
+  `amdgpu_cs.c` (`amdgpu_cs_parser_init`, chunk parsing, IB scheduling,
+  dependencies, syncobj in/out), `amdgpu_ctx.c`, `amdgpu_bo_list.c`,
+  `amdgpu_gem.c` (create/mmap/va/op/metadata/wait_idle/userptr),
+  `amdgpu_vm.c` (`amdgpu_vm_ioctl`), `amdgpu_sched.c`. MIT.
+- Redox: relibc marshallers + driver-graphics syncobjs (section 2), a simple
+  in-daemon scheduler (one ring per IP, FIFO) instead of drm_sched.
+- Tests: decoders for every ioctl payload (sizes, alignments, flags, domain
+  masks, chunk counts), INFO answer builders against golden structs, CS
+  validation (IB inside a mapped VA, sizes), context/BO-list handle tables (H).
+  `amdgpu_test` from libdrm tests, then `glxinfo`/`eglinfo`, `vulkaninfo`,
+  piglit/deqp subsets (V).
+
+### M6 Power management (SI DPM / SMC)
+- Linux: `pm/legacy-dpm/si_dpm.c` (8k lines), `si_smc.c` (SMC SRAM upload,
+  `si_load_smc_ucode`), `legacy_dpm.c`, powerplay table parsing from ATOM
+  `PowerPlayInfo`. MIT.
+- Without M6 the GPU stays at VBIOS boot clocks (works, slow, fan control by
+  SMC defaults). Tests: PowerPlay table parser, SMC state-table builders (H);
+  clocks/thermals/fan (V). UVD 3.1 / VCE 1.0 are post-M6 and optional.
+
+## 6. Firmware
+
+Linux amdgpu now loads SI firmware from `amdgpu/` (not `radeon/`), with the
+amdgpu `common_firmware_header`. Pitcairn (rev 0x00 => not the `_k` SMC):
+
+| File | Used by | Notes |
+| --- | --- | --- |
+| `amdgpu/pitcairn_pfp.bin` | gfx_v6_0 (PFP) | |
+| `amdgpu/pitcairn_me.bin` | gfx_v6_0 (ME) | symlink to `hainan_me.bin` in linux-firmware |
+| `amdgpu/pitcairn_ce.bin` | gfx_v6_0 (CE) | symlink to `hainan_ce.bin` |
+| `amdgpu/pitcairn_rlc.bin` | gfx_v6_0 (RLC) | |
+| `amdgpu/pitcairn_mc.bin` | gmc_v6_0 | `si58_mc.bin` instead if `MC_SEQ_MISC0[31:24] == 0x58` |
+| `amdgpu/pitcairn_smc.bin` | si_dpm (M6) | `pitcairn_k_smc.bin` only for rev 0x81 of 6810/6811 |
+| `amdgpu/pitcairn_uvd.bin`, `amdgpu/vce_1_0_0.bin` | optional, later | uvd is a symlink to `oland_uvd.bin` |
+
+- Licence: `LICENSE.amdgpu` in linux-firmware: redistribution in binary form
+  permitted, no modification / reverse engineering, notice must be kept.
+  OK to ship in a Redox package (Linux distros do); the package must install
+  the licence text. (Confirm in linux-firmware's `WHENCE` which licence line
+  covers the `amdgpu/pitcairn_*` entries; older `radeon/` copies are under
+  `LICENSE.radeon`, same terms.)
+- Recipe (`recipes/wip/firmware/amdgpu-si-firmware`, later): `[source] tar =
+  https://gitlab.com/kernel-firmware/linux-firmware/-/archive/<tag>/...` with
+  `blake3 = ...` (cookbook pins tarballs by blake3), install only the files
+  above (resolving symlinks) to `/usr/lib/firmware/amdgpu/` plus
+  `LICENSE.amdgpu`. Additionally verify each blob's header in the driver
+  (`amdgpu-logic` firmware validator) before upload; never trust sizes from
+  the blob. The daemon reads firmware from the filesystem
+  (`/scheme/initfs` is not needed: amdgpud starts after rootfs).
+
+## 7. ioctls Mesa and libdrm_amdgpu issue (Mesa 24.0.8, libdrm 2.4.125)
+
+Collected by grepping `recipes/libs/mesa/source/src/{amd,gallium/winsys/amdgpu,
+gallium/drivers/radeonsi}` (45 distinct `amdgpu_*` libdrm calls) and
+`recipes/libs/libdrm/source/amdgpu/*.c`.
+
+**amdgpu driver ioctls: 16** (+3 USERQ ioctls only for GFX11+, not needed):
+
+| Milestone | ioctl (nr) | Used for |
+| --- | --- | --- |
+| M2 | `GEM_CREATE` (0x00), `GEM_MMAP` (0x01), `GEM_VA` (0x08), `GEM_OP` (0x10), `GEM_METADATA` (0x06), `GEM_WAIT_IDLE` (0x07), `VM` (0x13) | BOs, VA map/unmap/replace/clear, tiling metadata, reserve VMID |
+| M2 (optional) | `GEM_USERPTR` (0x11) | GL_AMD_pinned_memory, VK_EXT_external_memory_host: return ENOSYS at first |
+| M3 | `WAIT_CS` (0x09), `WAIT_FENCES` (0x12), `FENCE_TO_HANDLE` (0x14) | fence waits, fence to syncobj/sync_file |
+| M4/M5 | `CTX` (0x02: ALLOC/FREE/QUERY_STATE(2)/STABLE_PSTATE), `BO_LIST` (0x03), `CS` (0x04: chunks IB, FENCE, DEPENDENCIES, BO_HANDLES, SYNCOBJ_IN/OUT, SYNCOBJ_TIMELINE_WAIT/SIGNAL; CP_GFX_SHADOW is GFX11), `SCHED` (0x15: context priority override) | submission |
+| M0..M5 | `INFO` (0x05) | see below |
+
+`INFO` queries used: ACCEL_WORKING, DEV_INFO, HW_IP_INFO, HW_IP_COUNT,
+FW_VERSION (GFX_ME/PFP/CE/MEC/RLC, UVD, VCE, ...), VRAM_GTT, MEMORY,
+VRAM_USAGE, VIS_VRAM_USAGE, GTT_USAGE, GDS_CONFIG, READ_MMR_REG (must enforce
+`si_allowed_read_registers`), SENSOR (GFX_SCLK, GFX_MCLK, GPU_TEMP, ...),
+TIMESTAMP, NUM_BYTES_MOVED, NUM_EVICTIONS, NUM_VRAM_CPU_PAGE_FAULTS,
+GPUVM_FAULT, MAX_IBS, VIDEO_CAPS (DECODE/ENCODE), CRTC_FROM_ID.
+
+**Generic DRM ioctls: 21** (beyond KMS, which driver-graphics already has):
+`VERSION` 0x00 (name must be "amdgpu", major 3; Mesa gates features on
+minor: >=27 required, 36/40/41/48 change behaviour; Linux today is 3.65),
+`GET_UNIQUE` 0x01, `GET_CLIENT` 0x05, `GEM_CLOSE` 0x09, `GEM_FLINK` 0x0a,
+`GEM_OPEN` 0x0b, `GET_CAP` 0x0c (`SYNCOBJ`, `SYNCOBJ_TIMELINE`, `ADDFB`),
+`SET_CLIENT_CAP` 0x0d, `PRIME_HANDLE_TO_FD` 0x2d, `PRIME_FD_TO_HANDLE` 0x2e,
+`SYNCOBJ_CREATE` 0xBF, `_DESTROY` 0xC0, `_HANDLE_TO_FD` 0xC1 (incl.
+EXPORT_SYNC_FILE), `_FD_TO_HANDLE` 0xC2 (incl. IMPORT_SYNC_FILE), `_WAIT`
+0xC3, `_RESET` 0xC4, `_SIGNAL` 0xC5, `_TIMELINE_WAIT` 0xCA, `_QUERY` 0xCB,
+`_TRANSFER` 0xCC, `_TIMELINE_SIGNAL` 0xCD.
+Already handled by driver-graphics today: VERSION, GET_UNIQUE, GET_CAP,
+SET_CLIENT_CAP, GEM_CLOSE (virtio path), PRIME_*.
+
+## 8. VBIOS on the Mac Pro, and under VFIO
+
+- Linux `amdgpu_get_bios_dgpu` order: ATRM (ACPI method) -> **ACPI VFCT** ->
+  SPM -> VRAM copy -> PCI ROM resource / platform ROM -> `read_bios_from_rom`
+  (SMC ROM_INDEX/ROM_DATA) -> "disabled" ROM BAR.
+- This Mac: ACPI has a `VFCT` table (APPLE Apple00, 131232 bytes, likely both
+  GPUs' images) and Linux logs "Fetched VBIOS from VFCT". The PCI expansion
+  ROM BAR is 128 KiB and disabled; whether it holds a usable legacy ATOM image
+  is unknown (reading `/sys/.../rom` and the VFCT table both need root).
+- VFCT entries match on vendor/device and the **bus number at firmware POST**
+  (Linux uses the upstream bridge's `fw_sec_busnr`). The Redox driver must
+  match against the bus number the firmware saw, not a renumbered one.
+- Bare-metal Redox: read `/scheme/acpi/tables/VFCT` (acpid already exposes
+  tables), pick the entry for this GPU, validate with `VbiosImage::parse`.
+- **QEMU/VFIO**: the guest has no VFCT. Options: (1) the user dumps the image
+  once as root (VFCT, or `/sys/bus/pci/devices/0000:02:00.0/rom`) and passes
+  it with `-device vfio-pci,host=02:00.0,romfile=...`, so the guest reads it
+  from the ROM BAR; (2) the daemon also accepts a VBIOS file path (for
+  development only). Under VFIO the GPU is **not POSTed** (only the boot GPU
+  is), so the ATOM interpreter must run `ASIC_Init` (M0c).
+
+## 9. Testing strategy
+
+- Host: `cargo test` in `source/logic` via the podman helper. Synthetic
+  fixtures only (no AMD VBIOS or firmware bytes in the repo). Target >= 80%
+  line coverage of `amdgpu-logic` (no llvm-cov in the container yet; adding
+  `llvm-tools` to the shared toolchain needs the user's OK).
+- Register-level IP code: run against a mock `RegisterIo` that records
+  writes and scripts reads; compare to sequences derived from the Linux code.
+- Hardware: VFIO of 02:00.0 into Redox QEMU (user runs it). Per milestone, a
+  `amdgpud --selftest <step>` mode that prints PASS/FAIL lines to the log so
+  the user can run it and paste results.
+
+## 10. Risks and open questions
+
+- **R1 Display testing.** On this machine every connector of 02:00.0
+  (`card1-DP-1..6`) is disconnected; the monitor is on 06:00.0 (`card2-DP-10`,
+  the boot GPU). VFIO of 02:00.0 can test M0, M2-M5 but **not M1 scanout**.
+  Decision needed: test M1 on bare-metal Redox with 06:00.0, or pass through
+  06:00.0 (host loses its display), or accept headless-only until bare metal.
+- **R2 Two GPUs.** One daemon per GPU (pcid-spawner starts one per device),
+  scheme names `display.amdgpu-<bdf>`; which one is primary for the console;
+  render-only use of the second GPU through PRIME.
+- **R3 Mesa needs LLVM with the AMDGPU target.** Mesa 24.0.8 radeonsi and RADV
+  both require LLVM's `amdgpu` component at build time; Redox `llvm21`
+  builds only X86 and Mesa is currently built `-Dllvm=disabled` for virgl.
+  Options: add AMDGPU to `LLVM_TARGETS_TO_BUILD` (bigger LLVM, longer cook),
+  or move to a newer Mesa where RADV (ACO) / radeonsi (ACO) build without
+  LLVM (verify version). GL could also go through Zink on RADV.
+- **R4 relibc/driver-graphics changes** (section 2) are shared with the
+  virtio-gpu path; must not regress virgl. Coordinate with whoever owns that.
+- **R5 Mapping VRAM (BAR0) into clients.** `mmap_prep` returns a driver
+  address; whether the Redox kernel lets a scheme re-share physmapped device
+  memory (WC) with a client must be verified early (spike in M2). Fallback:
+  CPU-visible BOs in GTT only, VRAM only for GPU-local BOs.
+- **R6 DMA and IOMMU.** Redox has no IOMMU support: the GPU can DMA anywhere
+  in RAM on bare metal (VFIO confines it on the host). GTT pages must be
+  pinned for their lifetime.
+- **R7 sync_file / dma-fence semantics** on Redox (fds that become readable
+  on signal) for syncobj export/import; RADV relies on timeline syncobjs.
+- **R8 GEM_USERPTR** needs pinning another process's pages; Redox has no API.
+  Plan: ENOSYS (Mesa degrades gracefully: features turn off).
+- **R9 ATOM interpreter and POST** under VFIO: Pitcairn reset quirks (SI has
+  no reliable function-level reset; a VM reboot may leave the GPU unusable
+  until host reboot). The user may need to reboot the host between runs.
+- **R10 Scale.** Roughly 55k lines of Linux C feed M0-M6 (si_dpm.c alone 8k,
+  gfx_v6_0.c 3.8k, dce_v6_0.c 3.5k, amdgpu_vm.c 3.3k). Expect M0-M5 to be
+  months of work; M6 can slip without blocking a usable desktop.
+
+Decisions wanted from the user: R1 (how to test display), R3 (LLVM vs newer
+Mesa), whether relibc/driver-graphics changes for section 2 may be made on
+the `amdgpu` branch, and whether to add `llvm-tools` for coverage.
