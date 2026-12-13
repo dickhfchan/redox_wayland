@@ -281,7 +281,7 @@ fn copy_step(mmio: &mut Mmio, m2: &mut M2, m3: &mut M3, m4: &mut M4) -> StepResu
 }
 
 /// No VM protection fault from any of the engine's accesses.
-fn vm_check(mmio: &mut Mmio) -> StepResult<()> {
+pub(crate) fn vm_check(mmio: &mut Mmio) -> StepResult<()> {
     let mut problems = Vec::new();
     for (ctx, (status_reg, addr_reg)) in FAULT_STATUS_REGS.iter().zip(FAULT_ADDR_REGS).enumerate() {
         let status = mmio.rreg(*status_reg);

@@ -7,7 +7,8 @@
 //! enable the GART, checking each step. Then M3 (`m3.rs`): the IH ring
 //! through the GART, MSI, and DMA fences with their trap interrupt; then
 //! M4a (`m4.rs`): DMA engine IBs, a VRAM fill and system <-> VRAM copies;
-//! then stop the engines and exit. Everything that parses
+//! then M4c (`m4c.rs`): the graphics engine (RLC, CP firmware, the gfx
+//! ring, IB and fence tests); then stop the engines and exit. Everything that parses
 //! device data, interprets VBIOS bytecode or builds register sequences is in
 //! amdgpu-logic; this crate only touches hardware.
 //!
@@ -18,6 +19,7 @@ mod irq;
 mod m2;
 mod m3;
 mod m4;
+mod m4c;
 mod mmio;
 mod steps;
 mod vbios;
@@ -160,10 +162,13 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
 
     log::info!("amdgpud: M3 done, starting M4a (DMA engine jobs)");
     let m4 = m4::run(&mut mmio, &mut m2, &mut m3);
-    m3::finish(&mut mmio, m3, m4);
 
-    // M4a ends here: nothing is served yet.
+    log::info!("amdgpud: M4a done, starting M4c (graphics engine)");
+    let m4c = m4c::run(&mut mmio, asic.chip, &mut m2, &mut m3);
+    m4c::finish(&mut mmio, m3, m4c, m4);
+
+    // M4c ends here: nothing is served yet.
     daemon.ready();
-    log::info!("amdgpud: M0+M2+M3+M4a complete, exiting");
+    log::info!("amdgpud: M0+M2+M3+M4a+M4c complete, exiting");
     process::exit(0);
 }

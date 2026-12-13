@@ -1,0 +1,197 @@
+//! Register numbers (dword indices) and fields used by the GFX chip setup
+//! (`golden`, `config`, `tiling`). Values from Linux
+//! include/asic_reg/gca/gfx_6_0_d.h and gfx_6_0_sh_mask.h unless another
+//! header is named; each constant carries its Linux `mm*` name.
+
+// ---- Registers ----
+
+/// mmGRBM_CNTL.
+pub const GRBM_CNTL: u32 = 0x2000;
+/// mmGRBM_GFX_INDEX: selects the SE/SH/instance later accesses go to.
+pub const GRBM_GFX_INDEX: u32 = 0x200B;
+/// mmSRBM_INT_CNTL (oss_1_0_d.h).
+pub const SRBM_INT_CNTL: u32 = 0x03A8;
+/// mmSRBM_INT_ACK (oss_1_0_d.h).
+pub const SRBM_INT_ACK: u32 = 0x03AA;
+/// mmBIF_FB_EN (bif_3_0_d.h).
+pub const BIF_FB_EN: u32 = 0x1524;
+/// mmMC_ARB_RAMCFG (gmc_6_0_d.h): read for the DRAM row size.
+pub const MC_ARB_RAMCFG: u32 = 0x09D8;
+/// mmGB_ADDR_CONFIG.
+pub const GB_ADDR_CONFIG: u32 = 0x263E;
+/// mmDMIF_ADDR_CONFIG (dce_6_0_d.h).
+pub const DMIF_ADDR_CONFIG: u32 = 0x02F5;
+/// mmDMIF_ADDR_CALC (dce_6_0_d.h).
+pub const DMIF_ADDR_CALC: u32 = 0x0300;
+/// mmHDP_ADDR_CONFIG (oss_1_0_d.h).
+pub const HDP_ADDR_CONFIG: u32 = 0x0BD2;
+/// mmDMA_TILING_CONFIG (oss_1_0_d.h), DMA engine 0.
+pub const DMA_TILING_CONFIG: u32 = 0x342E;
+/// DMA0_REGISTER_OFFSET, DMA1_REGISTER_OFFSET (si_enums.h).
+pub const DMA_REGISTER_OFFSETS: [u32; 2] = [0x000, 0x200];
+/// mmGB_TILE_MODE0; GB_TILE_MODE1..31 follow (mmGB_TILE_MODE31 = 0x2663).
+pub const GB_TILE_MODE0: u32 = 0x2644;
+/// mmCC_RB_BACKEND_DISABLE (per SE/SH).
+pub const CC_RB_BACKEND_DISABLE: u32 = 0x263D;
+/// mmGC_USER_RB_BACKEND_DISABLE (per SE/SH).
+pub const GC_USER_RB_BACKEND_DISABLE: u32 = 0x26DF;
+/// mmPA_SC_RASTER_CONFIG (per SE when written with an SE selected).
+pub const PA_SC_RASTER_CONFIG: u32 = 0xA0D4;
+/// mmSPI_STATIC_THREAD_MGMT_3 (per SE/SH).
+pub const SPI_STATIC_THREAD_MGMT_3: u32 = 0x243A;
+/// mmCC_GC_SHADER_ARRAY_CONFIG (per SE/SH).
+pub const CC_GC_SHADER_ARRAY_CONFIG: u32 = 0x226F;
+/// mmGC_USER_SHADER_ARRAY_CONFIG (per SE/SH).
+pub const GC_USER_SHADER_ARRAY_CONFIG: u32 = 0x2270;
+/// mmCP_QUEUE_THRESHOLDS.
+pub const CP_QUEUE_THRESHOLDS: u32 = 0x21D8;
+/// mmCP_MEQ_THRESHOLDS.
+pub const CP_MEQ_THRESHOLDS: u32 = 0x21D9;
+/// mmSX_DEBUG_1.
+pub const SX_DEBUG_1: u32 = 0x2418;
+/// mmSPI_CONFIG_CNTL_1.
+pub const SPI_CONFIG_CNTL_1: u32 = 0x244F;
+/// mmPA_SC_FIFO_SIZE.
+pub const PA_SC_FIFO_SIZE: u32 = 0x22F3;
+/// mmVGT_NUM_INSTANCES.
+pub const VGT_NUM_INSTANCES: u32 = 0x225D;
+/// mmCP_PERFMON_CNTL.
+pub const CP_PERFMON_CNTL: u32 = 0x21FF;
+/// mmSQ_CONFIG.
+pub const SQ_CONFIG: u32 = 0x2300;
+/// mmPA_SC_FORCE_EOV_MAX_CNTS.
+pub const PA_SC_FORCE_EOV_MAX_CNTS: u32 = 0x22C9;
+/// mmVGT_CACHE_INVALIDATION.
+pub const VGT_CACHE_INVALIDATION: u32 = 0x2231;
+/// mmVGT_GS_VERTEX_REUSE.
+pub const VGT_GS_VERTEX_REUSE: u32 = 0x2235;
+/// mmPA_SC_LINE_STIPPLE_STATE.
+pub const PA_SC_LINE_STIPPLE_STATE: u32 = 0x22C4;
+/// mmCB_PERFCOUNTER{0..3}_SELECT{0,1}, in the order Linux writes them.
+pub const CB_PERFCOUNTER_SELECTS: [u32; 8] = [
+    0x2688, 0x2689, 0x268A, 0x268B, 0x268C, 0x268D, 0x268E, 0x268F,
+];
+/// mmHDP_HOST_PATH_CNTL (oss_1_0_d.h).
+pub const HDP_HOST_PATH_CNTL: u32 = 0x0B00;
+/// mmPA_CL_ENHANCE.
+pub const PA_CL_ENHANCE: u32 = 0x2285;
+
+// ---- Fields ----
+
+/// GRBM_CNTL__READ_TIMEOUT__SHIFT.
+pub const GRBM_CNTL_READ_TIMEOUT_SHIFT: u32 = 0;
+/// BIF_FB_EN__FB_READ_EN_MASK | BIF_FB_EN__FB_WRITE_EN_MASK (bif_3_0_sh_mask.h).
+pub const BIF_FB_EN_READ_WRITE: u32 = 0x1 | 0x2;
+/// MC_ARB_RAMCFG__NOOFCOLS_MASK (gmc_6_0_sh_mask.h).
+pub const MC_ARB_RAMCFG_NOOFCOLS_MASK: u32 = 0x0000_00c0;
+/// MC_ARB_RAMCFG__NOOFCOLS__SHIFT (gmc_6_0_sh_mask.h).
+pub const MC_ARB_RAMCFG_NOOFCOLS_SHIFT: u32 = 6;
+/// GB_ADDR_CONFIG__ROW_SIZE_MASK.
+pub const GB_ADDR_CONFIG_ROW_SIZE_MASK: u32 = 0x3000_0000;
+/// GB_ADDR_CONFIG__ROW_SIZE__SHIFT.
+pub const GB_ADDR_CONFIG_ROW_SIZE_SHIFT: u32 = 28;
+/// GB_ADDR_CONFIG__NUM_SHADER_ENGINES_MASK.
+pub const GB_ADDR_CONFIG_NUM_SHADER_ENGINES_MASK: u32 = 0x0000_3000;
+/// GB_ADDR_CONFIG__NUM_SHADER_ENGINES__SHIFT.
+pub const GB_ADDR_CONFIG_NUM_SHADER_ENGINES_SHIFT: u32 = 12;
+/// GRBM_GFX_INDEX__INSTANCE_INDEX_MASK (shift 0).
+pub const GRBM_GFX_INDEX_INSTANCE_INDEX_MASK: u32 = 0x0000_00ff;
+/// GRBM_GFX_INDEX__SH_INDEX__SHIFT.
+pub const GRBM_GFX_INDEX_SH_INDEX_SHIFT: u32 = 8;
+/// GRBM_GFX_INDEX__SE_INDEX__SHIFT.
+pub const GRBM_GFX_INDEX_SE_INDEX_SHIFT: u32 = 16;
+/// GRBM_GFX_INDEX__SH_BROADCAST_WRITES_MASK.
+pub const GRBM_GFX_INDEX_SH_BROADCAST_WRITES: u32 = 0x2000_0000;
+/// GRBM_GFX_INDEX__INSTANCE_BROADCAST_WRITES_MASK.
+pub const GRBM_GFX_INDEX_INSTANCE_BROADCAST_WRITES: u32 = 0x4000_0000;
+/// GRBM_GFX_INDEX__SE_BROADCAST_WRITES_MASK.
+pub const GRBM_GFX_INDEX_SE_BROADCAST_WRITES: u32 = 0x8000_0000;
+/// GC_USER_RB_BACKEND_DISABLE__BACKEND_DISABLE_MASK.
+pub const BACKEND_DISABLE_MASK: u32 = 0x00ff_0000;
+/// GC_USER_RB_BACKEND_DISABLE__BACKEND_DISABLE__SHIFT.
+pub const BACKEND_DISABLE_SHIFT: u32 = 16;
+/// CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_CUS_MASK.
+pub const INACTIVE_CUS_MASK: u32 = 0xffff_0000;
+/// CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_CUS__SHIFT.
+pub const INACTIVE_CUS_SHIFT: u32 = 16;
+/// PA_SC_RASTER_CONFIG__RB_MAP_PKR0__SHIFT (mask 0x3).
+pub const RASTER_RB_MAP_PKR0_SHIFT: u32 = 0;
+/// PA_SC_RASTER_CONFIG__RB_MAP_PKR1__SHIFT (mask 0xc).
+pub const RASTER_RB_MAP_PKR1_SHIFT: u32 = 2;
+/// PA_SC_RASTER_CONFIG__RB_XSEL2__SHIFT.
+pub const RASTER_RB_XSEL2_SHIFT: u32 = 4;
+/// PA_SC_RASTER_CONFIG__RB_XSEL__SHIFT.
+pub const RASTER_RB_XSEL_SHIFT: u32 = 6;
+/// PA_SC_RASTER_CONFIG__PKR_MAP__SHIFT (mask 0x300).
+pub const RASTER_PKR_MAP_SHIFT: u32 = 8;
+/// PA_SC_RASTER_CONFIG__PKR_YSEL__SHIFT.
+pub const RASTER_PKR_YSEL_SHIFT: u32 = 12;
+/// PA_SC_RASTER_CONFIG__SE_MAP__SHIFT (mask 0x0300_0000).
+pub const RASTER_SE_MAP_SHIFT: u32 = 24;
+/// PA_SC_RASTER_CONFIG__SE_XSEL__SHIFT.
+pub const RASTER_SE_XSEL_SHIFT: u32 = 26;
+/// PA_SC_RASTER_CONFIG__SE_YSEL__SHIFT.
+pub const RASTER_SE_YSEL_SHIFT: u32 = 28;
+/// Width mask of the 2-bit map fields (RB_MAP_PKR0/1, PKR_MAP, SE_MAP).
+pub const RASTER_MAP_FIELD_MASK: u32 = 0x3;
+/// RASTER_CONFIG_{SE,PKR,RB}_MAP_0 (gfx_7_2_enum.h).
+pub const RASTER_CONFIG_MAP_0: u32 = 0;
+/// RASTER_CONFIG_{SE,PKR,RB}_MAP_3 (gfx_7_2_enum.h).
+pub const RASTER_CONFIG_MAP_3: u32 = 3;
+/// CP_QUEUE_THRESHOLDS__ROQ_IB1_START__SHIFT.
+pub const ROQ_IB1_START_SHIFT: u32 = 0;
+/// CP_QUEUE_THRESHOLDS__ROQ_IB2_START__SHIFT.
+pub const ROQ_IB2_START_SHIFT: u32 = 8;
+/// CP_MEQ_THRESHOLDS__MEQ1_START__SHIFT.
+pub const MEQ1_START_SHIFT: u32 = 0;
+/// CP_MEQ_THRESHOLDS__MEQ2_START__SHIFT.
+pub const MEQ2_START_SHIFT: u32 = 8;
+/// SPI_CONFIG_CNTL_1__VTX_DONE_DELAY__SHIFT.
+pub const VTX_DONE_DELAY_SHIFT: u32 = 0;
+/// PA_SC_FIFO_SIZE__SC_FRONTEND_PRIM_FIFO_SIZE__SHIFT.
+pub const SC_FRONTEND_PRIM_FIFO_SIZE_SHIFT: u32 = 0;
+/// PA_SC_FIFO_SIZE__SC_BACKEND_PRIM_FIFO_SIZE__SHIFT.
+pub const SC_BACKEND_PRIM_FIFO_SIZE_SHIFT: u32 = 6;
+/// PA_SC_FIFO_SIZE__SC_HIZ_TILE_FIFO_SIZE__SHIFT.
+pub const SC_HIZ_TILE_FIFO_SIZE_SHIFT: u32 = 15;
+/// PA_SC_FIFO_SIZE__SC_EARLYZ_TILE_FIFO_SIZE__SHIFT.
+pub const SC_EARLYZ_TILE_FIFO_SIZE_SHIFT: u32 = 23;
+/// PA_SC_FORCE_EOV_MAX_CNTS__FORCE_EOV_MAX_CLK_CNT__SHIFT.
+pub const FORCE_EOV_MAX_CLK_CNT_SHIFT: u32 = 0;
+/// PA_SC_FORCE_EOV_MAX_CNTS__FORCE_EOV_MAX_REZ_CNT__SHIFT.
+pub const FORCE_EOV_MAX_REZ_CNT_SHIFT: u32 = 16;
+/// VGT_CACHE_INVALIDATION__CACHE_INVALIDATION__SHIFT.
+pub const CACHE_INVALIDATION_SHIFT: u32 = 0;
+/// VGT_CACHE_INVALIDATION__AUTO_INVLD_EN__SHIFT.
+pub const AUTO_INVLD_EN_SHIFT: u32 = 6;
+/// VC_AND_TC (gfx_7_2_enum.h).
+pub const VC_AND_TC: u32 = 2;
+/// ES_AND_GS_AUTO (si_enums.h).
+pub const ES_AND_GS_AUTO: u32 = 3;
+/// PA_CL_ENHANCE__CLIP_VTX_REORDER_ENA_MASK.
+pub const CLIP_VTX_REORDER_ENA: u32 = 0x1;
+/// PA_CL_ENHANCE__NUM_CLIP_SEQ__SHIFT.
+pub const NUM_CLIP_SEQ_SHIFT: u32 = 1;
+/// TAHITI_GB_ADDR_CONFIG_GOLDEN (si_enums.h; same value in sid.h).
+pub const TAHITI_GB_ADDR_CONFIG_GOLDEN: u32 = 0x1201_1003;
+
+/// mmMC_SEQ_MISC0 (gmc_6_0_d.h; sid.h MC_SEQ_MISC0): bits 31:28 give the
+/// memory type, read for `gfx_v6_0_lbpw_supported`.
+pub const MC_SEQ_MISC0: u32 = 0x0A80;
+
+/// Status registers the daemon logs when the gfx engine misbehaves
+/// (gfx_6_0_d.h), as (mm name, register).
+pub const GFX_STATUS_REGS: [(&str, u32); 6] = [
+    ("GRBM_STATUS", 0x2004),
+    ("GRBM_STATUS2", 0x2002),
+    ("CP_STAT", 0x21A0),
+    ("CP_STALLED_STAT1", 0x219D),
+    ("CP_STALLED_STAT2", 0x219E),
+    ("CP_BUSY_STAT", 0x219F),
+];
+
+/// mmGRBM_STATUS (gfx_6_0_d.h).
+pub const GRBM_STATUS: u32 = 0x2004;
+/// GRBM_STATUS__CP_BUSY_MASK (gfx_6_0_sh_mask.h): the CP is fetching or
+/// executing.
+pub const GRBM_STATUS_CP_BUSY: u32 = 0x2000_0000;

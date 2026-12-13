@@ -24,7 +24,7 @@ pub fn step<T>(milestone: &str, name: &str, f: impl FnOnce() -> StepResult<T>) -
     }
 }
 
-fn describe(t: &PollTimeout) -> String {
+pub(crate) fn describe(t: &PollTimeout) -> String {
     format!(
         "reg {:#06x} & {:#010x} != {:#010x} after {} us (last {:#010x})",
         t.poll.reg, t.poll.mask, t.poll.value, t.poll.timeout_us, t.last

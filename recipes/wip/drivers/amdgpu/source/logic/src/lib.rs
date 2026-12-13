@@ -15,6 +15,7 @@ pub mod display;
 mod error;
 pub mod fence;
 pub mod gem;
+pub mod gfx;
 pub mod gmc;
 pub mod ih;
 pub mod mem;

@@ -193,7 +193,7 @@ fn stop_failed(milestone: &str, name: &str, dma: StepResult<()>, ih: StepResult<
 }
 
 /// Keep the process, and so its DMA memory, alive for good.
-fn park(why: &str) -> ! {
+pub(crate) fn park(why: &str) -> ! {
     log::error!(
         "amdgpud: parked ({why}): the GPU may still write to its rings, so their memory stays allocated"
     );

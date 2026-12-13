@@ -90,12 +90,21 @@ impl Irq {
     }
 
     /// Acknowledge an interrupt to the kernel (EOI / unmask).
+    ///
+    /// The kernel takes 0 bytes for a token a newer interrupt has
+    /// superseded: that newer one is already queued (the reader thread
+    /// reads it after its event) and is acknowledged when it is handled, so
+    /// this is not an error. Seen on hardware when the RLC's GUI idle
+    /// interrupt fired several times before one was handled.
     pub fn ack(&self, token: Token) -> Result<(), String> {
         let mut handle: &File = self.vector.irq_handle();
-        // The kernel writes 0 bytes for a stale token: nothing acknowledged
         match handle.write(&token) {
             Ok(8) => Ok(()),
-            Ok(n) => Err(format!("IRQ ack took {n} bytes (stale interrupt count)")),
+            Ok(0) => {
+                log::debug!("amdgpud: IRQ token {token:?} superseded by a newer interrupt");
+                Ok(())
+            }
+            Ok(n) => Err(format!("IRQ ack took {n} bytes")),
             Err(e) => Err(format!("IRQ ack: {e}")),
         }
     }

@@ -471,6 +471,44 @@ ucode/start (`gfx_v6_0_rlc_resume`), CP halt + PFP/CE/ME ucode load
 from `clearstate_si.h`), then ring test (SET_CONFIG_REG to SCRATCH_REG0),
 IB test, and an EOP fence (src 181) through the IH. Compute rings later.
 
+Host side (`logic/src/gfx/`, 76 tests): `golden` (32 + 6 + 94 Pitcairn
+rows, applied as SI does: `(old & ~and) | or`, unmasked), `config`
+(constants_init head/tail, GB_ADDR_CONFIG from MC_ARB_RAMCFG, setup_rb with
+harvesting, setup_spi with Linux's cumulative-shift quirk, GRBM_GFX_INDEX),
+`tiling` (32 modes, tile split from the DRAM row size), `pm4` (PACKET3,
+SET_CONFIG/CONTEXT_REG, IB, EVENT_WRITE_EOP fence, the IB-test frame),
+`rlc` (stop/reset/resume, ucode upload, LBPW off unless DDR3, init_pg
+bases), `clearstate` (SI clear state, the CSB and the cp_gfx_start
+preamble), `cp` (halt, PFP/CE/ME upload, ring 0 setup, WPTR, EOP and GUI
+idle interrupt enables). Not ported: compute rings, clock gating (Linux
+applies it in late_init), power gating (Pitcairn has none), big-endian bits.
+
+Daemon (`amdgpud/src/m4c.rs`, `m4c/ring.rs`), GART pages 27..=33 (16 KiB
+ring, IB, RLC save/restore and clear-state blocks), writeback dwords 256
+(CP rptr) and 320 (gfx fence). Steps: gfx-firmware, gfx-map, gfx-golden,
+gfx-constants, rlc-resume, cp-load, cp-start (ring 0, ME_INITIALIZE, unhalt,
+the 906-dword preamble read by the CP), ring-test, ib-test (IB writes
+SCRATCH_REG0, fence + EOP IV + MSI), gfx-fences (3 fences, 3 IVs), vm-check;
+gfx-halt (CP halted, RLC stopped) before M3's teardown. Any failure halts
+the CP and RLC first, and parks if they will not halt. Golden registers go
+after the GMC is up, not before as in Linux; the GUI idle interrupt stays
+off so the tests see only their own interrupts. The halt waits for GRBM_STATUS.CP_BUSY
+to clear (CP_ME_CNTL only echoes the write). Review risks accepted for the
+first run: compute rings RB1/RB2 are left unprogrammed (harmless after the
+reset the VFIO run gives), and golden rows touching MC/HDP/DMA clock gating
+and light sleep change under live GART/IH/DMA traffic (none touch VM context
+0 translation).
+
+M4c on hardware (FirePro D300 by VFIO, 2026-12-13), second run: every step
+ok. 8 RBs and 5 CUs in each of the 4 SE/SH; RLC running; the CP read
+ME_INITIALIZE and the 906-dword preamble in 3-6 ms; ring test 0xdeadbeef in
+7 us; IB test 0xdeadbeef with fence and EOP interrupt; 3 fences, 3 EOP IVs;
+no VM fault; the halt saw CP_BUSY clear. The first run failed in the daemon,
+not the GPU: the RLC's GUI idle interrupt queued 8 MSIs, and the kernel
+answers an ack of a superseded token with 0 bytes, which `irq.rs` took as an
+error; it is now logged and ignored. RLC_STAT stays 0x7 (RLC busy), so the
+GUI-idle wait in rlc_stop times out with a warning; Linux also only warns.
+
 ### M5 amdgpu uAPI for libdrm_amdgpu, radeonsi, then RADV
 - Linux: `amdgpu_kms.c` (`amdgpu_info_ioctl`, `amdgpu_driver_open_kms`),
   `amdgpu_cs.c` (`amdgpu_cs_parser_init`, chunk parsing, IB scheduling,
