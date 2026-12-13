@@ -19,6 +19,7 @@ ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/poll-test" "${COOKBOOK_SOURCE}/pol
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-test" "${COOKBOOK_SOURCE}/spawn-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-test2" "${COOKBOOK_SOURCE}/spawn-test2.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/fork-race-test" "${COOKBOOK_SOURCE}/fork-race-test.c" -lpthread
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/park-test" "${COOKBOOK_SOURCE}/park-test.c" -lpthread
 # Desktop notification test client (libdbus)
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/notify-send" "${COOKBOOK_SOURCE}/notify-send.c" \\
     ${CPPFLAGS} -I"${COOKBOOK_SYSROOT}/include/dbus-1.0" -I"${COOKBOOK_SYSROOT}/lib/dbus-1.0/include" ${LDFLAGS} -ldbus-1

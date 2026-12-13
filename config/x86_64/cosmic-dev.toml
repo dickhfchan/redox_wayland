@@ -288,6 +288,12 @@ say "BEGIN phase $phase"
 case "$phase" in
 pre)
     say "display schemes: $(ls /scheme | tr '\n' ' ')"
+    # Thread park/unpark as Rust's std does it (pthread mutex + condvar);
+    # a lost wakeup here hung xhcid at boot
+    run park-test 60 park-test 4 100000
+    run park-test-timed 60 park-test 4 50000 timed
+    # The waiter's CPU idles between unparks, as xhcid's did between transfers
+    run park-test-idle 60 park-test idle 500 3
     # virtio-gpud's virgl ioctls without Mesa: clear on the host GPU, read back
     run virgl-test 30 virgl-test
     # GL ES through Mesa (virtio_gpu_dri) on GBM, and on the first EGLDevice
