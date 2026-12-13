@@ -262,3 +262,14 @@ pub fn irq_init_writes(ring: &IhRing, init: &IhInit) -> Result<Vec<RegWrite>, Ih
         w(regs::IH_RB_CNTL, rb_cntl | IH_RB_ENABLE),
     ])
 }
+
+/// `si_ih_disable_interrupts`, given IH_RB_CNTL and IH_CNTL as read: stop
+/// the ring and interrupts, then reset both pointers.
+pub fn disable_writes(ih_rb_cntl: u32, ih_cntl: u32) -> [RegWrite; 4] {
+    [
+        RegWrite::new(regs::IH_RB_CNTL, ih_rb_cntl & !IH_RB_ENABLE),
+        RegWrite::new(regs::IH_CNTL, ih_cntl & !ENABLE_INTR),
+        RegWrite::new(regs::IH_RB_RPTR, 0),
+        RegWrite::new(regs::IH_RB_WPTR, 0),
+    ]
+}

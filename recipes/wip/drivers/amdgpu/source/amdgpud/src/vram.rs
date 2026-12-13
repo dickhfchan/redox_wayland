@@ -74,7 +74,7 @@ impl Vram {
 
 /// Drain write-combining buffers before reading back or handing memory to
 /// the GPU (`mfence` on x86).
-fn wc_flush() {
+pub fn wc_flush() {
     fence(Ordering::SeqCst);
 }
 

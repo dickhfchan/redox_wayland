@@ -15,6 +15,7 @@ dependencies = [
  "daemon",
  "log",
  "pcid",
+ "redox_event",
 ]
 
 [[package]]
@@ -335,6 +336,16 @@ source = "git+https://gitlab.redox-os.org/redox-os/redox-scheme.git#3514d5696fb8
 dependencies = [
  "libredox",
  "redox_syscall",
+]
+
+[[package]]
+name = "redox_event"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19d5e82d50f9c0baa461ece6d4e4cb87efe7b666a9a5c9461fafcae46429e21e"
+dependencies = [
+ "bitflags",
+ "libredox",
 ]
 
 [[package]]

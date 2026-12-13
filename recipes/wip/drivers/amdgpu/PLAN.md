@@ -5,10 +5,13 @@ interpreter, FirmwareInfo/ASIC_Init, SI POST detection; `amdgpud` M0 skeleton).
 M2/M3 host-testable logic done (VRAM/GTT allocator, GMC v6 layout and
 register lists, SI PTE/PDE + page-table builder, IH ring, fences, GEM_CREATE
 validation, MC firmware header + microcode upload, register-step executor,
-VRAM test plan). `amdgpud` now runs M0 then the M2 memory-controller
-bring-up (section 5, "M2 bring-up in amdgpud") and exits; not run on
-hardware yet. M3 hardware steps open. The recipe fetches the MC firmware;
-nothing is cooked yet.
+VRAM test plan). M1 display logic is host-tested. On hardware (VFIO,
+2026-12-13): M0 and M2 pass (VBIOS from VFCT, ASIC_Init, MC microcode,
+VRAM test, GART). M3 on hardware: run 1 (HPD test interrupt) brought up MSI, the IH ring
+through the GART and its registers, but HPD pin 0 never fired (no connector
+on the Mac Pro's second D300). Run 2 (DMA fence + TRAP) passes: fence
+written, IV src 224, MSI delivered, three fences in one submission, clean
+stop. M3 is done on hardware.
 
 ## 1. Goal and fixed decisions
 
@@ -374,10 +377,48 @@ M3 host-testable part (done, `logic/src/{ih,fence.rs}`):
   the overflow bit) and a fence invariant test; soak in release: 200k
   iterations, 35M entries decoded, no panic.
 
-Still needing hardware for M3: MSI through pcid and `/scheme/irq`, the
-writeback page, that wptr writeback arrives with bit 0 as RB_OVERFLOW, the
-IH_CNTL credit values, which src_data the DMA trap carries, and the
-RPTR_REARM behaviour with MSI.
+M3 bring-up in amdgpud (`amdgpud/src/{m3.rs,m3/dma.rs,m3/hpd.rs,irq.rs}`,
+after M2; pure parts in `logic/src/{gmc/gart.rs,sdma/,ih/selftest.rs}` and
+`ih::disable_writes`). The test interrupt comes from DMA engine 0: the SI
+async DMA engine needs no firmware, so its ring works before M4, and a
+FENCE + TRAP tests the fence path too. Run 1 (2026-12-13) used HPD pin 0
+instead and got nothing: INT_STATUS and DISP_INTERRUPT_STATUS stayed 0
+with either polarity on a pin that reads "not connected" (this D300 drives
+no display). The pin is now only probed, not required.
+
+| Step | What | Linux |
+| --- | --- | --- |
+| `irq-vector` | MSI (else INTx) from pcid; a thread waits on an event queue for the IRQ handle (a read of `/scheme/irq` does not block: 0 bytes = nothing pending) and passes each interrupt on | amdgpu_irq_init (pci_enable_msi) |
+| `gart-map` | 64 KiB IH ring, a writeback page and a 4 KiB DMA ring in DMA memory (WB-cached, physically contiguous) at GART pages 0..16 / 16 / 17 with VALID, SYSTEM, SNOOPED, R, W; entries written and read back through BAR0, HDP flush, VMID 0 TLB flush | si_ih_sw_init, amdgpu_ring_init (rings in GTT), amdgpu_gart_map |
+| `ih-enable` | `irq_init_writes` (RPTR_REARM with MSI), read back IH_RB_CNTL/IH_CNTL enabled | si_ih_irq_init |
+| `ih-quiet` | listen 100 ms before triggering anything; log interrupts and IVs (run 1: 1 interrupt, 0 IVs) | (diagnostic) |
+| `dma-start` | `si_dma_start` on engine 0 with TRAP_ENABLE; rptr writeback in the writeback page; read back RB_CNTL enabled, TRAP_ENABLE, RB_BASE | si_dma_start, si_dma_set_trap_irq_state |
+| `dma-write` | one WRITE packet of 0xDEADBEEF to the writeback page, poll 500 ms: proves the engine fetches its ring through the GART before a trap is blamed | si_dma_ring_test_ring |
+| `dma-trap` | ack stale interrupts; FENCE (seq 0xA3D00001) + TRAP, NOP-padded to 16 dwords; need the fence value, an IV src 224 and a delivered interrupt; `FenceRing::process` | si_dma_ring_emit_fence, si_dma_process_trap_irq, amdgpu_fence_process |
+| `ih-ack` | EOI; no further trap IV for 200 ms | amdgpu_irq_dispatch |
+| `dma-fences` | three FENCE + TRAP in one submission: 3 trap IVs, at least one interrupt, the last seq, engine idle | amdgpu_fence_process |
+| `hpd-probe` | not pass/fail: fire HPD pin 0 with each polarity, log the result, restore the pin | dce_v6_0_hpd_irq |
+| `dma-stop`, `ih-disable` | stop the engine (until DMA_IDLE) and the IH (until RB_ENABLE clears) before the memory is freed | si_dma_stop, si_ih_hw_fini |
+
+Run 2 on hardware (2026-12-13, VFIO): all steps ok. Findings:
+- The trap IV's src_data is the ring dword just past the TRAP packet
+  (0x15 for a TRAP at dword 0x14; 0x25, 0x2a, 0x2f for three in a row).
+- Three traps in one submission gave three IVs but one MSI (RPTR_REARM
+  coalesces), so the handler must drain the whole ring per interrupt.
+- The first WRITE landed after 6.2 ms and the trap's MSI arrived after
+  12.2 ms: probably the daemon's poll/sleep and Redox scheduling, not the
+  GPU; measure before relying on latency.
+- `ih-quiet` again saw 1 interrupt and 0 IVs right after the IH was enabled.
+- HPD pin 0 stayed silent with both polarities, as in run 1.
+
+Then `amdgpud: M0+M2+M3 complete, exiting`. A failed step stops the DMA
+engine and the IH first; if either will not stop, or a panic happens, the
+daemon logs an error and parks instead of exiting, so the GPU never writes
+into freed memory. Still open after this: unmapping the GART entries after
+M3 (they keep pointing at freed pages until a later milestone remaps
+them), an IH quiescence check beyond RB_ENABLE, the IH_CNTL credit values
+under load, overflow on hardware, and RPTR_REARM with more than one
+interrupt in flight.
 
 ### M4 Firmware, GFX + DMA rings, IB submission
 - Linux: `amdgpu_ucode.c` (`amdgpu_ucode_validate`, header v1), `gfx_v6_0.c`

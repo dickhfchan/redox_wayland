@@ -2,9 +2,12 @@
 //! IH ring's pointer handling.
 mod iv;
 mod ring;
+pub mod selftest;
 
 pub use iv::{classify, decode_iv, src, CrtcEvent, EopRing, IrqSource, IvEntry, IV_ENTRY_BYTES};
-pub use ring::{irq_init_writes, regs, IhInit, IhRing, WptrRead, MAX_RING_BYTES, MIN_RING_BYTES};
+pub use ring::{
+    disable_writes, irq_init_writes, regs, IhInit, IhRing, WptrRead, MAX_RING_BYTES, MIN_RING_BYTES,
+};
 
 /// AMDGPU_IH_MAX_NUM_IVS: entries handled per pass before re-reading wptr.
 pub const MAX_IVS_PER_PASS: usize = 32;

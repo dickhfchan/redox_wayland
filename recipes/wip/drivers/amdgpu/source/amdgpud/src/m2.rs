@@ -4,8 +4,6 @@
 //! `amdgpud: M2 step <name>: ok` or `... FAILED: <reason>` (ERROR level,
 //! then exit). The sequences and checks come from amdgpu-logic; this file
 //! only reads registers, runs steps and reports.
-use std::process;
-
 use amdgpu_logic::gmc::hw_init::{
     hdp_flush_steps, mc_idle_poll, mc_program_steps, readback_checks, D1VGA_CONTROL,
     FAULT_ADDR_REGS, FAULT_STATUS_REGS, HDP_NONSURFACE_BASE, VIEWPORT_SIZE,
@@ -20,7 +18,7 @@ use amdgpu_logic::mem::vram_test::probe_pages;
 use amdgpu_logic::mem::PAGE_SHIFT;
 use amdgpu_logic::pci_ids::Chip;
 use amdgpu_logic::si;
-use amdgpu_logic::step::{run_steps, OnTimeout, PollTimeout, RegStep};
+use amdgpu_logic::step::{OnTimeout, RegStep};
 use amdgpu_logic::ucode::McFirmware;
 use amdgpu_logic::RegWrite;
 use common::dma::Dma;
@@ -28,6 +26,7 @@ use pcid_interface::PciFunctionHandle;
 
 use crate::firmware;
 use crate::mmio::Mmio;
+use crate::steps::{self, StepResult};
 use crate::vram::{self, Vram};
 
 /// Pages the VRAM test probes across BAR0 (one per 4 MiB of 256 MiB).
@@ -35,51 +34,28 @@ const VRAM_PROBES: u64 = 64;
 /// PCI config offset of the subsystem vendor ID.
 const PCI_SUBSYSTEM_VENDOR: u16 = 0x2C;
 
-type StepResult<T> = Result<T, String>;
-
-/// Run one named step: log `ok`, or log `FAILED` at ERROR level and exit.
 fn step<T>(name: &str, f: impl FnOnce() -> StepResult<T>) -> T {
-    match f() {
-        Ok(v) => {
-            log::info!("amdgpud: M2 step {name}: ok");
-            v
-        }
-        Err(reason) => {
-            log::error!("amdgpud: M2 step {name}: FAILED: {reason}");
-            log::error!("amdgpud: M2 stopped at {name}; remaining steps skipped");
-            process::exit(1);
-        }
-    }
+    steps::step("M2", name, f)
 }
 
-fn describe(t: &PollTimeout) -> String {
-    format!(
-        "reg {:#06x} & {:#010x} != {:#010x} after {} us (last {:#010x})",
-        t.poll.reg, t.poll.mask, t.poll.value, t.poll.timeout_us, t.last
-    )
+fn run_logged(mmio: &mut Mmio, name: &str, list: &[RegStep]) -> StepResult<()> {
+    steps::run_logged(mmio, &format!("M2 {name}"), list)
 }
 
-/// Run register steps; timed-out warning polls are logged, a failing poll
-/// becomes the step's error.
-fn run_logged(mmio: &mut Mmio, name: &str, steps: &[RegStep]) -> StepResult<()> {
-    let warnings = run_steps(mmio, steps).map_err(|t| format!("timeout: {}", describe(&t)))?;
-    for t in &warnings {
-        log::warn!(
-            "amdgpud: M2 {name}: step {} timed out: {}",
-            t.index,
-            describe(t)
-        );
-    }
-    Ok(())
+/// What M2 leaves for later milestones.
+pub struct M2 {
+    /// Layout, VM geometry and the VRAM allocator.
+    pub setup: McSetup,
+    /// The GART dummy page: allocated while the GART points at it.
+    pub dummy: Dma<[u8; 4096]>,
+    /// BAR0.
+    pub bar0: Vram,
+    /// The GART table in VRAM.
+    pub gart: GartTable,
 }
 
-/// Bring up the memory controller. Returns the setup and the dummy page,
-/// which must stay allocated while the GART points at it.
-pub fn run(
-    mmio: &mut Mmio,
-    pcid: &mut PciFunctionHandle,
-    chip: Chip,
-) -> (McSetup, Dma<[u8; 4096]>) {
+/// Bring up the memory controller.
+pub fn run(mmio: &mut Mmio, pcid: &mut PciFunctionHandle, chip: Chip) -> M2 {
     let mut setup = step("mc-setup", || mc_setup_step(mmio, pcid, chip));
     let fw = step("mc-firmware", || firmware_step(mmio, chip));
     step("mc-program", || program_step(mmio, &setup, chip));
@@ -101,7 +77,12 @@ pub fn run(
         (usage.total_pages << PAGE_SHIFT) >> 20,
         (usage.reserved_pages << PAGE_SHIFT) >> 10,
     );
-    (setup, dummy)
+    M2 {
+        setup,
+        dummy,
+        bar0,
+        gart: table,
+    }
 }
 
 /// `gmc_v6_0_mc_init` + VRAM reservations + scratch page.

@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 amdgpu-logic = { path = "../logic" }
 log = "0.4"
+# The event queue the IRQ thread waits on (base pins 0.5)
+redox_event = "=0.5.0"
 
 # Redox driver crates, pinned to the base revision this build uses
 # (recipes/core/base/recipe.toml)
