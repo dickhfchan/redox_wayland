@@ -430,6 +430,47 @@ interrupt in flight.
   PM4 type-3 and SI DMA packet encoders, golden-register tables (H). Ring
   test (`SCRATCH_REG0` write) and IB test (V).
 
+Split into three hardware runs, cheapest first:
+
+**M4a DMA engine jobs (no firmware).** Runs on what M3 leaves running
+(`m3::run` returns the IH, DMA engine 0, fences and their memory;
+`m3::finish` stops them after M4). Pure parts in `logic/src/sdma/ib.rs`,
+`gmc::setup::alloc_visible`, `gmc::hw_init::hdp_invalidate_steps`; daemon
+in `amdgpud/src/m4.rs`.
+
+| Step | What | Linux |
+| --- | --- | --- |
+| `dma-map` | an IB page (GART page 18), two 16 KiB system buffers (19..=22, 23..=26) and 64 KiB of CPU-visible VRAM | amdgpu_ib_get, amdgpu_bo_create |
+| `dma-ib` | an IB with one WRITE to the writeback page, then fence + TRAP on the ring (5 NOPs so the IB packet ends on an 8-dword boundary) | si_dma_ring_emit_ib, si_dma_ring_test_ib |
+| `dma-fill` | clear the VRAM buffer through BAR0, HDP flush, CONSTANT_FILL by IB, HDP invalidate, check every dword through BAR0 | si_dma_emit_fill_buffer, si_flush_hdp, si_invalidate_hdp |
+| `dma-copy` | byte COPY system -> VRAM (checked through BAR0), then VRAM -> system (checked in memory) | si_dma_emit_copy_buffer |
+| `vm-check` | no VM protection fault from the engine's accesses | gmc_v6_0_process_interrupt |
+
+Then `amdgpud: M0+M2+M3+M4a complete, exiting`.
+
+Hardware run (2026-12-13, VFIO): all steps ok. The IB wrote its value;
+64 KiB of VRAM filled with 0 bad dwords; 16 KiB system -> VRAM -> system
+with 0 bad dwords both ways; no VM fault. The VRAM -> system copy reported
+126 us while the other jobs took 3-6 ms, so the millisecond latencies seen
+since M3 come from the daemon's wakeup after the interrupt, not the GPU.
+This also closes M2's open item of a DMA copy through the GART.
+
+**M4b GFX firmware (host only, done).** Add `pitcairn_{pfp,me,ce,rlc}.bin` to the
+recipe (same pinned linux-firmware commit, SHA-256 checked; `me` and `ce`
+are symlinks to the hainan files there). Parse `gfx_firmware_header_v1_0`
+(ucode_feature_version, jt_offset, jt_size) and `rlc_firmware_header_v1_0`
+in `ucode.rs` with the MC parser's strictness, with tests on the real
+blobs' headers and on corrupted ones.
+
+**M4c GFX engine.** In Linux order (`gfx_v6_0_hw_init`): golden registers
+(`si_init_golden_registers`, Pitcairn tables), `gfx_v6_0_constants_init`
+(GB_ADDR_CONFIG, tiling mode table, raster config), RLC stop/reset/load
+ucode/start (`gfx_v6_0_rlc_resume`), CP halt + PFP/CE/ME ucode load
+(`gfx_v6_0_cp_gfx_load_microcode`), CP ring 0 in GTT
+(`gfx_v6_0_cp_gfx_resume`, `gfx_v6_0_cp_gfx_start` with the clear state
+from `clearstate_si.h`), then ring test (SET_CONFIG_REG to SCRATCH_REG0),
+IB test, and an EOP fence (src 181) through the IH. Compute rings later.
+
 ### M5 amdgpu uAPI for libdrm_amdgpu, radeonsi, then RADV
 - Linux: `amdgpu_kms.c` (`amdgpu_info_ioctl`, `amdgpu_driver_open_kms`),
   `amdgpu_cs.c` (`amdgpu_cs_parser_init`, chunk parsing, IB scheduling,

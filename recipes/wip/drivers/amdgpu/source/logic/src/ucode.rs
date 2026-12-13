@@ -22,7 +22,8 @@
 //! amdgpu firmware headers.
 //!
 //! Layouts from Linux amdgpu_ucode.h (MIT, notice above):
-//! `struct common_firmware_header` and `struct mc_firmware_header_v1_0`;
+//! `struct common_firmware_header`, `struct mc_firmware_header_v1_0`,
+//! `struct gfx_firmware_header_v1_0` and `struct rlc_firmware_header_v1_0`;
 //! the size check is `amdgpu_ucode_validate`. Stricter than Linux, which
 //! trusts the offsets and sizes: every array must lie inside the image,
 //! after the header, in whole dwords (MC io_debug: whole index/data pairs),
@@ -37,6 +38,10 @@ use crate::ParseError;
 pub const COMMON_HEADER_BYTES: usize = 32;
 /// Bytes of `struct mc_firmware_header_v1_0`.
 pub const MC_HEADER_V1_0_BYTES: usize = 40;
+/// Bytes of `struct gfx_firmware_header_v1_0` (PFP, ME, CE).
+pub const GFX_HEADER_V1_0_BYTES: usize = 44;
+/// Bytes of `struct rlc_firmware_header_v1_0`.
+pub const RLC_HEADER_V1_0_BYTES: usize = 52;
 
 /// Why a firmware image was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +265,140 @@ impl<'a> McFirmware<'a> {
     }
 
     /// The ucode dwords for MC_SEQ_SUP_PGM.
+    pub fn ucode_words(&self) -> impl Iterator<Item = u32> + 'a {
+        le_words(self.ucode)
+    }
+}
+
+/// The common header of a v1.0 image whose header is at least `min` bytes,
+/// and its ucode array (whole dwords, after the header, non-empty).
+fn v1_ucode(data: &[u8], min: usize) -> Result<(CommonHeader, &[u8]), UcodeError> {
+    let header = CommonHeader::parse(data)?;
+    let (major, minor) = (header.header_version_major, header.header_version_minor);
+    if (major, minor) != (1, 0) {
+        return Err(UcodeError::UnsupportedVersion { major, minor });
+    }
+    let hs = header.header_size_bytes;
+    if usize::try_from(hs).unwrap_or(0) < min {
+        return Err(UcodeError::BadHeaderSize(hs));
+    }
+    let ucode = array(
+        data,
+        hs,
+        header.ucode_array_offset_bytes,
+        header.ucode_size_bytes,
+        4,
+        "ucode array",
+    )?;
+    if ucode.is_empty() {
+        return Err(UcodeError::NoUcode);
+    }
+    Ok((header, ucode))
+}
+
+/// A validated `gfx_firmware_header_v1_0` image (`*_pfp.bin`, `*_me.bin`,
+/// `*_ce.bin`), as `gfx_v6_0_cp_gfx_load_microcode` uploads it.
+#[derive(Debug, Clone, Copy)]
+pub struct GfxFirmware<'a> {
+    header: CommonHeader,
+    feature_version: u32,
+    jt: (u32, u32),
+    ucode: &'a [u8],
+}
+
+impl<'a> GfxFirmware<'a> {
+    /// Validate `data` as a GFX v1.0 firmware image. The jump table
+    /// (dwords into the ucode; unused on SI) must lie inside the ucode.
+    pub fn parse(data: &'a [u8]) -> Result<Self, UcodeError> {
+        let (header, ucode) = v1_ucode(data, GFX_HEADER_V1_0_BYTES)?;
+        let at = |off| bytes::u32_at(data, off, "GFX header");
+        let (feature_version, jt_offset, jt_size) = (at(32)?, at(36)?, at(40)?);
+        let dwords = (ucode.len() / 4) as u64;
+        if u64::from(jt_offset) + u64::from(jt_size) > dwords {
+            return Err(UcodeError::OutOfBounds {
+                what: "jump table",
+                offset: jt_offset,
+                len: jt_size,
+            });
+        }
+        Ok(Self {
+            header,
+            feature_version,
+            jt: (jt_offset, jt_size),
+            ucode,
+        })
+    }
+
+    /// The common header (ucode_version is the `*_fw_version`).
+    pub fn header(&self) -> &CommonHeader {
+        &self.header
+    }
+
+    /// `ucode_feature_version`.
+    pub fn feature_version(&self) -> u32 {
+        self.feature_version
+    }
+
+    /// (`jt_offset`, `jt_size`) in dwords.
+    pub fn jump_table(&self) -> (u32, u32) {
+        self.jt
+    }
+
+    /// Number of ucode dwords.
+    pub fn ucode_dwords(&self) -> usize {
+        self.ucode.len() / 4
+    }
+
+    /// The ucode dwords, in upload order.
+    pub fn ucode_words(&self) -> impl Iterator<Item = u32> + 'a {
+        le_words(self.ucode)
+    }
+}
+
+/// A validated `rlc_firmware_header_v1_0` image (`*_rlc.bin`), as
+/// `gfx_v6_0_rlc_resume` uploads it.
+#[derive(Debug, Clone, Copy)]
+pub struct RlcFirmware<'a> {
+    header: CommonHeader,
+    feature_version: u32,
+    avail_scratch_ram_locations: u32,
+    ucode: &'a [u8],
+}
+
+impl<'a> RlcFirmware<'a> {
+    /// Validate `data` as an RLC v1.0 firmware image.
+    pub fn parse(data: &'a [u8]) -> Result<Self, UcodeError> {
+        let (header, ucode) = v1_ucode(data, RLC_HEADER_V1_0_BYTES)?;
+        let at = |off| bytes::u32_at(data, off, "RLC header");
+        Ok(Self {
+            header,
+            feature_version: at(32)?,
+            avail_scratch_ram_locations: at(44)?,
+            ucode,
+        })
+    }
+
+    /// The common header.
+    pub fn header(&self) -> &CommonHeader {
+        &self.header
+    }
+
+    /// `ucode_feature_version`.
+    pub fn feature_version(&self) -> u32 {
+        self.feature_version
+    }
+
+    /// `avail_scratch_ram_locations`.
+    pub fn avail_scratch_ram_locations(&self) -> u32 {
+        self.avail_scratch_ram_locations
+    }
+
+    /// Number of ucode dwords.
+    pub fn ucode_dwords(&self) -> usize {
+        self.ucode.len() / 4
+    }
+
+    /// The ucode dwords, in upload order.
     pub fn ucode_words(&self) -> impl Iterator<Item = u32> + 'a {
         le_words(self.ucode)
     }
