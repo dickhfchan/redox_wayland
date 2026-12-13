@@ -1,0 +1,22 @@
+[package]
+name = "wl-kpid"
+description = "Broadcom wl Wi-Fi driver for Redox, run on the linux-kpi layer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# The C side (linux-kpi, wl glue and Broadcom's blob) is built by the recipe
+# into libwl-kpi.a; build.rs links it from WL_KPI_LIB_DIR.
+[dependencies]
+libredox = "0.2.0"
+log = "0.4"
+redox_event = "0.5.0"
+redox_syscall = { version = "0.9.5", features = ["std"] }
+wl-kpid-logic = { path = "../logic" }
+
+# Redox driver crates, pinned to the base revision this build uses
+# (recipes/core/base/recipe.toml)
+common = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "17a24c0a153427e6daca8bc7bec4a4f3b1d16e6f" }
+daemon = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "17a24c0a153427e6daca8bc7bec4a4f3b1d16e6f" }
+driver-network = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "17a24c0a153427e6daca8bc7bec4a4f3b1d16e6f" }
+pcid = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "17a24c0a153427e6daca8bc7bec4a4f3b1d16e6f" }

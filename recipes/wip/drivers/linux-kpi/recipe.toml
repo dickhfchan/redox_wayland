@@ -1,0 +1,53 @@
+# wl-kpid: the Broadcom wl Wi-Fi driver (BCM4360, e.g. Mac Pro 2013) on
+# linux-kpi, a small Linux kernel-API layer for Redox driver daemons.
+#
+# Broadcom's binary core and wl's Linux glue are not in git: the build
+# fetches the broadcom-sta-dkms package they come from, pinned by SHA-512.
+# Broadcom's license allows redistributing the binary unmodified, for use
+# with Broadcom hardware, with the license accompanying it: the package
+# installs it as /usr/share/doc/wl-kpid/LICENSE.broadcom.
+[package]
+description = "Broadcom wl Wi-Fi driver (BCM4360 and relatives) on the linux-kpi layer"
+
+[build]
+template = "custom"
+script = """
+set -e
+BCM_VER=6.30.223.271
+DEB_URL="http://apt.pop-os.org/release/pool/resolute/bcmwl/2deba089c0d57b9058e42f3e9b3538f7666b01b7/broadcom-sta-dkms_6.30.223.271-31ubuntu1pop1%7e1787149411%7e26.04%7e2deba08_amd64.deb"
+DEB_SHA512=d85dee3aedff4058b18e0d207f6c7e835cf9ff3d5d57222db4fa43dd546a6af0320bfbe3d272aaad156654885d4e85409f20057fde354d3e8bbb4480e8d7066f
+BCM="${COOKBOOK_BUILD}/broadcom-sta"
+if [ ! -e "${BCM}/.fetched" ]
+then
+    curl -sSfL --retry 5 --retry-all-errors -o bcm.deb "${DEB_URL}"
+    echo "${DEB_SHA512}  bcm.deb" | sha512sum -c -
+    rm -rf deb "${BCM}"
+    mkdir deb
+    ar p bcm.deb data.tar.zst | tar --zstd -x -C deb
+    mv "deb/usr/src/broadcom-sta-${BCM_VER}" "${BCM}"
+    cp deb/usr/share/doc/broadcom-sta-dkms/copyright "${BCM}/LICENSE.broadcom"
+    touch "${BCM}/.fetched"
+fi
+
+# C side: linux-kpi + wl glue + Broadcom's blob, built with the Redox gcc
+make -C "${COOKBOOK_SOURCE}" BCM_SRC="${BCM}" BUILD="${COOKBOOK_BUILD}/c" \
+    CC="${GNU_TARGET}-gcc" AR="${GNU_TARGET}-ar" redox-lib
+
+# Rust side: the daemon, linked with libwl-kpi.a
+export WL_KPI_LIB_DIR="${COOKBOOK_BUILD}/c"
+COOKBOOK_CARGO_PATH=redox/wl-kpid
+"${COOKBOOK_CARGO}" build --manifest-path "${COOKBOOK_SOURCE}/redox/wl-kpid/Cargo.toml" \
+    ${build_flags} -j "${COOKBOOK_MAKE_JOBS}"
+mkdir -p "${COOKBOOK_STAGE}/usr/lib/drivers" "${COOKBOOK_STAGE}/usr/lib/pcid.d" \
+    "${COOKBOOK_STAGE}/usr/share/doc/wl-kpid" "${COOKBOOK_STAGE}/etc/wl-kpid"
+BIN="target/${TARGET}/${build_type}/wl-kpid"
+# The driver must really be inside: wl's module entry and Broadcom's core
+for sym in wl_module_init wlc_attach kpi_plat_pci_irq_wait
+do
+    "${GNU_TARGET}-nm" "${BIN}" | grep -q " [Tt] ${sym}$" || { echo "wl-kpid: ${sym} missing"; exit 1; }
+done
+cp "${BIN}" "${COOKBOOK_STAGE}/usr/lib/drivers/wl-kpid"
+cp "${COOKBOOK_SOURCE}/redox/wl-kpid/config.toml" "${COOKBOOK_STAGE}/usr/lib/pcid.d/wl-kpid.toml"
+cp "${COOKBOOK_SOURCE}/redox/wl-kpid/wifi.conf.example" "${COOKBOOK_STAGE}/etc/wl-kpid/"
+cp "${BCM}/LICENSE.broadcom" "${COOKBOOK_STAGE}/usr/share/doc/wl-kpid/"
+"""

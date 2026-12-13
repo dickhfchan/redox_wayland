@@ -1,0 +1,13 @@
+[package]
+name = "wl-kpid-logic"
+description = "Pure logic of the wl-kpid daemon (host-testable: no Redox dependencies)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+# WPA2-PSK supplicant (src/wpa): PBKDF2/PRF/MIC over SHA-1, AES key unwrap
+aes = "0.8"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"

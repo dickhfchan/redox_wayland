@@ -1,0 +1,5 @@
+# /etc/wl-kpid/wifi.conf: the Wi-Fi network wl-kpid joins at startup.
+# Keep this file readable by root only: it holds the passphrase.
+ssid=My Network
+# WPA2-PSK passphrase (8..63 characters); leave out for an open network
+psk=my passphrase

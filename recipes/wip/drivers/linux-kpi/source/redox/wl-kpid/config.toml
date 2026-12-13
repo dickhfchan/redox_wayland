@@ -1,0 +1,9 @@
+# Broadcom 802.11 PCIe chips that wl drives (BCM4360 and relatives): wl's
+# own ID table matches every network-other (0x0280) device; we limit it to
+# Broadcom's vendor ID
+[[drivers]]
+name = "Broadcom wl Wi-Fi (linux-kpi)"
+class = 0x02
+subclass = 0x80
+vendor = 0x14e4
+command = ["wl-kpid"]
