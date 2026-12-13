@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod atom;
 mod bytes;
+pub mod display;
 mod error;
 pub mod fence;
 pub mod gem;

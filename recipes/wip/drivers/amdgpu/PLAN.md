@@ -194,6 +194,21 @@ Still needing hardware (VFIO/bare metal) for M0:
    and a recipe.toml / pcid-spawner installation of `config.toml`.
 
 ### M1 Display: DCE6 modeset of a linear framebuffer (replaces vesad on this GPU)
+
+**Status (2026-12-12): host logic done.** `display/` holds:
+- EDID parsing, CVT-RB/DMT modes and DCE6 mode validation;
+- `amdgpu_pll_compute`;
+- the VBIOS display data: FirmwareInfo clocks, GPIO_I2C, GPIO_Pin_LUT, Object_Header paths and routers;
+- dce_v6_0 register lists: surface, page flip, line buffer, watermarks, CRTC, VGA and IRQ masks;
+- HPD/IRQ decoding;
+- ATOM arguments: SetCRTC_Timing/DTD, EnableCRTC, BlankCRTC, SetPixelClock v5/v6, DIG encoder v4 and transmitter v4/v5.
+
+There are 67 tests, including seeded fuzzing. Not supported yet: spread spectrum, tiled surfaces, interlace, scaling and SelectCRTC_Source.
+
+Next:
+- wire it into amdgpud: I2C/DDC bit-bang, and the table execution order of `dce_v6_0_crtc_mode_set` and the encoder DPMS path;
+- DP link training;
+- check table revisions, PPLL limits, HPD GPIOs and watermark registers on the Mac Pro.
 - Linux: `dce_v6_0.c` (crtc/encoder/connector/plane, `dce_v6_0_crtc_do_set_base`),
   `atombios_crtc.c` (SetPixelClock, EnableCRTC, SetCRTC_Timing),
   `atombios_encoders.c`, `atombios_dp.c` (DP link training), `amdgpu_i2c.c`
