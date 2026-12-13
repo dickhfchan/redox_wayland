@@ -7,7 +7,7 @@ use std::path::Path;
 
 use amdgpu_logic::atom::VbiosImage;
 use amdgpu_logic::rom_bar;
-use amdgpu_logic::vfct::{self, PciLocation};
+use amdgpu_logic::vfct::{self, PciLocation, VfctMatch};
 use common::{MemoryType, PhysBorrowed, Prot};
 use pcid_interface::{PciFunction, PciFunctionHandle};
 
@@ -60,10 +60,10 @@ fn accept(source: &str, bytes: Option<Vec<u8>>) -> Option<Vbios> {
     })
 }
 
-/// The VFCT image whose firmware-time PCI location and IDs match `func`.
-///
-/// NOTE: Linux matches the bus number the firmware saw at POST; pcid does
-/// not renumber buses today, so the current bus number is used.
+/// The VFCT image for `func`: the one recorded at its PCI location, else
+/// (as Linux does) the first with its vendor and device ID. The Mac Pro
+/// 2013's VFCT has a single image tagged bus 2, while the display GPU is
+/// at 06:00.0.
 fn from_vfct(func: &PciFunction) -> Option<Vec<u8>> {
     let name = fs::read_dir(ACPI_TABLES)
         .ok()?
@@ -77,8 +77,21 @@ fn from_vfct(func: &PciFunction) -> Option<Vec<u8>> {
         device: u32::from(func.addr.device()),
         function: u32::from(func.addr.function()),
     };
-    match vfct::find_image(&table, location, id.vendor_id, id.device_id) {
-        Ok(found) => found.map(|img| img.image.to_vec()),
+    match vfct::find_for_device(&table, location, id.vendor_id, id.device_id) {
+        Ok(Some(found)) => {
+            if found.how == VfctMatch::DeviceIdentity {
+                log::info!(
+                    "{name}: VFCT bus number mismatch: table {} != runtime {}, \
+                     matching by device identity ({:04x}:{:04x})",
+                    found.image.location.bus,
+                    location.bus,
+                    id.vendor_id,
+                    id.device_id
+                );
+            }
+            Some(found.image.image.to_vec())
+        }
+        Ok(None) => None,
         Err(e) => {
             log::warn!("{name}: {e}");
             None

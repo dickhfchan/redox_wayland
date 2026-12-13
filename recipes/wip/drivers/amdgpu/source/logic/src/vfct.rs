@@ -140,3 +140,53 @@ pub fn find_image(
     }
     Ok(None)
 }
+
+/// How [`find_for_device`] matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VfctMatch {
+    /// Bus, device, function and IDs all match.
+    Exact,
+    /// Only vendor and device ID match: the firmware recorded another bus
+    /// (Mac Pro 2013: one image tagged bus 2 for the GPUs at 02:00.0 and
+    /// 06:00.0).
+    DeviceIdentity,
+}
+
+/// An image found by [`find_for_device`].
+#[derive(Debug, Clone, Copy)]
+pub struct VfctFound<'a> {
+    /// The image.
+    pub image: VfctImage<'a>,
+    /// How it matched.
+    pub how: VfctMatch,
+}
+
+/// The image for this GPU as Linux `amdgpu_acpi_vfct_bios` finds it: an
+/// exact match anywhere in the table first, else the first non-empty image
+/// with the same vendor and device ID ("VFCT bus number mismatch ...
+/// matching by device identity").
+pub fn find_for_device(
+    table: &[u8],
+    location: PciLocation,
+    vendor_id: u16,
+    device_id: u16,
+) -> Result<Option<VfctFound<'_>>, ParseError> {
+    let mut by_identity = None;
+    for image in images(table)? {
+        let image = image?;
+        if image.image.is_empty() || image.vendor_id != vendor_id || image.device_id != device_id {
+            continue;
+        }
+        if image.location == location {
+            return Ok(Some(VfctFound {
+                image,
+                how: VfctMatch::Exact,
+            }));
+        }
+        by_identity.get_or_insert(image);
+    }
+    Ok(by_identity.map(|image| VfctFound {
+        image,
+        how: VfctMatch::DeviceIdentity,
+    }))
+}
