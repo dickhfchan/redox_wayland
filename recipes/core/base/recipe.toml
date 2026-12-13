@@ -15,6 +15,9 @@ patches = [
     "redox-cursor-nofence.patch",
     # pcid: turn off memory/IO decoding while sizing BARs (QEMU+VFIO aborts otherwise)
     "redox-pcid-bar-sizing.patch",
+    # xhcid: data-endpoint transfers on worker threads, so a quiet USB device
+    # (a keyboard's interrupt IN read) can't stall the usb scheme for everyone
+    "redox-xhcid-endpoint-workers.patch",
 ]
 
 [build]

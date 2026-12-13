@@ -1,0 +1,638 @@
+diff --git a/drivers/usb/xhcid/src/main.rs b/drivers/usb/xhcid/src/main.rs
+index fb9635fd..1c06c304 100644
+--- a/drivers/usb/xhcid/src/main.rs
++++ b/drivers/usb/xhcid/src/main.rs
+@@ -34,7 +34,6 @@ use pcid_interface::irq_helpers::{self, pci_try_allocate_interrupt_vector, Inter
+ use pcid_interface::PciFunctionHandle;
+ use redox_scheme::scheme::register_sync_scheme;
+ use redox_scheme::Socket;
+-use scheme_utils::Blocking;
+ 
+ use crate::xhci::{InterruptMethod, Xhci};
+ 
+@@ -43,6 +42,7 @@ use crate::xhci::{InterruptMethod, Xhci};
+ // mean anything.
+ pub mod driver_interface;
+ 
++mod scheme_loop;
+ mod usb;
+ mod xhci;
+ 
+@@ -99,14 +99,13 @@ fn daemon_with_context_size<const N: usize>(
+     log::info!("XHCI {}", pci_config.func.display());
+ 
+     let scheme_name = format!("usb.{}", name);
+-    let socket = Socket::create().expect("xhcid: failed to create usb scheme");
+-    let handler = Blocking::new(Box::new(socket), 16);
++    let socket = Arc::new(Socket::create().expect("xhcid: failed to create usb scheme"));
+ 
+     let hci = Arc::new(
+         Xhci::<N>::new(scheme_name.clone(), address, interrupt_method, pcid_handle)
+             .expect("xhcid: failed to allocate device"),
+     );
+-    register_sync_scheme(handler.socket(), &scheme_name, &mut &*hci)
++    register_sync_scheme(&socket, &scheme_name, &mut &*hci)
+         .expect("xhcid: failed to regsiter scheme to namespace");
+ 
+     daemon.ready();
+@@ -116,9 +115,7 @@ fn daemon_with_context_size<const N: usize>(
+ 
+     hci.poll();
+ 
+-    handler
+-        .process_requests_blocking(&*hci)
+-        .expect("xhcid: failed to process requests");
++    scheme_loop::serve(socket, hci)
+ }
+ 
+ fn main() {
+diff --git a/drivers/usb/xhcid/src/scheme_loop.rs b/drivers/usb/xhcid/src/scheme_loop.rs
+new file mode 100644
+index 00000000..3ed26d8e
+--- /dev/null
++++ b/drivers/usb/xhcid/src/scheme_loop.rs
+@@ -0,0 +1,100 @@
++//! The usb scheme's request loop.
++//!
++//! A transfer on a data endpoint waits for the device: an interrupt IN read
++//! returns only with the next report. Served on the scheme's one thread,
++//! such a read stalled every other client of the controller — the next
++//! device's driver, or a plain `ls /scheme` — for as long as the device
++//! stayed quiet (with a USB keyboard and tablet, boots hung at random).
++//! Reads and writes on data endpoints now run on one worker thread per open
++//! endpoint (per-endpoint order is kept); everything else stays here.
++use std::collections::HashMap;
++use std::sync::mpsc::{channel, Sender};
++use std::sync::Arc;
++use std::thread;
++
++use redox_scheme::scheme::{Op, SchemeState, SchemeSync};
++use redox_scheme::{CallerCtx, RequestKind, Response, SignalBehavior, Socket};
++use syscall::error::{Error, ENOSYS};
++
++use crate::xhci::Xhci;
++
++type Job = (Op, CallerCtx);
++
++pub fn serve<const N: usize>(socket: Arc<Socket>, hci: Arc<Xhci<N>>) -> ! {
++    let mut state = SchemeState::new();
++    let mut requests = Vec::with_capacity(16);
++    let mut workers: HashMap<usize, Sender<Job>> = HashMap::new();
++    loop {
++        if let Err(err) = socket.read_requests(&mut requests, SignalBehavior::Restart) {
++            panic!("xhcid: reading scheme requests: {}", err);
++        }
++        for request in requests.drain(..) {
++            match request.kind() {
++                RequestKind::Call(req) => {
++                    let caller = req.caller();
++                    let op = match req.op() {
++                        Ok(op) => op,
++                        Err(req) => {
++                            respond(&socket, Response::new(Err(Error::new(ENOSYS)), req));
++                            continue;
++                        }
++                    };
++                    let transfer = matches!(op, Op::Read(_) | Op::Write(_));
++                    match op.file_id().filter(|&fd| transfer && hci.is_data_endpoint(fd)) {
++                        Some(fd) => {
++                            let worker = workers
++                                .entry(fd)
++                                .or_insert_with(|| spawn_worker(fd, &socket, &hci));
++                            if let Err(err) = worker.send((op, caller)) {
++                                // The worker is gone (it never exits on its own)
++                                log::error!("xhcid: endpoint worker for fd {} gone", fd);
++                                let (op, caller) = err.0;
++                                respond(&socket, op.handle_sync(caller, &mut &*hci, &mut state));
++                            }
++                        }
++                        None => respond(&socket, op.handle_sync(caller, &mut &*hci, &mut state)),
++                    }
++                }
++                RequestKind::OnClose { id } => {
++                    // The worker ends once its queued transfers are done
++                    workers.remove(&id);
++                    (&*hci).on_close(id);
++                }
++                RequestKind::SendFd(req) => {
++                    let result = (&*hci).on_sendfd(&req);
++                    respond(&socket, Response::new(result, req));
++                }
++                RequestKind::RecvFd(req) => {
++                    let result = (&*hci).on_recvfd(&req);
++                    respond(&socket, Response::open_dup_like(result, req));
++                }
++                RequestKind::Cancellation(_) | RequestKind::OnDetach { .. } => {}
++                RequestKind::MsyncMsg | RequestKind::MunmapMsg | RequestKind::MmapMsg => {
++                    log::warn!("xhcid: unexpected mmap message");
++                }
++            }
++        }
++    }
++}
++
++fn spawn_worker<const N: usize>(fd: usize, socket: &Arc<Socket>, hci: &Arc<Xhci<N>>) -> Sender<Job> {
++    let (tx, rx) = channel::<Job>();
++    let (socket, hci) = (Arc::clone(socket), Arc::clone(hci));
++    thread::Builder::new()
++        .name(format!("xhcid-endpoint-{}", fd))
++        .spawn(move || {
++            // Reads and writes keep no per-call scheme state
++            let mut state = SchemeState::new();
++            for (op, caller) in rx {
++                respond(&socket, op.handle_sync(caller, &mut &*hci, &mut state));
++            }
++        })
++        .expect("xhcid: failed to spawn an endpoint worker");
++    tx
++}
++
++fn respond(socket: &Socket, response: Response) {
++    if let Err(err) = socket.write_response(response, SignalBehavior::Restart) {
++        log::error!("xhcid: writing a scheme response: {}", err);
++    }
++}
+diff --git a/drivers/usb/xhcid/src/xhci/device.rs b/drivers/usb/xhcid/src/xhci/device.rs
+index d18ebd61..726cc7d7 100644
+--- a/drivers/usb/xhcid/src/xhci/device.rs
++++ b/drivers/usb/xhcid/src/xhci/device.rs
+@@ -167,24 +167,18 @@ impl<const N: usize> Xhci<N> {
+ 
+             // Ensure correct packet size is used
+             let dev_desc_8_byte = self.fetch_dev_desc_8_byte(port_id, slot).await?;
+-            {
+-                let mut port_state = self.port_states.get_mut(&port_id).unwrap();
+-
++            let input_physical = {
++                let port_state = self.port_states.get(&port_id).unwrap();
+                 let mut input = port_state.input_context.lock().unwrap();
+-
+-                match self
+-                    .update_max_packet_size(&mut *input, slot, dev_desc_8_byte)
+-                    .await
+-                {
+-                    Ok(()) => {}
+-                    Err(err) => {
+-                        error!(
+-                            "Failed to update max packet size for port {}: `{}`",
+-                            port_id, err
+-                        );
+-                        return Err(err);
+-                    }
+-                }
++                Self::set_max_packet_size(&mut *input, slot, dev_desc_8_byte);
++                input.physical()
++            };
++            if let Err(err) = self.evaluate_context(slot, input_physical).await {
++                error!(
++                    "Failed to update max packet size for port {}: `{}`",
++                    port_id, err
++                );
++                return Err(err);
+             }
+ 
+             debug!("Got the 8 byte dev descriptor: {:X?}", dev_desc_8_byte);
+@@ -205,16 +199,15 @@ impl<const N: usize> Xhci<N> {
+             self.port_states.get_mut(&port_id).unwrap().dev_desc = Some(dev_desc);
+ 
+             debug!("Got the port states again!");
+-            {
+-                let mut port_state = self.port_states.get_mut(&port_id).unwrap();
+-
++            let input_physical = {
++                let port_state = self.port_states.get(&port_id).unwrap();
+                 let mut input = port_state.input_context.lock().unwrap();
+                 debug!("Got the input context!");
+                 let dev_desc = port_state.dev_desc.as_ref().unwrap();
+-
+-                self.update_default_control_pipe(&mut *input, slot, dev_desc)
+-                    .await?;
+-            }
++                Self::set_default_control_pipe(&mut *input, dev_desc);
++                input.physical()
++            };
++            self.evaluate_context(slot, input_physical).await?;
+ 
+             debug!("Updated the default control pipe");
+ 
+diff --git a/drivers/usb/xhcid/src/xhci/device/configuration.rs b/drivers/usb/xhcid/src/xhci/device/configuration.rs
+index 24b160ba..eb6961ed 100644
+--- a/drivers/usb/xhcid/src/xhci/device/configuration.rs
++++ b/drivers/usb/xhcid/src/xhci/device/configuration.rs
+@@ -362,9 +362,12 @@ impl<const N: usize> Xhci<N> {
+         }
+ 
+         {
+-            let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
+-            let slot = port_state.slot;
+-            let input_context_physical = port_state.input_context.lock().unwrap().physical();
++            // Copied out: no port_states guard may be held across the wait
++            let (slot, input_context_physical) = {
++                let port_state = self.port_states.get(&port).ok_or(Error::new(EBADFD))?;
++                let physical = port_state.input_context.lock().unwrap().physical();
++                (port_state.slot, physical)
++            };
+ 
+             let (event_trb, command_trb) = self
+                 .execute_command(|trb, cycle| {
+diff --git a/drivers/usb/xhcid/src/xhci/device/slot.rs b/drivers/usb/xhcid/src/xhci/device/slot.rs
+index 72d86de3..91fedf6b 100644
+--- a/drivers/usb/xhcid/src/xhci/device/slot.rs
++++ b/drivers/usb/xhcid/src/xhci/device/slot.rs
+@@ -45,12 +45,13 @@ impl<const N: usize> Xhci<N> {
+         ((self.dev_ctx.contexts[slot].slot.d.read() & SLOT_CONTEXT_STATE_MASK)
+             >> SLOT_CONTEXT_STATE_SHIFT) as u8
+     }
+-    pub async fn update_max_packet_size(
+-        &self,
++    /// Writes the default control pipe's max packet size into the input
++    /// context; then call `evaluate_context` (without holding any lock)
++    pub fn set_max_packet_size(
+         input_context: &mut Dma<InputContext<N>>,
+         slot_id: u8,
+         dev_desc: usb::DeviceDescriptor8Byte,
+-    ) -> Result<()> {
++    ) {
+         let new_max_packet_size = if dev_desc.major_usb_vers() <= 2 {
+             // For USB 2.0 and below, packet_size is in bytes
+             u32::from(dev_desc.packet_size)
+@@ -66,25 +67,23 @@ impl<const N: usize> Xhci<N> {
+         b &= 0x0000_FFFF;
+         b |= (new_max_packet_size) << 16;
+         input_context.device.endpoints[0].b.write(b);
++    }
+ 
++    /// EVALUATE_CONTEXT on the input context at `input_context_physical`.
++    /// Takes no port_states guard: holding one across the wait can deadlock
++    /// with the IRQ reactor (see the redox-xhcid-endpoint-workers patch).
++    pub async fn evaluate_context(&self, slot_id: u8, input_context_physical: usize) -> Result<()> {
+         let (event_trb, command_trb) = self
+             .execute_command(|trb, cycle| {
+-                trb.evaluate_context(slot_id, input_context.physical(), false, cycle)
++                trb.evaluate_context(slot_id, input_context_physical, false, cycle)
+             })
+             .await;
+-
+-        handle_event_trb("EVALUATE_CONTEXT", &event_trb, &command_trb)?;
+-        //self.event_handler_finished();
+-
+-        Ok(())
++        handle_event_trb("EVALUATE_CONTEXT", &event_trb, &command_trb)
+     }
+ 
+-    pub async fn update_default_control_pipe(
+-        &self,
+-        input_context: &mut Dma<InputContext<N>>,
+-        slot_id: u8,
+-        dev_desc: &DevDesc,
+-    ) -> Result<()> {
++    /// Writes the default control pipe's settings into the input context;
++    /// then call `evaluate_context` (without holding any lock)
++    pub fn set_default_control_pipe(input_context: &mut Dma<InputContext<N>>, dev_desc: &DevDesc) {
+         debug!("Updating default control pipe!");
+         input_context.add_context.write(1 << 1);
+         input_context.drop_context.write(0);
+@@ -100,18 +99,6 @@ impl<const N: usize> Xhci<N> {
+         b &= 0x0000_FFFF;
+         b |= (new_max_packet_size) << 16;
+         input_context.device.endpoints[0].b.write(b);
+-
+-        let (event_trb, command_trb) = self
+-            .execute_command(|trb, cycle| {
+-                trb.evaluate_context(slot_id, input_context.physical(), false, cycle)
+-            })
+-            .await;
+-        debug!("Completed the command to update the default control pipe");
+-
+-        handle_event_trb("EVALUATE_CONTEXT", &event_trb, &command_trb)?;
+-        //self.event_handler_finished();
+-
+-        Ok(())
+     }
+ 
+     pub async fn address_device(
+diff --git a/drivers/usb/xhcid/src/xhci/scheme.rs b/drivers/usb/xhcid/src/xhci/scheme.rs
+index 96b46312..6f561c42 100644
+--- a/drivers/usb/xhcid/src/xhci/scheme.rs
++++ b/drivers/usb/xhcid/src/xhci/scheme.rs
+@@ -419,6 +419,27 @@ impl<const N: usize> Xhci<N> {
+     }
+ }
+ 
++/// A write that waits for the device, with what it needs from its handle
++enum BlockingWrite {
++    Configure(PortId),
++    Attach(PortId),
++    Detach(PortId),
++    Ctl(PortId, EndpNum),
++    Data(PortId, EndpNum),
++}
++
++impl<const N: usize> Xhci<N> {
++    /// True if reads and writes on `fd` wait on a data endpoint: those can
++    /// take as long as the device likes (an interrupt IN read waits for the
++    /// next report), so the request loop runs them on their own thread.
++    pub fn is_data_endpoint(&self, fd: usize) -> bool {
++        matches!(
++            self.handles.get(&fd).as_deref(),
++            Some(Handle::Endpoint(_, _, EndpointHandleTy::Data))
++        )
++    }
++}
++
+ impl<const N: usize> SchemeSync for &Xhci<N> {
+     fn scheme_root(&mut self) -> Result<usize> {
+         let fd = self.next_handle.fetch_add(1, atomic::Ordering::Relaxed);
+@@ -549,6 +570,12 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
+             buf.as_ptr(),
+             buf.len()
+         );
++        // A data transfer waits for the device (an interrupt IN read waits for
++        // the next report): don't hold the handle table while it does.
++        if let Handle::Endpoint(port_num, endp_num, EndpointHandleTy::Data) = *guard {
++            drop(guard);
++            return block_on(self.on_read_endp_data(port_num, endp_num, buf));
++        }
+         match &mut *guard {
+             Handle::TopLevel(ref src_buf)
+             | Handle::Port(_, ref src_buf)
+@@ -569,7 +596,7 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
+ 
+             &mut Handle::Endpoint(port_num, endp_num, ref mut st) => match st {
+                 EndpointHandleTy::Ctl => self.on_read_endp_ctl(port_num, endp_num, buf),
+-                EndpointHandleTy::Data => block_on(self.on_read_endp_data(port_num, endp_num, buf)),
++                EndpointHandleTy::Data => Err(Error::new(EBADF)), // served above
+                 EndpointHandleTy::Root(_) => Err(Error::new(EBADF)),
+             },
+             &mut Handle::PortState(port_num) => {
+@@ -620,28 +647,41 @@ impl<const N: usize> SchemeSync for &Xhci<N> {
+             buf.len()
+         );
+ 
+-        match &mut *guard {
+-            &mut Handle::ConfigureEndpoints(port_num) => {
+-                block_on(self.configure_endpoints(port_num, buf))?;
+-                Ok(buf.len())
+-            }
+-            &mut Handle::AttachDevice(port_num) => {
+-                //TODO: accept some arguments in buffer?
+-                block_on(self.attach_device(port_num))?;
+-                Ok(buf.len())
++        // Every transfer below waits for the device: copy what it needs out of
++        // the handle and release the handle table first.
++        let blocking = match *guard {
++            Handle::ConfigureEndpoints(port_num) => Some(BlockingWrite::Configure(port_num)),
++            Handle::AttachDevice(port_num) => Some(BlockingWrite::Attach(port_num)),
++            Handle::DetachDevice(port_num) => Some(BlockingWrite::Detach(port_num)),
++            Handle::Endpoint(port_num, endp_num, EndpointHandleTy::Ctl) => {
++                Some(BlockingWrite::Ctl(port_num, endp_num))
+             }
+-            &mut Handle::DetachDevice(port_num) => {
+-                //TODO: accept some arguments in buffer?
+-                block_on(self.detach_device(port_num))?;
+-                Ok(buf.len())
++            Handle::Endpoint(port_num, endp_num, EndpointHandleTy::Data) => {
++                Some(BlockingWrite::Data(port_num, endp_num))
+             }
+-            &mut Handle::Endpoint(port_num, endp_num, ref ep_file_ty) => match ep_file_ty {
+-                EndpointHandleTy::Ctl => block_on(self.on_write_endp_ctl(port_num, endp_num, buf)),
+-                EndpointHandleTy::Data => {
++            _ => None,
++        };
++        if let Some(op) = blocking {
++            drop(guard);
++            return match op {
++                BlockingWrite::Configure(port_num) => {
++                    block_on(self.configure_endpoints(port_num, buf)).map(|()| buf.len())
++                }
++                BlockingWrite::Attach(port_num) => {
++                    block_on(self.attach_device(port_num)).map(|()| buf.len())
++                }
++                BlockingWrite::Detach(port_num) => {
++                    block_on(self.detach_device(port_num)).map(|_| buf.len())
++                }
++                BlockingWrite::Ctl(port_num, endp_num) => {
++                    block_on(self.on_write_endp_ctl(port_num, endp_num, buf))
++                }
++                BlockingWrite::Data(port_num, endp_num) => {
+                     block_on(self.on_write_endp_data(port_num, endp_num, buf))
+                 }
+-                EndpointHandleTy::Root(_) => return Err(Error::new(EBADF)),
+-            },
++            };
++        }
++        match &mut *guard {
+             &mut Handle::PortReq(port_num, ref mut st) => {
+                 let state = std::mem::replace(st, PortReqState::Tmp);
+                 drop(guard); // release the lock
+diff --git a/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs b/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs
+index df722ebc..d90e45b9 100644
+--- a/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs
++++ b/drivers/usb/xhcid/src/xhci/scheme/endpoint.rs
+@@ -50,18 +50,14 @@ pub enum PortTransferState {
+ 
+ impl<const N: usize> Xhci<N> {
+     async fn reset_endpoint(&self, port_num: PortId, endp_num: EndpNum, tsp: bool) -> Result<()> {
+-        let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
+-
+-        let endp_desc = port_state
+-            .get_endp_desc(endp_num)
+-            .ok_or(Error::new(EBADFD))?;
+-        let endp_xhci_dci = endp_desc.xhci_dci();
+-
+-        let slot = self
+-            .port_states
+-            .get(&port_num)
+-            .ok_or(Error::new(EBADF))?
+-            .slot;
++        // Copied out: no port_states guard may be held across the wait
++        let (slot, endp_xhci_dci) = {
++            let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
++            let endp_desc = port_state
++                .get_endp_desc(endp_num)
++                .ok_or(Error::new(EBADFD))?;
++            (port_state.slot, endp_desc.xhci_dci())
++        };
+ 
+         let (event_trb, command_trb) = self
+             .execute_command(|trb, cycle| {
+@@ -239,6 +235,15 @@ impl<const N: usize> Xhci<N> {
+         Ok(())
+     }
+     pub async fn restart_endpoint(&self, port_num: PortId, endp_num: EndpNum) -> Result<()> {
++        let deque_ptr_and_cycle = self.restart_endpoint_ring(port_num, endp_num)?;
++        // The guard is gone: set_tr_deque_ptr takes it again (and waits)
++        self.set_tr_deque_ptr(port_num, endp_num, deque_ptr_and_cycle)
++            .await?;
++
++        Ok(())
++    }
++    /// The ring part of restart_endpoint: queue a no-op and ring the doorbell
++    fn restart_endpoint_ring(&self, port_num: PortId, endp_num: EndpNum) -> Result<u64> {
+         let mut port_state = self
+             .port_states
+             .get_mut(&port_num)
+@@ -286,10 +291,7 @@ impl<const N: usize> Xhci<N> {
+ 
+         self.dbs.lock().unwrap()[slot as usize].write(doorbell);
+ 
+-        self.set_tr_deque_ptr(port_num, endp_num, deque_ptr_and_cycle)
+-            .await?;
+-
+-        Ok(())
++        Ok(deque_ptr_and_cycle)
+     }
+     pub fn endp_direction(&self, port_num: PortId, endp_num: EndpNum) -> Result<EndpDirection> {
+         if endp_num.get() == 0 {
+@@ -320,13 +322,14 @@ impl<const N: usize> Xhci<N> {
+         endp_num: EndpNum,
+         deque_ptr_and_cycle: u64,
+     ) -> Result<()> {
+-        let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
+-        let slot = port_state.slot;
+-
+-        let endp_desc = port_state
+-            .get_endp_desc(endp_num)
+-            .ok_or(Error::new(EBADFD))?;
+-        let endp_xhci_dci = endp_desc.xhci_dci();
++        // Copied out: no port_states guard may be held across the wait
++        let (slot, endp_xhci_dci) = {
++            let port_state = self.port_states.get(&port_num).ok_or(Error::new(EBADFD))?;
++            let endp_desc = port_state
++                .get_endp_desc(endp_num)
++                .ok_or(Error::new(EBADFD))?;
++            (port_state.slot, endp_desc.xhci_dci())
++        };
+ 
+         let (event_trb, command_trb) = self
+             .execute_command(|trb, cycle| {
+@@ -350,71 +353,68 @@ impl<const N: usize> Xhci<N> {
+         endp_num: EndpNum,
+         buf: &[u8],
+     ) -> Result<usize> {
+-        let mut port_state = self
+-            .port_states
+-            .get_mut(&port_num)
+-            .ok_or(Error::new(EBADF))?;
+-
+-        let ep_if_state = &mut port_state
+-            .endpoint_states
+-            .get_mut(&endp_num)
+-            .ok_or(Error::new(EBADF))?
+-            .driver_if_state;
+-
+         let req = serde_json::from_slice::<XhciEndpCtlReq>(buf).or(Err(Error::new(EBADMSG)))?;
+-        match req {
+-            XhciEndpCtlReq::Status => match ep_if_state {
+-                state @ EndpIfState::Init => *state = EndpIfState::WaitingForStatus,
+-                other => {
+-                    return Err(Error::new(EBADF));
+-                }
+-            },
+-            XhciEndpCtlReq::Reset { no_clear_feature } => match ep_if_state {
+-                EndpIfState::Init => {
+-                    self.on_req_reset_device(port_num, endp_num, !no_clear_feature)
+-                        .await?
+-                }
+-                other => {
+-                    return Err(Error::new(EBADF));
++        // Every request needs the endpoint idle. State changes are made under
++        // the port_states guard; anything that waits (reset, a no-data
++        // transfer) runs after it is dropped, as those take it again.
++        let after = {
++            let mut port_state = self
++                .port_states
++                .get_mut(&port_num)
++                .ok_or(Error::new(EBADF))?;
++            let state = &mut port_state
++                .endpoint_states
++                .get_mut(&endp_num)
++                .ok_or(Error::new(EBADF))?
++                .driver_if_state;
++            if !matches!(state, EndpIfState::Init) {
++                return Err(Error::new(EBADF));
++            }
++            match req {
++                XhciEndpCtlReq::Status => {
++                    *state = EndpIfState::WaitingForStatus;
++                    None
+                 }
+-            },
+-            XhciEndpCtlReq::Transfer { direction, count } => match ep_if_state {
+-                state @ EndpIfState::Init => {
+-                    if direction == XhciEndpCtlDirection::NoData {
+-                        // Yield the result directly because no bytes have to be sent or received
+-                        // beforehand.
+-                        let (completion_code, bytes_transferred, _) = self
+-                            .transfer(port_num, endp_num, None, PortReqDirection::DeviceToHost)
+-                            .await?;
+-                        if bytes_transferred > 0 {
+-                            return Err(Error::new(EIO));
+-                        }
+-                        let result = Self::transfer_result(completion_code, 0);
+-
+-                        let mut port_state = self
+-                            .port_states
+-                            .get_mut(&port_num)
+-                            .ok_or(Error::new(EBADF))?;
+-                        let new_state = &mut port_state
+-                            .endpoint_states
+-                            .get_mut(&endp_num)
+-                            .ok_or(Error::new(EBADF))?
+-                            .driver_if_state;
+-                        *new_state = EndpIfState::WaitingForTransferResult(result)
+-                    } else {
+-                        *state = EndpIfState::WaitingForDataPipe {
+-                            direction,
+-                            bytes_to_transfer: count,
+-                            bytes_transferred: 0,
+-                        };
+-                    }
++                XhciEndpCtlReq::Reset { no_clear_feature } => Some(Err(no_clear_feature)),
++                XhciEndpCtlReq::Transfer {
++                    direction: XhciEndpCtlDirection::NoData,
++                    ..
++                } => Some(Ok(())),
++                XhciEndpCtlReq::Transfer { direction, count } => {
++                    *state = EndpIfState::WaitingForDataPipe {
++                        direction,
++                        bytes_to_transfer: count,
++                        bytes_transferred: 0,
++                    };
++                    None
+                 }
+-                other => {
+-                    return Err(Error::new(EBADF));
++                _ => return Err(Error::new(EBADF)),
++            }
++        };
++        match after {
++            None => {}
++            Some(Err(no_clear_feature)) => {
++                self.on_req_reset_device(port_num, endp_num, !no_clear_feature)
++                    .await?
++            }
++            Some(Ok(())) => {
++                // Yield the result directly: no bytes go either way first
++                let (completion_code, bytes_transferred, _) = self
++                    .transfer(port_num, endp_num, None, PortReqDirection::DeviceToHost)
++                    .await?;
++                if bytes_transferred > 0 {
++                    return Err(Error::new(EIO));
+                 }
+-            },
+-            other => {
+-                return Err(Error::new(EBADF));
++                let result = Self::transfer_result(completion_code, 0);
++                let mut port_state = self
++                    .port_states
++                    .get_mut(&port_num)
++                    .ok_or(Error::new(EBADF))?;
++                port_state
++                    .endpoint_states
++                    .get_mut(&endp_num)
++                    .ok_or(Error::new(EBADF))?
++                    .driver_if_state = EndpIfState::WaitingForTransferResult(result);
+             }
+         }
+         Ok(buf.len())
