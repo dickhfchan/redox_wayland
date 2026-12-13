@@ -6,9 +6,9 @@
 //! register headers.
 #![allow(clippy::indexing_slicing)]
 use amdgpu_logic::gmc::hw_init::{
-    gart_table_bytes, hdp_flush_steps, mc_idle_poll, mc_program_steps, readback_checks, BIF_FB_EN,
-    BIF_FB_EN_READ_WRITE, FAULT_STATUS_REGS, HDP_MEM_COHERENCY_FLUSH_CNTL, MC_BUSY_MASK,
-    SRBM_STATUS, VGA_HDP_CONTROL, VGA_RENDER_CONTROL,
+    gart_table_bytes, hdp_flush_steps, hdp_invalidate_steps, mc_idle_poll, mc_program_steps,
+    readback_checks, BIF_FB_EN, BIF_FB_EN_READ_WRITE, FAULT_STATUS_REGS,
+    HDP_MEM_COHERENCY_FLUSH_CNTL, MC_BUSY_MASK, SRBM_STATUS, VGA_HDP_CONTROL, VGA_RENDER_CONTROL,
 };
 use amdgpu_logic::gmc::program::{gart_enable_writes, mc_program_writes, GartParams};
 use amdgpu_logic::gmc::regs;
@@ -276,4 +276,34 @@ fn readback_checks_take_the_final_control_values() {
 #[test]
 fn readback_checks_of_nothing_is_nothing() {
     assert!(readback_checks(&[]).is_empty());
+}
+
+#[test]
+fn visible_vram_buffers_are_contiguous_page_aligned_and_cpu_reachable() {
+    let mut s = mc_setup(&inputs()).unwrap();
+    let a = s.alloc_visible(64 * 1024).unwrap();
+    let b = s.alloc_visible(5000).unwrap();
+    assert_eq!(a.bytes, 64 * 1024);
+    assert_eq!(b.bytes, 8192, "rounded up to whole pages");
+    for bo in [a, b] {
+        assert_eq!(bo.offset % 4096, 0);
+        assert!(bo.offset + bo.bytes <= 256 * MIB);
+        assert_eq!(bo.mc_addr, 0xF4_0000_0000 + bo.offset);
+    }
+    assert!(a.offset + a.bytes <= b.offset || b.offset + b.bytes <= a.offset);
+    assert_eq!(s.vram.usage().used_pages, 1 + 16 + 2);
+    assert!(s.alloc_visible(0).is_err());
+    assert!(s.alloc_visible(512 * MIB).is_err(), "more than BAR0 shows");
+}
+
+#[test]
+fn hdp_invalidate_writes_then_reads_hdp_debug0() {
+    // si_invalidate_hdp: WREG32(HDP_DEBUG0, 1); RREG32(HDP_DEBUG0)
+    assert_eq!(
+        hdp_invalidate_steps(),
+        [
+            RegStep::Write(RegWrite::new(0xBCC, 1)),
+            RegStep::Read(0xBCC)
+        ]
+    );
 }

@@ -98,18 +98,22 @@ pub struct McSetup {
     pub scratch_offset: u64,
 }
 
-/// The GART page table in VRAM.
+/// A contiguous, CPU-visible VRAM buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GartTable {
+pub struct VramBo {
     /// The allocation.
     pub id: AllocId,
     /// VRAM (and BAR0) offset.
     pub offset: u64,
-    /// Size in bytes.
+    /// Size in bytes (whole pages).
     pub bytes: u64,
-    /// MC address (VM_CONTEXT0_PAGE_TABLE_BASE_ADDR << 12).
+    /// MC address.
     pub mc_addr: u64,
 }
+
+/// The GART page table in VRAM (its `mc_addr` is
+/// VM_CONTEXT0_PAGE_TABLE_BASE_ADDR << 12).
+pub type GartTable = VramBo;
 
 fn gart_size(chip: Chip) -> u64 {
     match chip {
@@ -186,7 +190,12 @@ impl McSetup {
     /// `amdgpu_gart_table_vram_alloc`: the GART table, contiguous in
     /// CPU-visible VRAM so the daemon can clear it through BAR0.
     pub fn alloc_gart_table(&mut self) -> Result<GartTable, AllocError> {
-        let bytes = gart_table_bytes(self.layout.gart_size);
+        self.alloc_visible(gart_table_bytes(self.layout.gart_size))
+    }
+
+    /// `bytes` (rounded up to pages) of contiguous VRAM the CPU reaches
+    /// through BAR0, e.g. for DMA engine tests.
+    pub fn alloc_visible(&mut self, bytes: u64) -> Result<VramBo, AllocError> {
         let req = visible_request(bytes, self.layout.visible_vram_size >> PAGE_SHIFT)?;
         let id = self.vram.alloc(&req)?;
         let found = first_byte(&self.vram, id).and_then(|o| Some((o, self.mc_addr(o)?)));
@@ -194,7 +203,7 @@ impl McSetup {
             let _ = self.vram.free(id);
             return Err(AllocError::NoSpace);
         };
-        Ok(GartTable {
+        Ok(VramBo {
             id,
             offset,
             bytes: req.pages * PAGE_SIZE,

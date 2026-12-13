@@ -210,7 +210,7 @@ for _ in $(seq "${DURATION}"); do
         say "bootloader menu: pressed Enter"
     fi
     # amdgpud ends its milestones by exiting: done, failed, or panicked
-    grep -qaE 'amdgpud: M0\+M2(\+M3)? complete|ERROR\].*amdgpud|amdgpu.*panicked' "${SERIAL}" && { sleep 3; break; }
+    grep -qaE 'amdgpud: M0\+M2(\+M3)?(\+M4a)? complete|ERROR\].*amdgpud|amdgpu.*panicked' "${SERIAL}" && { sleep 3; break; }
     sleep 1
 done
 if kill -0 "${QEMU_PID}" 2>/dev/null; then

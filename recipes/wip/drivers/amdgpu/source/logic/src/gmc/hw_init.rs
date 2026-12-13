@@ -64,6 +64,8 @@ pub const BIF_FB_EN: u32 = 0x1524;
 pub const BIF_FB_EN_READ_WRITE: u32 = 0x3;
 /// mmHDP_MEM_COHERENCY_FLUSH_CNTL.
 pub const HDP_MEM_COHERENCY_FLUSH_CNTL: u32 = 0x1520;
+/// HDP_DEBUG0: a write invalidates the HDP read cache (sid.h).
+pub const HDP_DEBUG0: u32 = 0xBCC;
 /// mmVM_CONTEXT0_PROTECTION_FAULT_STATUS, mmVM_CONTEXT1_PROTECTION_FAULT_STATUS.
 pub const FAULT_STATUS_REGS: [u32; 2] = [0x0536, regs::VM_CONTEXT1_PROTECTION_FAULT_STATUS];
 /// mmVM_CONTEXT0_PROTECTION_FAULT_ADDR, mmVM_CONTEXT1_PROTECTION_FAULT_ADDR.
@@ -134,6 +136,15 @@ pub const fn hdp_flush_steps() -> [RegStep; 2] {
     [
         RegStep::Write(RegWrite::new(HDP_MEM_COHERENCY_FLUSH_CNTL, 1)),
         RegStep::Read(HDP_MEM_COHERENCY_FLUSH_CNTL),
+    ]
+}
+
+/// `si_invalidate_hdp` (CPU path): drop what the HDP cached of VRAM, so
+/// BAR0 reads see what an engine wrote since.
+pub const fn hdp_invalidate_steps() -> [RegStep; 2] {
+    [
+        RegStep::Write(RegWrite::new(HDP_DEBUG0, 1)),
+        RegStep::Read(HDP_DEBUG0),
     ]
 }
 

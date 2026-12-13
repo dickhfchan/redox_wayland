@@ -26,9 +26,12 @@
 //! `si_dma_start`, `si_dma_stop`, `si_dma_ring_emit_fence`,
 //! `si_dma_ring_test_ring`, `si_dma_set_trap_irq_state`,
 //! `si_dma_process_trap_irq`, amdgpu_ring.c `amdgpu_ring_commit`
-//! (NOP padding). Register numbers, fields and packets from sid.h.
+//! (NOP padding), and the IB / copy / fill packets of `si_dma_ring_emit_ib`
+//! and `si_dma_buffer_funcs`. Register numbers, fields and packets from sid.h.
+mod ib;
 mod ring;
 
+pub use ib::{copy_packet, fill_packet, ib_packets, pad_ib, MAX_COPY_BYTES, MAX_FILL_BYTES};
 pub use ring::{SdmaInit, SdmaRing, Submission};
 
 use crate::ih::{classify, IrqSource, IvEntry};
@@ -79,6 +82,12 @@ pub mod regs {
 pub mod packet {
     /// DMA_PACKET_WRITE.
     pub const WRITE: u32 = 0x2;
+    /// DMA_PACKET_COPY.
+    pub const COPY: u32 = 0x3;
+    /// DMA_PACKET_INDIRECT_BUFFER.
+    pub const INDIRECT_BUFFER: u32 = 0x4;
+    /// DMA_PACKET_CONSTANT_FILL.
+    pub const CONSTANT_FILL: u32 = 0xD;
     /// DMA_PACKET_FENCE.
     pub const FENCE: u32 = 0x6;
     /// DMA_PACKET_TRAP.
@@ -91,6 +100,11 @@ pub mod packet {
     /// `DMA_PACKET(cmd, 0, 0, 0, n)`.
     pub const fn header(cmd: u32, n: u32) -> u32 {
         ((cmd & 0xF) << 28) | (n & 0xF_FFFF)
+    }
+
+    /// `DMA_PACKET(cmd, 1, 0, 0, n)`: b set (COPY: byte copy).
+    pub const fn header_b(cmd: u32, n: u32) -> u32 {
+        header(cmd, n) | (1 << 26)
     }
 }
 
@@ -110,8 +124,10 @@ pub enum SdmaError {
     Misaligned,
     /// An address does not fit in 40 bits.
     AddressTooHigh,
-    /// Nothing to submit.
+    /// Nothing to submit, copy or fill.
     Empty,
+    /// More than one packet or IB can carry.
+    TooLong,
     /// Not enough free space between wptr and rptr.
     RingFull,
 }

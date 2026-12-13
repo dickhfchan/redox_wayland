@@ -5,8 +5,9 @@
 //! VBIOS ASIC_Init table if nobody has, and log what was found. Then M2
 //! (`m2.rs`): bring up the memory controller, test VRAM through BAR0 and
 //! enable the GART, checking each step. Then M3 (`m3.rs`): the IH ring
-//! through the GART, MSI, and one HPD interrupt end to end; then exit.
-//! Everything that parses
+//! through the GART, MSI, and DMA fences with their trap interrupt; then
+//! M4a (`m4.rs`): DMA engine IBs, a VRAM fill and system <-> VRAM copies;
+//! then stop the engines and exit. Everything that parses
 //! device data, interprets VBIOS bytecode or builds register sequences is in
 //! amdgpu-logic; this crate only touches hardware.
 //!
@@ -16,6 +17,7 @@ mod firmware;
 mod irq;
 mod m2;
 mod m3;
+mod m4;
 mod mmio;
 mod steps;
 mod vbios;
@@ -154,10 +156,14 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
     let mut m2 = m2::run(&mut mmio, &mut pcid, asic.chip);
 
     log::info!("amdgpud: M2 done, starting M3 (interrupts)");
-    m3::run(&mut mmio, &mut pcid, &mut m2);
+    let mut m3 = m3::run(&mut mmio, &mut pcid, &mut m2);
 
-    // M3 ends here: nothing is served yet.
+    log::info!("amdgpud: M3 done, starting M4a (DMA engine jobs)");
+    let m4 = m4::run(&mut mmio, &mut m2, &mut m3);
+    m3::finish(&mut mmio, m3, m4);
+
+    // M4a ends here: nothing is served yet.
     daemon.ready();
-    log::info!("amdgpud: M0+M2+M3 complete, exiting");
+    log::info!("amdgpud: M0+M2+M3+M4a complete, exiting");
     process::exit(0);
 }

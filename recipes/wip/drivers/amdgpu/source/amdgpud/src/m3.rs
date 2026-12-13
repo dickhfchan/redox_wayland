@@ -5,17 +5,20 @@
 //! memory mapped through the GART that M2 enabled, as Linux puts them in
 //! GTT. The test interrupt is a DMA fence + TRAP (`m3::dma`): the SI DMA
 //! engine needs no firmware, and the fence it writes is checked too. An
-//! HPD pin is probed afterwards but may stay silent (`m3::hpd`). Steps log
+//! HPD pin is probed afterwards but may stay silent (`m3::hpd`). The IH
+//! and the engine stay running for M4 until [`finish`]. Steps log
 //! `amdgpud: M3 step <name>: ok` or FAILED, as in M2.
 use std::thread;
 use std::time::{Duration, Instant};
 
+use amdgpu_logic::fence::FenceRing;
 use amdgpu_logic::gmc::gart::{map_contiguous, pte_dwords, system_flags, GartRun, GartWindow};
 use amdgpu_logic::gmc::hw_init::hdp_flush_steps;
 use amdgpu_logic::gmc::program::flush_tlb_write;
 use amdgpu_logic::ih::{
     classify, disable_writes, irq_init_writes, regs, IhInit, IhRing, IvEntry, MAX_IVS_PER_PASS,
 };
+use amdgpu_logic::sdma::SdmaRing;
 use amdgpu_logic::step::RegStep;
 use amdgpu_logic::RegWrite;
 use common::dma::Dma;
@@ -27,7 +30,7 @@ use crate::mmio::Mmio;
 use crate::steps::{self, StepResult};
 use crate::vram::{wc_flush, Vram};
 
-mod dma;
+pub(crate) mod dma;
 mod hpd;
 
 /// IH ring size: Linux `si_ih_sw_init` uses 64 KiB.
@@ -40,13 +43,13 @@ const WB_GART_PAGE: u64 = IH_PAGES;
 const DMA_GART_PAGE: u64 = WB_GART_PAGE + 1;
 /// Dwords of the writeback page: IH wptr, DMA rptr, DMA test write, fence.
 const WB_IH_WPTR: usize = 0;
-const WB_DMA_RPTR: usize = 64;
-const WB_DMA_TEST: usize = 128;
-const WB_FENCE: usize = 192;
+pub(crate) const WB_DMA_RPTR: usize = 64;
+pub(crate) const WB_DMA_TEST: usize = 128;
+pub(crate) const WB_FENCE: usize = 192;
 /// How long to listen before anything is triggered.
 const QUIET: Duration = Duration::from_millis(100);
 /// How long to watch for a storm after an ack.
-const STORM_WAIT: Duration = Duration::from_millis(200);
+pub(crate) const STORM_WAIT: Duration = Duration::from_millis(200);
 /// How long the IH gets to report itself stopped.
 const DISABLE_WAIT: Duration = Duration::from_millis(100);
 /// IH_RB_CNTL.RB_ENABLE and IH_CNTL.ENABLE_INTR.
@@ -57,7 +60,7 @@ fn step<T>(name: &str, f: impl FnOnce() -> StepResult<T>) -> T {
 }
 
 /// The GPU-visible memory of M3, and where the GPU sees it.
-struct GpuMem {
+pub(crate) struct GpuMem {
     ih_ring: Dma<[u32]>,
     wb: Dma<[u32; 1024]>,
     dma_ring: Dma<[u32; DMA_RING_BYTES / 4]>,
@@ -68,25 +71,25 @@ struct GpuMem {
 
 impl GpuMem {
     /// A writeback dword, read volatile (the GPU writes it at any time).
-    fn wb_read(&self, i: usize) -> u32 {
+    pub(crate) fn wb_read(&self, i: usize) -> u32 {
         assert!(i < 1024);
         // SAFETY: `i` is inside the live writeback page.
         unsafe { self.wb.virt().cast::<u32>().add(i).read_volatile() }
     }
 
-    fn wb_write(&mut self, i: usize, v: u32) {
+    pub(crate) fn wb_write(&mut self, i: usize, v: u32) {
         assert!(i < 1024);
         // SAFETY: as `wb_read`.
         unsafe { self.wb.virt().cast::<u32>().add(i).write_volatile(v) }
     }
 
     /// MC address of a writeback dword.
-    fn wb_mc_at(&self, i: usize) -> u64 {
+    pub(crate) fn wb_mc_at(&self, i: usize) -> u64 {
         self.wb_mc + 4 * i as u64
     }
 
     /// The wptr the IH wrote back (bit 0: ring overflow).
-    fn wptr(&self) -> u32 {
+    pub(crate) fn wptr(&self) -> u32 {
         self.wb_read(WB_IH_WPTR)
     }
 
@@ -100,13 +103,23 @@ impl GpuMem {
     }
 }
 
-/// Run M3. Leaves the DMA engine and the IH stopped and the HPD pin as it
-/// was found.
-pub fn run(mmio: &mut Mmio, pcid: &mut PciFunctionHandle, m2: &mut M2) {
+/// What M3 leaves running for the next milestone: the interrupt reader,
+/// the IH ring, DMA engine 0 and its fences, and their memory.
+pub struct M3 {
+    pub(crate) irq: Irq,
+    pub(crate) mem: GpuMem,
+    pub(crate) ring: IhRing,
+    pub(crate) sdma: SdmaRing,
+    pub(crate) fences: FenceRing,
+}
+
+/// Run M3 and leave the IH and DMA engine 0 running; [`finish`] stops them.
+/// From here until `finish`, a panic parks the daemon.
+pub fn run(mmio: &mut Mmio, pcid: &mut PciFunctionHandle, m2: &mut M2) -> M3 {
     // A panic must not unwind and free memory the GPU may still write.
     std::panic::set_hook(Box::new(|info| {
-        log::error!("amdgpud: M3 panicked: {info}");
-        park();
+        log::error!("amdgpud: panicked with GPU engines running: {info}");
+        park("panic");
     }));
     let irq = step("irq-vector", || irq_step(pcid));
     let mut mem = step("gart-map", || map_step(mmio, m2));
@@ -125,50 +138,90 @@ pub fn run(mmio: &mut Mmio, pcid: &mut PciFunctionHandle, m2: &mut M2) {
     let r = dma::fences_step(mmio, &irq, &mut sdma, &mut mem, &mut ring, &mut fences);
     live(mmio, "dma-fences", r);
     hpd::probe(mmio, &irq, &mut ring, &mem);
+    M3 {
+        irq,
+        mem,
+        ring,
+        sdma,
+        fences,
+    }
+}
+
+/// Stop DMA engine 0 and the IH, then free their memory. `keep` (memory
+/// of a later milestone the engine used) is freed after the stop too.
+pub fn finish<K>(mmio: &mut Mmio, m3: M3, keep: K) {
     let (dma, ih) = (dma::stop_step(mmio), disable_step(mmio));
     if dma.is_err() || ih.is_err() {
-        stop_failed("teardown", dma, ih);
+        stop_failed("M3", "teardown", dma, ih);
     }
     step("dma-stop", || Ok(()));
     step("ih-disable", || Ok(()));
+    drop(keep);
+    drop(m3);
     let _ = std::panic::take_hook();
 }
 
-/// A step while the GPU may write to `GpuMem`: on failure, stop the DMA
-/// engine and the IH before the exit frees their memory.
 fn live<T>(mmio: &mut Mmio, name: &str, result: StepResult<T>) -> T {
+    live_in("M3", mmio, name, result)
+}
+
+/// A step of `milestone` while the GPU may write to its memory: on failure,
+/// stop DMA engine 0 and the IH before the exit frees that memory.
+pub(crate) fn live_in<T>(milestone: &str, mmio: &mut Mmio, name: &str, result: StepResult<T>) -> T {
     if result.is_err() {
         let (dma, ih) = (dma::stop_step(mmio), disable_step(mmio));
         if dma.is_err() || ih.is_err() {
             if let Err(e) = &result {
-                log::error!("amdgpud: M3 step {name}: FAILED: {e}");
+                log::error!("amdgpud: {milestone} step {name}: FAILED: {e}");
             }
-            stop_failed(name, dma, ih);
+            stop_failed(milestone, name, dma, ih);
         }
     }
-    step(name, || result)
+    steps::step(milestone, name, || result)
 }
 
 /// The DMA engine or the IH did not stop: exiting would free memory it may
 /// still write through the GART, so log and park instead.
-fn stop_failed(name: &str, dma: StepResult<()>, ih: StepResult<()>) -> ! {
+fn stop_failed(milestone: &str, name: &str, dma: StepResult<()>, ih: StepResult<()>) -> ! {
     if let Err(e) = dma {
-        log::error!("amdgpud: M3 {name}: could not stop DMA engine 0: {e}");
+        log::error!("amdgpud: {milestone} {name}: could not stop DMA engine 0: {e}");
     }
     if let Err(e) = ih {
-        log::error!("amdgpud: M3 {name}: could not stop the IH: {e}");
+        log::error!("amdgpud: {milestone} {name}: could not stop the IH: {e}");
     }
-    park()
+    park(milestone)
 }
 
 /// Keep the process, and so its DMA memory, alive for good.
-fn park() -> ! {
+fn park(why: &str) -> ! {
     log::error!(
-        "amdgpud: M3 parked: the GPU may still write to its rings, so their memory stays allocated"
+        "amdgpud: parked ({why}): the GPU may still write to its rings, so their memory stays allocated"
     );
     loop {
         thread::sleep(Duration::from_secs(3600));
     }
+}
+
+/// Map `pages` of physically contiguous DMA memory at GART page `first`,
+/// flush the HDP and the VMID 0 TLB; the MC address.
+pub(crate) fn map_pages(
+    mmio: &mut Mmio,
+    m2: &mut M2,
+    first: u64,
+    phys: usize,
+    pages: u64,
+) -> StepResult<u64> {
+    let window = GartWindow {
+        gart_start: m2.setup.layout.gart_start,
+        table_bytes: m2.gart.bytes,
+    };
+    let run = map_contiguous(window, first, phys as u64, pages, system_flags())
+        .map_err(|e| format!("{e:?}"))?;
+    write_gart(&mut m2.bar0, m2.gart.offset, &run)?;
+    steps::run_logged(mmio, "gart map", &hdp_flush_steps())?;
+    let flush = flush_tlb_write(0).ok_or("no TLB flush for VMID 0")?;
+    mmio.wreg(flush.reg, flush.value);
+    Ok(run.mc_addr)
 }
 
 fn irq_step(pcid: &mut PciFunctionHandle) -> StepResult<Irq> {
@@ -230,7 +283,7 @@ fn map_step(mmio: &mut Mmio, m2: &mut M2) -> StepResult<GpuMem> {
 }
 
 /// Write a run's GART entries through BAR0 and read them back.
-fn write_gart(bar0: &mut Vram, table: u64, run: &GartRun) -> StepResult<()> {
+pub(crate) fn write_gart(bar0: &mut Vram, table: u64, run: &GartRun) -> StepResult<()> {
     for e in &run.entries {
         let [lo, hi] = pte_dwords(e.pte);
         let at = table + e.table_offset;
@@ -283,14 +336,18 @@ fn enable_step(mmio: &mut Mmio, m2: &M2, mem: &GpuMem, msi: bool) -> StepResult<
     Ok(ring)
 }
 
-fn write_all(mmio: &mut Mmio, writes: &[RegWrite]) {
+pub(crate) fn write_all(mmio: &mut Mmio, writes: &[RegWrite]) {
     for w in writes {
         mmio.wreg(w.reg, w.value);
     }
 }
 
 /// Read wptr, recover from overflow, decode every pending IV, write rptr.
-fn drain(mmio: &mut Mmio, ring: &mut IhRing, mem: &GpuMem) -> StepResult<(u32, Vec<IvEntry>)> {
+pub(crate) fn drain(
+    mmio: &mut Mmio,
+    ring: &mut IhRing,
+    mem: &GpuMem,
+) -> StepResult<(u32, Vec<IvEntry>)> {
     let raw = mem.wptr();
     let read = ring.read_wptr(raw);
     if read.overflow {
@@ -314,7 +371,7 @@ fn drain(mmio: &mut Mmio, ring: &mut IhRing, mem: &GpuMem) -> StepResult<(u32, V
     Ok((raw, entries))
 }
 
-fn log_entries(label: &str, entries: &[IvEntry]) {
+pub(crate) fn log_entries(label: &str, entries: &[IvEntry]) {
     for e in entries {
         log::info!(
             "amdgpud: M3 {label}: IV src {} data {:#x} ring {} vmid {} -> {:?}",

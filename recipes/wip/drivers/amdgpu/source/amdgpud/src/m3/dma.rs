@@ -23,21 +23,21 @@ use crate::mmio::Mmio;
 use crate::steps::StepResult;
 
 /// Engine 0: its trap is IV src 224.
-const INSTANCE: usize = 0;
+pub(crate) const INSTANCE: usize = 0;
 /// What a slot holds before the engine writes it.
-const POISON: u32 = 0xCAFE_DEAD;
+pub(crate) const POISON: u32 = 0xCAFE_DEAD;
 /// What `dma-write` asks the engine to write.
 const TEST_VALUE: u32 = 0xDEAD_BEEF;
 /// First fence sequence number: distinct from zeroed memory.
 const FENCE_START: u32 = 0xA3D0_0000;
 /// How long the engine gets for a write, a fence or a trap.
-const DMA_WAIT: Duration = Duration::from_millis(500);
+pub(crate) const DMA_WAIT: Duration = Duration::from_millis(500);
 /// How long a trap IV may trail its fence write.
 const TRAP_IV_WAIT: Duration = Duration::from_millis(20);
 /// How long the engine gets to report itself stopped.
 const STOP_WAIT: Duration = Duration::from_millis(100);
 
-fn dbg<E: std::fmt::Debug>(e: E) -> String {
+pub(crate) fn dbg<E: std::fmt::Debug>(e: E) -> String {
     format!("{e:?}")
 }
 
@@ -82,7 +82,7 @@ pub(super) fn start_step(mmio: &mut Mmio, mem: &GpuMem) -> StepResult<SdmaRing> 
 }
 
 /// Copy a submission into the ring, then hand it over with DMA_RB_WPTR.
-fn submit(
+pub(crate) fn submit(
     mmio: &mut Mmio,
     sdma: &mut SdmaRing,
     mem: &mut GpuMem,
@@ -105,7 +105,12 @@ fn submit(
 }
 
 /// How long until writeback dword `slot` holds `want`, if it does in time.
-fn wait_for(mem: &GpuMem, slot: usize, want: u32, timeout: Duration) -> Option<Duration> {
+pub(crate) fn wait_for(
+    mem: &GpuMem,
+    slot: usize,
+    want: u32,
+    timeout: Duration,
+) -> Option<Duration> {
     let start = Instant::now();
     loop {
         if mem.wb_read(slot) == want {
@@ -119,7 +124,7 @@ fn wait_for(mem: &GpuMem, slot: usize, want: u32, timeout: Duration) -> Option<D
 }
 
 /// Where the engine is: for the logs of a failure.
-fn engine_state(mmio: &mut Mmio, mem: &GpuMem, sdma: &SdmaRing) -> String {
+pub(crate) fn engine_state(mmio: &mut Mmio, mem: &GpuMem, sdma: &SdmaRing) -> String {
     format!(
         "DMA_RB_RPTR {:#x}, rptr writeback {:#x}, wptr {:#x}, DMA_STATUS {:#010x}",
         mmio.rreg(regs::DMA_RB_RPTR),
@@ -206,7 +211,7 @@ pub(super) fn trap_step(
 }
 
 /// Drain the IH ring until a trap IV of ours shows up, or `TRAP_IV_WAIT`.
-fn drain_until_trap(
+pub(crate) fn drain_until_trap(
     mmio: &mut Mmio,
     ring: &mut IhRing,
     mem: &GpuMem,
