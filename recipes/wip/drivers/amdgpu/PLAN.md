@@ -555,8 +555,11 @@ was written, so INFO now reports the programmed values as Linux does
 (tile modes too) and logs a mismatch. And driver-graphics registers every
 scheme as a display with inputd: VTs 1 and 2 moved to the render-only node
 and fbbootlogd/fbcond aborted on its missing dumb-buffer capability (serial
-unaffected). A render-only flag in driver-graphics fixes it (M5c, outside
-this directory).
+unaffected). Fixed by `redox-graphics-render-only.patch` (base): an adapter
+whose `render_only()` is true does not register with inputd nor disable
+graphical debug. Second run: console stays on vesad (login prompt, no
+fbcond/fbbootlogd abort), INFO reports GB_ADDR_CONFIG 0x12011003 while the
+register reads 0x10000000, amdgpu-info PASS.
 
 **M5b Buffers, VM, submission.** GEM_CREATE (GTT, then VRAM), GEM_MMAP,
 per-client VM (VMID 1-15 page tables, `amdgpu_vm.c`), GEM_VA, CTX, BO_LIST,

@@ -85,6 +85,11 @@ impl GraphicsAdapter for AmdgpuAdapter {
         info::driver_version()
     }
 
+    fn render_only(&self) -> bool {
+        // No display until M1: keep VTs and the console on vesad.
+        true
+    }
+
     fn init(&mut self, _objects: &mut KmsObjects<Self>) {
         // Render-only until M1: no CRTCs, planes or connectors.
     }
