@@ -3,11 +3,19 @@
 //! Corresponds to Linux drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c
 //! (`check_atom_bios`) and atom.c (`amdgpu_atom_parse`, table lookups), with
 //! layouts from drivers/gpu/drm/amd/include/atombios.h. All three are MIT.
-//! This is a re-implementation from the structure definitions, not a copy.
+//! This is a re-implementation from the structure definitions, not a copy,
+//! except [`interp`], a port of atom.c that keeps AMD's MIT notice.
 
+mod firmware_info;
+pub mod interp;
 mod rom;
+mod strings;
 mod tables;
 
+pub use firmware_info::{
+    AsicInitParams, FirmwareInfo, FirmwareVramUsage, DEFAULT_SCRATCH_BYTES, MAX_SCRATCH_BYTES,
+};
+pub use interp::{AtomHost, ExecError, Interpreter};
 pub use rom::{AtomRomHeader, AtomSignature, TableHeader, VbiosImage};
 pub use tables::{CommandTable, DataTable, MasterTable};
 
@@ -35,6 +43,8 @@ pub mod data {
     pub const POWERPLAY_INFO: usize = 15;
     /// Object_Header: connector/encoder/router objects for display.
     pub const OBJECT_HEADER: usize = 22;
+    /// IndirectIOAccess: the IIO methods the interpreter runs (atom.h ATOM_DATA_IIO_PTR).
+    pub const INDIRECT_IO_ACCESS: usize = 23;
     /// VRAM_Info: memory type and MC settings.
     pub const VRAM_INFO: usize = 28;
     /// VoltageObjectInfo: voltage regulators.

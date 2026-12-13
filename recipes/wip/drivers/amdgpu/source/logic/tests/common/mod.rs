@@ -3,6 +3,9 @@
 //! drivers/gpu/drm/amd/include/atombios.h (MIT).
 #![allow(dead_code, clippy::indexing_slicing)]
 
+pub mod asm;
+pub mod host;
+
 pub const IMAGE_SIZE: usize = 0x1000;
 pub const PCIR_OFFSET: usize = 0x100;
 pub const ROM_HEADER_OFFSET: usize = 0x200;

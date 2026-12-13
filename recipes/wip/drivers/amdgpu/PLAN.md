@@ -1,7 +1,8 @@
 # amdgpu for Redox: native Rust driver for AMD GCN, Southern Islands first
 
-Status: planning + M0 started (host-tested logic crate). Nothing is cooked or
-wired into an image yet.
+Status: M0 host-testable part done (logic crate: VBIOS/VFCT parsing, ATOM
+interpreter, FirmwareInfo/ASIC_Init, SI POST detection; `amdgpud` M0 skeleton).
+M0 hardware steps open. Nothing is cooked or wired into an image yet.
 
 ## 1. Goal and fixed decisions
 
@@ -99,8 +100,8 @@ recipes/wip/drivers/amdgpu/
   PLAN.md
   source/logic/     amdgpu-logic: no_std, no deps, host `cargo test`
                     (parsers, address math, packet encoders, ioctl decoders)
-  source/amdgpud/   (later) the daemon: pcid attach, MMIO, IRQ, DMA,
-                    GraphicsAdapter impl, IP blocks
+  source/amdgpud/   the daemon (M0 skeleton): pcid attach, MMIO BAR, VBIOS
+                    acquisition, POST; later IRQ, DMA, GraphicsAdapter, IP blocks
   recipe.toml       (later, not cooked yet)
 ```
 
@@ -140,12 +141,51 @@ Legend: **H** = host-testable in `amdgpu-logic`; **V** = needs VFIO/bare metal.
   `/scheme/acpi/tables/VFCT` (acpid exposes tables), else the ROM BAR via
   pcid config space, else `SMC`/`ROM_INDEX` read (`si_read_bios_from_rom`).
 - Steps: (a) DONE: image/ROM header/master tables/table headers, VFCT parser,
-  SI PCI IDs (H). (b) FirmwareInfo / GPIO_I2C / Object_Header / VRAM_Info
-  data-table decoders (H). (c) **ATOM bytecode interpreter** (`atom.c`
-  port) against `RegisterIo`, with synthetic bytecode tests (H); needed to
-  run `ASIC_Init` because the passed-through GPU is not POSTed by the guest.
-  (d) daemon attach: read `mmCONFIG_MEMSIZE`, `GRBM_STATUS`, print VBIOS
-  part number, POST if `amdgpu_device_need_post` (V).
+  SI PCI IDs (H). (b) DONE for M0: FirmwareInfo (boot sclk/mclk, reference
+  clock, pixel PLL limits), ASIC_INIT_PARAMETERS, VRAM_UsageByFirmware (sizes
+  the interpreter's FB scratch), VBIOS part number / build date (H).
+  GPIO_I2C / Object_Header / VRAM_Info decoders move to M1/M2 where they are
+  used. (c) DONE: **ATOM bytecode interpreter** (`logic/src/atom/interp/`, a
+  port of atom.c keeping AMD's MIT notice) against `trait AtomHost`
+  (MM reg read/write, PLL/MC defaulting to no-ops like amdgpu's `cail_*`,
+  udelay); `Interpreter::asic_init` = `amdgpu_atom_asic_init` (H).
+  (d) SKELETON: `source/amdgpud` attaches through pcid, maps BAR2 (SI rmmio;
+  CIK+ would be BAR5), takes the VBIOS from `/scheme/acpi/tables/VFCT-*`,
+  then the expansion ROM BAR, then `--vbios <file>`/`AMDGPUD_VBIOS`, logs
+  identity, runs ASIC_Init when `CONFIG_MEMSIZE` (0x150A) reads 0 or
+  0xffffffff (Linux `amdgpu_device_need_post` for pre-CIK), logs VRAM size,
+  then exits (V: not run yet).
+
+M0 interpreter notes (differences from atom.c are all about untrusted input):
+- All 126 opcodes of atom.c's `opcode_table` are implemented with its
+  semantics (attribute byte, src/dst alignment via `atom_dst_to_src`, WS
+  specials, FB scratch window, data-block IDs, `SET_PORT` + IIO methods incl.
+  atom.c's read-0x7F / write-0xFF method lookup, MM register 0 write `<< 2`).
+  REPEAT / SAVE_REG / RESTORE_REG are no-ops consuming no operands, exactly
+  as atom.c ("unimplemented!"); PCI and SYSIO ports ignore accesses as
+  atom.c does. Opcode 0 / >= 127 ends the table without error (atom.c).
+- Every fetch is bounds-checked (out of image -> `ExecError::OutOfBounds`);
+  atom.c's 20 s same-jump-target timer is replaced by an instruction budget
+  per top-level call (default 2^26, `set_instruction_budget`); CALL_TABLE
+  depth limit 32 (atom.c); shifts >= 32 give 0 (C UB); the parameter space is
+  a slice whose length is enforced in dwords (Linux callers pass bytes); FB
+  scratch capped at 1 MiB.
+- Tests: hand-assembled tables (`logic/tests/common/asm.rs`, opcode numbers
+  written down independently from atom.c) against a recording fake host;
+  a seeded fuzz test over random images (3000 iterations by default,
+  `ATOM_FUZZ_ITERS` for soaks; 200k iterations ran clean in release).
+
+Still needing hardware (VFIO/bare metal) for M0:
+1. Run `amdgpud` on 02:00.0 under VFIO: check pcid gives BAR2 = 256 KiB MMIO,
+   the ROM BAR path (QEMU `romfile=`) or `--vbios` delivers the image, and
+   ASIC_Init completes (`CONFIG_MEMSIZE` becomes 2048).
+2. Bare metal: VFCT lookup by bus number (pcid's numbering vs. the
+   firmware's), and that the boot GPU is reported as already posted.
+3. Confirm registers past BAR2 via PCIE_INDEX/DATA (current Linux
+   `amdgpu_device_rreg`) behave on SI; older amdgpu used MM_INDEX/MM_DATA.
+4. Not ported yet: `si_read_bios_from_rom` (SMC ROM_INDEX/ROM_DATA) as a 4th
+   VBIOS source, ATOM scratch-register setup (`amdgpu_atombios_scratch_regs_init`),
+   and a recipe.toml / pcid-spawner installation of `config.toml`.
 
 ### M1 Display: DCE6 modeset of a linear framebuffer (replaces vesad on this GPU)
 - Linux: `dce_v6_0.c` (crtc/encoder/connector/plane, `dce_v6_0_crtc_do_set_base`),
@@ -299,7 +339,10 @@ SET_CLIENT_CAP, GEM_CLOSE (virtio path), PRIME_*.
 
 ## 9. Testing strategy
 
-- Host: `cargo test` in `source/logic` via the podman helper. Synthetic
+- Host: `cargo test` in `source/logic` via the podman helper (98 tests at
+  end of M0's host part; `cargo clippy --all-targets -D warnings` and
+  `cargo fmt --check` clean). The daemon is only type-checked for
+  `x86_64-unknown-redox` (`cargo check -Zbuild-std`), never run on the host. Synthetic
   fixtures only (no AMD VBIOS or firmware bytes in the repo). Target >= 80%
   line coverage of `amdgpu-logic` (no llvm-cov in the container yet; adding
   `llvm-tools` to the shared toolchain needs the user's OK).
