@@ -230,6 +230,46 @@ impl Device {
         }
     }
 
+    /// GEM_CLOSE of `bo` (`amdgpu_gem_object_close`): unmap it from the
+    /// client's VM once the client's own jobs are done (only they use this
+    /// VM; other clients' work is not waited for).
+    pub(crate) fn buffer_closed(&mut self, client: u64, bo: &Arc<GemBo>) {
+        let Some(c) = self.users.clients.get(&client) else {
+            return;
+        };
+        let mapped =
+            c.vm.as_ref()
+                .is_some_and(|vm| vm.space.iter().any(|e| Arc::ptr_eq(&e.bo, bo)));
+        if !mapped {
+            return;
+        }
+        if let Some(seq) = c.last_seq {
+            if !self.wait_seq(seq, IDLE_WAIT) {
+                // The mappings (and so the BO) stay until the VM is freed;
+                // the VA stays taken.
+                log::warn!(
+                    "amdgpud: client {client}: GEM_CLOSE: its jobs did not finish; the BO stays mapped"
+                );
+                return;
+            }
+        }
+        let gone = match self
+            .users
+            .clients
+            .get_mut(&client)
+            .and_then(|c| c.vm.as_mut())
+        {
+            Some(vm) => vm.space.remove_where(|b| Arc::ptr_eq(b, bo)),
+            None => Vec::new(),
+        };
+        let n = gone.len();
+        if let Err(e) = self.clear_ptes(client, gone) {
+            log::warn!("amdgpud: client {client}: GEM_CLOSE unmap: {e:?}");
+        } else {
+            log::debug!("amdgpud: client {client}: GEM_CLOSE unmapped {n} range(s)");
+        }
+    }
+
     /// Free `client`'s VM: its tables, its VMID, its mappings' BOs. The
     /// caller made sure no job of the client runs.
     pub(crate) fn free_vm(&mut self, client: u64) {

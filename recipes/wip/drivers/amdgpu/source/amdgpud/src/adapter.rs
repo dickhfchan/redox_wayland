@@ -119,6 +119,10 @@ impl GraphicsAdapter for AmdgpuAdapter {
         Err(Error::new(EINVAL))
     }
 
+    fn buffer_closed(&mut self, client_id: u64, buffer: &std::sync::Arc<GemBo>) {
+        self.dev.buffer_closed(client_id, buffer);
+    }
+
     fn client_closed(&mut self, client_id: u64) {
         self.dev.client_closed(client_id);
     }

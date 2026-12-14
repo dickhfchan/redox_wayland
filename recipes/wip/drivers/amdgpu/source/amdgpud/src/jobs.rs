@@ -121,7 +121,7 @@ impl Device {
     }
 
     /// Wait up to `limit` for fence `seq`; whether it signaled.
-    fn wait_seq(&mut self, seq: u32, limit: Duration) -> bool {
+    pub(crate) fn wait_seq(&mut self, seq: u32, limit: Duration) -> bool {
         let start = Instant::now();
         loop {
             self.service();

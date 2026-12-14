@@ -60,7 +60,14 @@ fn ctx(fd: &File, op: u32, id: u32) -> Result<u32, usize> {
     Ok(u32_at(&p, 0))
 }
 
-fn gem_va(fd: &File, op: u32, handle: u32, va: u64, offset: u64, size: u64) -> Result<(), usize> {
+pub(super) fn gem_va(
+    fd: &File,
+    op: u32,
+    handle: u32,
+    va: u64,
+    offset: u64,
+    size: u64,
+) -> Result<(), usize> {
     let mut p = [0u8; 40];
     p[0..4].copy_from_slice(&handle.to_le_bytes());
     p[8..12].copy_from_slice(&op.to_le_bytes());

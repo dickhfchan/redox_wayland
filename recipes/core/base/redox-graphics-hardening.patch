@@ -1,0 +1,320 @@
+diff --git a/drivers/graphics/driver-graphics/src/handle.rs b/drivers/graphics/driver-graphics/src/handle.rs
+--- a/drivers/graphics/driver-graphics/src/handle.rs
++++ b/drivers/graphics/driver-graphics/src/handle.rs
+@@ -7,7 +7,7 @@
+ use graphics_ipc::redox_uapi_exts::RedoxDrmEventConnectorHotplug;
+ use redox_scheme::CallerCtx;
+ use scheme_utils::{FpathWriter, ResourceSync};
+-use syscall::{EFAULT, EINVAL, ENOENT, Error, EventFlags, MapFlags, Result};
++use syscall::{EFAULT, EINVAL, ENOENT, Error, EventFlags, MapFlags, MunmapFlags, Result};
+ 
+ use crate::buffer::DrmBuffer;
+ use crate::kms::framebuffer::{KmsFramebuffer, disable_planes_with_fb};
+@@ -35,6 +35,8 @@
+     pub(crate) fbs: BTreeMap<KmsObjectId, KmsRcObjectRef<KmsFramebuffer<T>>>,
+     pub(crate) next_buffer_id: u32,
+     pub(crate) buffers: HashMap<u32, Arc<T::Buffer>>,
++    /// Buffers mapped into the client, kept until unmapped.
++    mappings: crate::mappings::Mappings<Arc<T::Buffer>>,
+     events: VecDeque<Box<[u8]>>,
+     requested_events: EventFlags,
+     notified_read: bool,
+@@ -54,6 +56,7 @@
+             fbs: BTreeMap::new(),
+             next_buffer_id: 0,
+             buffers: HashMap::new(),
++            mappings: Default::default(),
+             events: VecDeque::new(),
+             requested_events: EventFlags::empty(),
+             notified_read: true,
+@@ -154,7 +157,7 @@
+             scheme_data.active_vt,
+             &mut scheme_data.vts,
+             self,
+-            metadata[0],
++            *metadata.first().ok_or(Error::new(EINVAL))?,
+             payload,
+         );
+         scheme_data.objects.remove_all_deferred();
+@@ -175,7 +178,7 @@
+             scheme_data.active_vt,
+             &mut scheme_data.vts,
+             self,
+-            metadata[0],
++            *metadata.first().ok_or(Error::new(EINVAL))?,
+             handles,
+             payload,
+         );
+@@ -191,6 +194,7 @@
+         _flags: MapFlags,
+     ) -> syscall::Result<usize> {
+         // log::trace!("KSMSG MMAP {} {:?} {} {}", id, _flags, _offset, _size);
++        let buffer_id = (offset as usize / MAP_FAKE_OFFSET_MULTIPLIER) as u32;
+         let framebuffer = self
+             .buffers
+             .get(&((offset as usize / MAP_FAKE_OFFSET_MULTIPLIER) as u32))
+@@ -202,10 +206,30 @@
+         if (offset as usize).checked_add(size).is_none_or(|end| end > limit) {
+             return Err(Error::new(EINVAL));
+         }
+-        let ptr = T::map_dumb_buffer(&mut scheme_data.adapter, framebuffer);
++        let framebuffer = framebuffer.clone();
++        let ptr = T::map_dumb_buffer(&mut scheme_data.adapter, &framebuffer);
++        self.mappings
++            .map(buffer_id, size as u64, syscall::PAGE_SIZE as u64, framebuffer);
+         Ok(unsafe { ptr.add(offset as usize) } as usize)
+     }
+ 
++    fn munmap(
++        &mut self,
++        _scheme_data: &mut Self::SchemeData,
++        offset: u64,
++        size: usize,
++        _flags: MunmapFlags,
++    ) -> syscall::Result<()> {
++        let buffer_id = (offset as usize / MAP_FAKE_OFFSET_MULTIPLIER) as u32;
++        if !self
++            .mappings
++            .unmap(buffer_id, size as u64, syscall::PAGE_SIZE as u64)
++        {
++            log::warn!("driver-graphics: munmap of {size:#x} bytes at {offset:#x}: not mapped");
++        }
++        Ok(())
++    }
++
+     fn on_close(self, scheme_data: &mut Self::SchemeData) {
+         for &fb_id in self.fbs.keys() {
+             disable_planes_with_fb(
+@@ -227,7 +251,6 @@
+         _ctx: &CallerCtx,
+     ) -> Result<scheme_utils::ResourceOpenResult<Self::ResourceEnum>> {
+         use redox_ioctl::drm as ipc;
+-        assert!(!buf.is_empty());
+         if buf.len() != 16 {
+             return Err(Error::new(EINVAL));
+         }
+diff --git a/drivers/graphics/driver-graphics/src/lib.rs b/drivers/graphics/driver-graphics/src/lib.rs
+--- a/drivers/graphics/driver-graphics/src/lib.rs
++++ b/drivers/graphics/driver-graphics/src/lib.rs
+@@ -30,6 +30,7 @@
+ mod buffer;
+ mod handle;
+ mod ioctl;
++mod mappings;
+ pub mod kms;
+ 
+ #[derive(Debug, Copy, Clone)]
+@@ -161,6 +162,11 @@
+     /// A client got a handle to a buffer created by another client (PRIME import).
+     fn buffer_imported(&mut self, _client_id: u64, _buffer: &Self::Buffer) {}
+ 
++    /// A client closed a GEM handle (GEM_CLOSE): drop what the driver keeps
++    /// for it in that client (Linux's `gem_close_object`, e.g. GPU VA
++    /// mappings). Mappings into the client's memory keep the buffer alive.
++    fn buffer_closed(&mut self, _client_id: u64, _buffer: &Arc<Self::Buffer>) {}
++
+     /// A client closed its DRM handle.
+     fn client_closed(&mut self, _client_id: u64) {}
+ }
+diff --git a/drivers/graphics/driver-graphics/src/ioctl/mod.rs b/drivers/graphics/driver-graphics/src/ioctl/mod.rs
+--- a/drivers/graphics/driver-graphics/src/ioctl/mod.rs
++++ b/drivers/graphics/driver-graphics/src/ioctl/mod.rs
+@@ -16,6 +16,15 @@
+ mod plane;
+ mod property;
+ 
++/// A GEM handle was closed: tell the driver once no other handle of the
++/// client names the buffer (PRIME import and GETFB hand out new handles
++/// for a buffer the client may already hold; Linux reuses the handle).
++fn closed<T: GraphicsAdapter>(adapter: &mut T, handle: &DrmHandle<T>, buffer: &Arc<T::Buffer>) {
++    if !handle.buffers.values().any(|b| Arc::ptr_eq(b, buffer)) {
++        adapter.buffer_closed(handle.id, buffer);
++    }
++}
++
+ pub(crate) fn call_ioctl<T: GraphicsAdapter>(
+     adapter: &mut T,
+     objects: &mut KmsObjects<T>,
+@@ -148,16 +157,19 @@
+             }
+ 
+             // FIXME use a better scheme for creating map offsets
+-            assert!(handle.buffers[&buffer_id].size() < MAP_FAKE_OFFSET_MULTIPLIER);
++            if handle.buffers[&buffer_id].size() >= MAP_FAKE_OFFSET_MULTIPLIER {
++                return Err(Error::new(syscall::E2BIG));
++            }
+ 
+             data.set_offset((buffer_id as usize * MAP_FAKE_OFFSET_MULTIPLIER) as u64);
+ 
+             Ok(0)
+         }),
+         ipc::MODE_DESTROY_DUMB => ipc::DrmModeDestroyDumb::with(payload, |data| {
+-            if handle.buffers.remove(&data.handle()).is_none() {
++            let Some(buffer) = handle.buffers.remove(&data.handle()) else {
+                 return Err(Error::new(ENOENT));
+-            }
++            };
++            closed(adapter, handle, &buffer);
+             Ok(0)
+         }),
+         ipc::MODE_GET_PLANE_RES => ipc::DrmModeGetPlaneRes::with(payload, |data| {
+@@ -195,9 +207,10 @@
+ 
+         redox_ioctl::virtgpu::GEM_CLOSE => {
+             redox_ioctl::virtgpu::DrmGemClose::with(payload, |data| {
+-                if handle.buffers.remove(&data.handle()).is_none() {
++                let Some(buffer) = handle.buffers.remove(&data.handle()) else {
+                     return Err(Error::new(ENOENT));
+-                }
++                };
++                closed(adapter, handle, &buffer);
+                 Ok(0)
+             })
+         }
+diff --git a/drivers/graphics/driver-graphics/src/ioctl/plane.rs b/drivers/graphics/driver-graphics/src/ioctl/plane.rs
+--- a/drivers/graphics/driver-graphics/src/ioctl/plane.rs
++++ b/drivers/graphics/driver-graphics/src/ioctl/plane.rs
+@@ -93,7 +93,7 @@
+     objects: &mut KmsObjects<T>,
+     mut data: redox_ioctl::drm::DrmModeGetPlane<'_>,
+ ) -> Result<usize, Error> {
+-    let plane = objects.get_plane(KmsObjectId(data.plane_id())).unwrap();
++    let plane = objects.get_plane(KmsObjectId(data.plane_id()))?;
+     let state = plane.state.lock().unwrap();
+ 
+     data.set_crtc_id(state.crtc_id.map_or(0, |id| id.0));
+diff --git a/drivers/graphics/driver-graphics/src/ioctl/framebuffer.rs b/drivers/graphics/driver-graphics/src/ioctl/framebuffer.rs
+--- a/drivers/graphics/driver-graphics/src/ioctl/framebuffer.rs
++++ b/drivers/graphics/driver-graphics/src/ioctl/framebuffer.rs
+@@ -17,7 +17,8 @@
+     let (bpp, depth) = match fb.pixel_format {
+         DrmFourcc::Xrgb8888 => (32, 24),
+         DrmFourcc::Argb8888 => (32, 32),
+-        _ => todo!(),
++        // GETFB answers only in bpp/depth; ADDFB2 takes other formats.
++        _ => return Err(Error::new(EINVAL)),
+     };
+ 
+     handle.next_buffer_id += 1;
+diff --git a/drivers/graphics/driver-graphics/src/mappings.rs b/drivers/graphics/driver-graphics/src/mappings.rs
+new file mode 100644
+--- /dev/null
++++ b/drivers/graphics/driver-graphics/src/mappings.rs
+@@ -0,0 +1,117 @@
++//! The buffers a client has mapped. A mapping holds the scheme file open
++//! and the kernel reports each unmap (whole or part of a mapping, always
++//! in whole pages, at the file offset of the part) through `munmap`, so a
++//! buffer stays alive while any page of it is mapped, even after
++//! GEM_CLOSE: freed memory is never reachable through a stale mapping
++//! (Linux's vma holds its GEM object the same way). Counted in pages per
++//! buffer id, which the fake offset encodes.
++use std::collections::HashMap;
++
++/// Mapped pages per buffer id, and what they keep alive.
++#[derive(Debug)]
++pub(crate) struct Mappings<B> {
++    by_id: HashMap<u32, (u64, B)>,
++}
++
++impl<B> Default for Mappings<B> {
++    fn default() -> Self {
++        Self {
++            by_id: HashMap::new(),
++        }
++    }
++}
++
++fn pages(bytes: u64, page: u64) -> u64 {
++    bytes.div_ceil(page)
++}
++
++impl<B> Mappings<B> {
++    /// A mapping of `size` bytes of buffer `id` was made (the kernel maps
++    /// whole pages: a partial last page counts).
++    pub(crate) fn map(&mut self, id: u32, size: u64, page: u64, buffer: B) {
++        let n = pages(size, page);
++        if n == 0 {
++            return;
++        }
++        self.by_id.entry(id).or_insert((0, buffer)).0 += n;
++    }
++
++    /// `size` bytes of buffer `id` were unmapped. Returns whether that many
++    /// pages were mapped; the buffer is dropped with its last page.
++    pub(crate) fn unmap(&mut self, id: u32, size: u64, page: u64) -> bool {
++        let n = pages(size, page);
++        let Some(entry) = self.by_id.get_mut(&id) else {
++            return false;
++        };
++        if entry.0 < n {
++            return false;
++        }
++        entry.0 -= n;
++        if entry.0 == 0 {
++            self.by_id.remove(&id);
++        }
++        true
++    }
++
++    /// Pages mapped of buffer `id`.
++    #[cfg(test)]
++    pub(crate) fn pages_of(&self, id: u32) -> u64 {
++        self.by_id.get(&id).map_or(0, |e| e.0)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::Mappings;
++    use std::rc::Rc;
++
++    const PAGE: u64 = 4096;
++
++    #[test]
++    fn a_buffer_lives_while_any_page_is_mapped() {
++        let b = Rc::new(7);
++        let mut m = Mappings::default();
++        m.map(1, 0x3000, PAGE, b.clone());
++        assert_eq!(Rc::strong_count(&b), 2);
++        assert!(m.unmap(1, 0x1000, PAGE)); // the middle page
++        assert!(m.unmap(1, 0x1000, PAGE));
++        assert_eq!(Rc::strong_count(&b), 2);
++        assert!(m.unmap(1, 0x1000, PAGE));
++        assert_eq!(Rc::strong_count(&b), 1);
++    }
++
++    #[test]
++    fn an_unaligned_mapping_is_released_by_the_kernels_page_unmap() {
++        // mmap of pitch*height bytes; munmap comes in whole pages.
++        let b = Rc::new(7);
++        let mut m = Mappings::default();
++        m.map(2, 0x1800, PAGE, b.clone());
++        assert_eq!(m.pages_of(2), 2);
++        assert!(m.unmap(2, 0x2000, PAGE));
++        assert_eq!(Rc::strong_count(&b), 1);
++    }
++
++    #[test]
++    fn overlapping_mappings_of_one_buffer_add_up() {
++        let b = Rc::new(7);
++        let mut m = Mappings::default();
++        m.map(3, 0x2000, PAGE, b.clone());
++        m.map(3, 0x2000, PAGE, b.clone());
++        assert!(m.unmap(3, 0x1000, PAGE));
++        assert!(m.unmap(3, 0x2000, PAGE));
++        assert_eq!(Rc::strong_count(&b), 2);
++        assert!(m.unmap(3, 0x1000, PAGE));
++        assert_eq!(Rc::strong_count(&b), 1);
++    }
++
++    #[test]
++    fn unknown_or_excess_unmaps_are_reported() {
++        let mut m = Mappings::default();
++        m.map(4, 0x1000, PAGE, ());
++        assert!(!m.unmap(5, 0x1000, PAGE));
++        assert!(!m.unmap(4, 0x2000, PAGE));
++        assert_eq!(m.pages_of(4), 1);
++        m.map(6, 0, PAGE, ());
++        assert_eq!(m.pages_of(6), 0);
++    }
++}

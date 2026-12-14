@@ -210,9 +210,10 @@ static void jobs(amdgpu_device_handle dev)
 	for (unsigned job = 0; job < 2; job++) {
 		unsigned n = write_data(ib.cpu, dst.va + 4 * job, MAGIC + job);
 		uint64_t seq = 0;
-		struct timespec t0, t1;
+		struct timespec t0, ts, t1;
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		r = submit(dev, ctx, &ib, n, &fence, FENCE_SLOT, bos, 3, &seq);
+		clock_gettime(CLOCK_MONOTONIC, &ts);
 		if (!check(r == 0, "amdgpu_cs_submit_raw2 (BO_HANDLES, FENCE, IB)")) {
 			say("submit: %d", r);
 			break;
@@ -224,9 +225,10 @@ static void jobs(amdgpu_device_handle dev)
 		r = amdgpu_cs_query_fence_status(&f, 2000000000ull, 0, &expired);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		long us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000;
+		long sub = (ts.tv_sec - t0.tv_sec) * 1000000L + (ts.tv_nsec - t0.tv_nsec) / 1000;
 		check(r == 0 && expired, "amdgpu_cs_query_fence_status: signaled");
-		say("job %u: handle %" PRIu64 ", %ld us, dst %#x, user fence %" PRIu64, job, seq,
-		    us, d[job], *uf);
+		say("job %u: handle %" PRIu64 ", %ld us (submit %ld us), dst %#x, user fence %" PRIu64,
+		    job, seq, us, sub, d[job], *uf);
 		check(d[job] == MAGIC + job, "the GPU wrote the word");
 		check(*uf == seq, "the user fence holds the job's handle");
 	}

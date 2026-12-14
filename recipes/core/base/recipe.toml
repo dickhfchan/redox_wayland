@@ -19,6 +19,9 @@ patches = [
     # driver-graphics: mmap stays inside the buffer; an unknown offset is
     # EINVAL instead of a panic
     "redox-graphics-mmap-bounds.patch",
+    # driver-graphics: mapped buffers live until munmap, a GEM_CLOSE hook for drivers,
+    # no panics on calls without metadata, plain dups, unknown planes, big dumb maps
+    "redox-graphics-hardening.patch",
 ]
 
 [build]

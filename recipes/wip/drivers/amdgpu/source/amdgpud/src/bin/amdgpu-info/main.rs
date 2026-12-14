@@ -17,6 +17,7 @@ use amdgpu_logic::uapi::abi::*;
 use syscall::CallFlags;
 
 mod gem;
+mod harden;
 mod submit;
 
 const NODE: &str = "/scheme/display.amdgpu/1";
@@ -401,6 +402,7 @@ fn main() {
     bad_requests(&mut out, &fd);
     gem::run(&mut out, &fd);
     submit::run(&mut out, &fd);
+    harden::run(&mut out, &fd);
     drm_test(&mut out);
     let verdict = if out.failed == 0 { "PASS" } else { "FAIL" };
     out.say(&format!("{} check(s) failed", out.failed));

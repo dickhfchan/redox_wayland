@@ -678,11 +678,22 @@ two hardware steps:
   BO alloc/map/VA, `amdgpu_cs_submit` with a user fence,
   `amdgpu_cs_query_fence_status`), as libdrm's CUnit `amdgpu_test` needs
   CUnit, which Redox lacks.
-- **M5c2 syncobjs and hardening.** driver-graphics: SYNCOBJ_* (binary,
-  then timeline), driver-graphics' panics on malformed calls (M5a's
-  accepted risk), the GEM_CLOSE hook (M5b2's accepted risk), the
-  VRAM-mapping revocation (M5b1's); the driver: SYNCOBJ_IN/OUT chunks,
-  FENCE_TO_HANDLE.
+- **M5c2a hardening.** All in driver-graphics, as the base patch `redox-graphics-hardening.patch`, plus amdgpud:
+  - **Mappings keep their BO.** A client mapping holds the scheme file open (the kernel's `GrantFileRef`) and is reported back through `munmap` (`kfunmap`). So each handle keeps the BO of every mapped range until that range is unmapped, as Linux's vma keeps its GEM reference.
+    - Fixes M5b1's risk: freed VRAM still mapped by a client after GEM_CLOSE.
+    - The range bookkeeping is a pure module, tested on the host.
+  - **GEM_CLOSE hook.** `GraphicsAdapter::buffer_closed(client, &buffer)`. amdgpud uses it to unmap the BO from the client's VM, as `amdgpu_gem_object_close` does (M5b2's risk).
+  - **No panics on client input:**
+    - a call with no metadata
+    - a dup with an empty buffer
+    - GET_PLANE with an unknown id
+  - **Latency.** amdgpu-drm-test times submit and wait separately: 3 ms through libdrm, against 0.2 ms for amdgpu-info's raw calls.
+  - **Hardware.** amdgpu-info checks:
+    - VRAM usage stays up after GEM_CLOSE of a mapped BO, and drops after munmap.
+    - A closed BO's VA can be mapped again.
+    - The malformed calls are refused and the node keeps serving.
+- **M5c2b syncobjs.** driver-graphics: SYNCOBJ_* (binary, then
+  timeline); the driver: SYNCOBJ_IN/OUT chunks, FENCE_TO_HANDLE.
 
 **M5d Mesa.** radeonsi, then RADV (needs the R3 decision on LLVM or a
 newer Mesa with ACO-only builds).
@@ -871,3 +882,22 @@ the `amdgpu` branch, and whether to add `llvm-tools` for coverage.
      - `amdgpu_bo_wait_for_idle` reports idle.
      - The VM is freed on close.
 5. PASS on hardware, twice. amdgpu-drm-test reported 0 failed checks and amdgpu-info `RESULT: PASS`. Through libdrm, each job takes 2.6–4.3 ms from submit to its fence being seen, against M5b2's 100 µs in the driver; M5c2 looks at the submit/wait path.
+
+**M5c2a review (before hardware).**
+- Fixed:
+  - **Mapping bookkeeping.** It recorded the unaligned mmap size, but the kernel unmaps whole pages, so pitch×height mappings never matched and leaked for the life of the fd. It is now an exact page count per buffer id; the fake offset encodes the id.
+    - Host tests cover an unaligned map, overlapping maps and partial unmaps.
+    - amdgpu-info maps the VRAM BO with an unaligned length.
+  - **GEM_CLOSE waits only for the client's own last job.** Other VMIDs never use the client's VM. If that wait fails it logs at warn, and the VA stays taken.
+  - **The close hook runs only when no other handle of the client names the BO.** PRIME import and GETFB hand out a second handle for a buffer the client may already hold; Linux reuses the handle.
+  - **GETFB of a format other than XRGB/ARGB8888 was a `todo!()` panic.** It is now EINVAL.
+- Corrected: amdgpu-info no longer claims to test a call without metadata or a plain dup. Neither reaches the scheme: redox-scheme always delivers metadata, and the kernel answers an empty dup itself.
+- Accepted:
+  - A mapping that fails in the kernel after `mmap_prep` keeps its pages counted until the fd closes.
+  - Panics that depend on the driver: `set_plane(..).unwrap()` in `disable_planes_with_fb`, and dumb-buffer OOM.
+  - GEM_VA's own idle waits are still global.
+- **Hardware: PASS.**
+  - The mapped VRAM BO (unaligned length) stays allocated and readable after GEM_CLOSE, and is freed at munmap: usage drops by 64 KiB.
+  - A closed BO's VA maps again.
+  - GETPLANE of an unknown plane is refused and the node keeps serving.
+  - The libdrm jobs take 2.6 and 3.9 ms, with submit only 193 and 71 µs. The time is in the wait. M5c2b times a job without the FENCE chunk to tell user-fence GPU cost from the libdrm wait path.
