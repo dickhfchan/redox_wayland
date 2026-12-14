@@ -83,6 +83,9 @@ pub struct Job<'a> {
     pub prev_seq: u32,
     /// The previous job was from another context.
     pub ctx_switch: bool,
+    /// The user fence: MC address and the 64-bit value (the job's handle)
+    /// written there, without an interrupt, before the ring's fence.
+    pub user_fence: Option<(u64, u64)>,
 }
 
 /// `gfx_v6_0_ring_emit_pipeline_sync`: wait until the ring's fence reads
@@ -145,7 +148,7 @@ pub fn job_frame(job: &Job<'_>) -> Result<Vec<u32>, GfxError> {
     if job.ibs.is_empty() {
         return Err(GfxError::Empty);
     }
-    let mut d = Vec::with_capacity(96 + 6 * job.ibs.len());
+    let mut d = Vec::with_capacity(110 + 6 * job.ibs.len());
     d.extend(pipeline_sync_packets(job.fence_addr, job.prev_seq)?);
     d.extend(vm_flush_packets(job.vmid, job.pd_addr)?);
     d.extend(hdp_flush_packets());
@@ -165,6 +168,9 @@ pub fn job_frame(job: &Job<'_>) -> Result<Vec<u32>, GfxError> {
         switch = false;
     }
     d.extend(hdp_invalidate_packets());
+    if let Some((addr, value)) = job.user_fence {
+        d.extend(fence_packets(addr, value, true, false)?);
+    }
     d.extend(fence_packets(
         job.fence_addr,
         u64::from(job.seq),

@@ -1,0 +1,16 @@
+# M5c1 hardware test: amdgpud driven through libdrm_amdgpu and relibc's
+# amdgpu ioctl marshalling (amdgpu-info starts it; see ../amdgpu/PLAN.md).
+[package]
+description = "libdrm_amdgpu client test for amdgpud: device init, BOs, VA, CS with a user fence"
+
+[build]
+template = "custom"
+dependencies = ["libdrm"]
+script = """
+DYNAMIC_INIT
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+# CC may be "sccache <compiler>": leave it unquoted
+${CC} -O2 -Wall -Wextra -o "${COOKBOOK_STAGE}/usr/bin/amdgpu-drm-test" \
+    "${COOKBOOK_SOURCE}/amdgpu-drm-test.c" \
+    ${CPPFLAGS} -I"${COOKBOOK_SYSROOT}/include/libdrm" ${LDFLAGS} -ldrm_amdgpu -ldrm
+"""

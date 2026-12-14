@@ -9,8 +9,8 @@
 #![allow(clippy::indexing_slicing)]
 
 use amdgpu_logic::uapi::cs::{
-    chunk, decode_cs, encode_cs_out, CsError, Dep, IbChunk, CS_IN_BYTES, IB_FLAG_CE,
-    IB_FLAG_PREAMBLE,
+    check_user_fence, chunk, decode_cs, encode_cs_out, CsError, Dep, IbChunk, UserFence,
+    CS_IN_BYTES, IB_FLAG_CE, IB_FLAG_PREAMBLE,
 };
 use amdgpu_logic::uapi::errno;
 use amdgpu_logic::uapi::wait_cs::{
@@ -167,7 +167,6 @@ fn refusals() {
 #[test]
 fn unsupported_chunks_are_refused() {
     for id in [
-        chunk::FENCE,
         chunk::SYNCOBJ_IN,
         chunk::SYNCOBJ_OUT,
         chunk::SYNCOBJ_TIMELINE_WAIT,
@@ -289,4 +288,38 @@ fn amdgpu_gem_timeout() {
     assert_eq!(remaining_ns(1_000, 400), Some(600));
     assert_eq!(remaining_ns(1_000, 2_000), Some(0));
     assert_eq!(remaining_ns(0, 2_000), Some(0));
+}
+
+#[test]
+fn user_fence_chunk() {
+    // struct drm_amdgpu_cs_chunk_fence: handle u32, offset u32.
+    let p = Cs::new(1, 0)
+        .chunk(chunk::FENCE, &[7, 0x40])
+        .ib(0x10_0000, 16, 0, 0, 0)
+        .done();
+    assert_eq!(
+        decode_cs(&p).unwrap().user_fence,
+        Some(UserFence {
+            handle: 7,
+            offset: 0x40
+        })
+    );
+    let short = Cs::new(1, 0)
+        .chunk(chunk::FENCE, &[7])
+        .ib(0x10_0000, 16, 0, 0, 0)
+        .done();
+    assert_eq!(decode_cs(&short), Err(CsError::Invalid));
+    let none = Cs::new(1, 0).ib(0x10_0000, 16, 0, 0, 0).done();
+    assert_eq!(decode_cs(&none).unwrap().user_fence, None);
+}
+
+#[test]
+fn user_fence_bo_rules() {
+    // amdgpu_cs_p1_user_fence: a one-page BO, offset <= size - 8.
+    assert_eq!(check_user_fence(4096, 0), Ok(()));
+    assert_eq!(check_user_fence(4096, 4088), Ok(()));
+    assert_eq!(check_user_fence(4096, 4089), Err(CsError::Invalid));
+    assert_eq!(check_user_fence(8192, 0), Err(CsError::Invalid));
+    assert_eq!(check_user_fence(4096, u32::MAX), Err(CsError::Invalid));
+    assert_eq!(check_user_fence(4096, 4), Err(CsError::Invalid));
 }

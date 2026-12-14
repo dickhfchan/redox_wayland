@@ -7,7 +7,7 @@
 //! Wire format until relibc marshals amdgpu ioctls (M5c): metadata[0] is
 //! the ioctl nr (as relibc sends it), the payload the request followed by
 //! room for the answer (see `amdgpu_logic::uapi`).
-use amdgpu_logic::uapi::abi;
+use amdgpu_logic::uapi::{abi, size};
 use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcState};
 use driver_graphics::kms::objects::{KmsObjectId, KmsObjects};
 use driver_graphics::kms::plane::{KmsPlane, KmsPlaneState};
@@ -16,7 +16,7 @@ use syscall::{Error, EINVAL, PAGE_SIZE};
 
 use crate::gem::{self, GemBo};
 use crate::info::{self, Device};
-use crate::{jobs, vmm};
+use crate::{gem_meta, jobs, vmm};
 
 /// `DRM_COMMAND_BASE`: driver ioctl numbers start here.
 const DRM_COMMAND_BASE: u64 = 0x40;
@@ -134,6 +134,38 @@ impl GraphicsAdapter for AmdgpuAdapter {
         let Ok(nr) = u32::try_from(nr) else {
             return Err(Error::new(EINVAL));
         };
+        let id = client.id;
+        // drm_ioctl: a struct of another uapi's size is zero-filled or cut
+        // to ours, and only the caller's size goes back.
+        let res = match size::kernel_size(nr) {
+            Some(k) if k != payload.len() => {
+                let mut kernel = size::to_kernel(payload, k);
+                let res = self.dispatch(client, nr, &mut kernel);
+                size::back_to_user(payload, &kernel);
+                res
+            }
+            _ => self.dispatch(client, nr, payload),
+        };
+        // Bring-up: say which call a client was refused (WAIT_CS's ETIME and
+        // INFO's ENOENT are normal answers, not worth a line).
+        if let Err(e) = &res {
+            let quiet = (nr == abi::DRM_AMDGPU_INFO && e.errno == syscall::ENOENT)
+                || e.errno == syscall::ETIME;
+            if !quiet {
+                log::info!("amdgpud: client {id}: amdgpu ioctl {nr:#x} refused: {e}");
+            }
+        }
+        res
+    }
+}
+
+impl AmdgpuAdapter {
+    fn dispatch(
+        &mut self,
+        client: DriverClient<'_, Self>,
+        nr: u32,
+        payload: &mut [u8],
+    ) -> syscall::Result<usize> {
         match nr {
             abi::DRM_AMDGPU_INFO => self.dev.info(client.id, payload),
             abi::DRM_AMDGPU_CTX => jobs::ctx(&mut self.dev, client.id, payload),
@@ -143,6 +175,8 @@ impl GraphicsAdapter for AmdgpuAdapter {
             abi::DRM_AMDGPU_GEM_CREATE => gem::create(self, client, payload),
             abi::DRM_AMDGPU_GEM_MMAP => gem::mmap(client, payload),
             abi::DRM_AMDGPU_GEM_WAIT_IDLE => gem::wait_idle(self, client, payload),
+            abi::DRM_AMDGPU_GEM_METADATA => gem_meta::metadata(client, payload),
+            abi::DRM_AMDGPU_GEM_OP => gem_meta::op(client, payload),
             _ => {
                 log::warn!(
                     "amdgpud: client {}: amdgpu ioctl {nr:#x} not supported yet",

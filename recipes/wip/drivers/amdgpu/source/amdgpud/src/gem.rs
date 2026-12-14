@@ -13,13 +13,14 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use amdgpu_logic::gem::{domain, validate_create, GemLimits};
+use amdgpu_logic::gem::{domain, validate_create, GemCreateIn, GemCreatePlan, GemLimits};
 use amdgpu_logic::gmc::setup::VramBo;
 use amdgpu_logic::mem::AllocId;
 use amdgpu_logic::uapi::gem::{
     decode_gem_create, decode_gem_mmap, decode_gem_wait_idle, encode_gem_create_out,
     encode_gem_mmap_out, encode_gem_wait_idle_out,
 };
+use amdgpu_logic::uapi::gem_meta::BoMeta;
 use amdgpu_logic::vm::pte::Domain as PteDomain;
 use common::dma::Dma;
 use driver_graphics::{Buffer, DriverClient};
@@ -58,6 +59,12 @@ pub struct GemBo {
     backing: Backing,
     size: usize,
     acct: Option<Arc<Accounting>>,
+    /// GEM_CREATE's arguments, for GEM_OP(GET_GEM_CREATE_INFO).
+    pub(crate) create: GemCreateIn,
+    /// `preferred_domains`, which GEM_OP(SET_PLACEMENT) changes.
+    pub(crate) preferred: AtomicU64,
+    /// GEM_METADATA's tiling flags and blob.
+    pub(crate) meta: Mutex<BoMeta>,
 }
 
 impl fmt::Debug for GemBo {
@@ -74,7 +81,53 @@ impl fmt::Debug for GemBo {
     }
 }
 
+fn create_info(size: usize, domains: u64) -> GemCreateIn {
+    GemCreateIn {
+        bo_size: size as u64,
+        alignment: PAGE_SIZE as u64,
+        domains,
+        domain_flags: 0,
+    }
+}
+
 impl GemBo {
+    fn new(
+        backing: Backing,
+        size: usize,
+        acct: Option<Arc<Accounting>>,
+        create: GemCreateIn,
+    ) -> Self {
+        Self {
+            backing,
+            size,
+            acct,
+            preferred: AtomicU64::new(create.domains),
+            create,
+            meta: Mutex::new(BoMeta::default()),
+        }
+    }
+
+    /// Bytes, page-rounded.
+    pub(crate) fn size_bytes(&self) -> usize {
+        self.size
+    }
+
+    /// Physical address of a GTT BO.
+    pub(crate) fn gtt_phys(&self) -> Option<usize> {
+        match &self.backing {
+            Backing::Gtt { mem } => Some(mem.physical()),
+            _ => None,
+        }
+    }
+
+    /// Offset in VRAM of a VRAM BO.
+    pub(crate) fn vram_offset(&self) -> Option<u64> {
+        match &self.backing {
+            Backing::Vram { bo, .. } => Some(bo.offset),
+            _ => None,
+        }
+    }
+
     /// A zeroed host-memory buffer (dumb buffers). Clients choose the size:
     /// allocation failure must not reach `handle_alloc_error`, which aborts
     /// past the panic hook while the GPU runs, so it panics (and parks).
@@ -86,11 +139,12 @@ impl GemBo {
         let Some(ptr) = NonNull::new(ptr) else {
             panic!("out of memory for a {size}-byte dumb buffer");
         };
-        Self {
-            backing: Backing::Host { ptr, layout },
+        Self::new(
+            Backing::Host { ptr, layout },
             size,
-            acct: None,
-        }
+            None,
+            create_info(size, domain::CPU),
+        )
     }
 
     /// Where the daemon has the BO mapped (driver-graphics shares these
@@ -190,11 +244,11 @@ pub fn create(
     let acct = Some(a.dev.accounting());
     let mut placed = None;
     if plan.domains & domain::VRAM != 0 {
-        placed = a.dev.alloc_vram(plan.size).map(|(bo, ptr)| GemBo {
-            backing: Backing::Vram { bo, ptr },
-            size,
-            acct: acct.clone(),
-        });
+        let info = info_of(&plan, size);
+        placed = a
+            .dev
+            .alloc_vram(plan.size)
+            .map(|(bo, ptr)| GemBo::new(Backing::Vram { bo, ptr }, size, acct.clone(), info));
     }
     // CPU-domain BOs are system pages in Linux too; here contiguous ones,
     // so the GPU can reach them through the VM later.
@@ -202,7 +256,7 @@ pub fn create(
         let used = a.dev.accounting().gtt_bytes.load(Ordering::Relaxed);
         // Linux's GTT manager: never more than gtt_size in GTT.
         if used.saturating_add(plan.size) <= gtt_size {
-            placed = gtt(size, acct);
+            placed = gtt(size, acct, info_of(&plan, size));
         }
     }
     let Some(bo) = placed else {
@@ -223,18 +277,25 @@ pub fn create(
     Ok(0)
 }
 
-fn gtt(size: usize, acct: Option<Arc<Accounting>>) -> Option<GemBo> {
+/// What GET_GEM_CREATE_INFO reports: Linux's `amdgpu_bo_size`, page
+/// alignment, `preferred_domains` and `flags`.
+fn info_of(plan: &GemCreatePlan, size: usize) -> GemCreateIn {
+    GemCreateIn {
+        bo_size: size as u64,
+        alignment: plan.page_align.saturating_mul(PAGE_SIZE as u64),
+        domains: plan.domains,
+        domain_flags: plan.flags,
+    }
+}
+
+fn gtt(size: usize, acct: Option<Arc<Accounting>>, info: GemCreateIn) -> Option<GemBo> {
     let mem = Dma::<[u8]>::zeroed_slice(size).ok()?;
     // SAFETY: zeroed bytes are valid u8s.
     let mem = unsafe { mem.assume_init() };
     if let Some(a) = &acct {
         a.gtt_bytes.fetch_add(size as u64, Ordering::Relaxed);
     }
-    Some(GemBo {
-        backing: Backing::Gtt { mem },
-        size,
-        acct,
-    })
+    Some(GemBo::new(Backing::Gtt { mem }, size, acct, info))
 }
 
 /// Zero a fresh VRAM BO through BAR0.

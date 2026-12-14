@@ -71,6 +71,8 @@ pub struct Device {
     acct: Arc<Accounting>,
     /// Clients' contexts and VMs, jobs in flight, VM faults (M5b2).
     pub(crate) users: Users,
+    /// GART pages of user-fence BOs (M5c1).
+    pub(crate) ufence: crate::ufence::UfenceGart,
 }
 
 impl fmt::Debug for Device {
@@ -114,6 +116,7 @@ impl Device {
             unique: pci.unique,
             acct: Arc::default(),
             users: Users::default(),
+            ufence: Default::default(),
         };
         (dev, result)
     }

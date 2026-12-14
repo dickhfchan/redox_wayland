@@ -28,7 +28,8 @@
 //! the first 8 bytes. Bytes that do not parse are EFAULT (Linux:
 //! `copy_from_user`); the checks of `amdgpu_cs_pass1`, `amdgpu_cs_p1_ib`
 //! and `amdgpu_bo_create_list_entry_array` are EINVAL as there. Only gfx
-//! ring 0 takes jobs; FENCE and the SYNCOBJ chunks wait for M5c.
+//! ring 0 takes jobs; the SYNCOBJ chunks wait for M5c2. A FENCE chunk names
+//! the user fence (`amdgpu_cs_p1_user_fence`); its BO is the caller's.
 use alloc::vec::Vec;
 
 use super::abi::{AMDGPU_HW_IP_GFX, AMDGPU_HW_IP_NUM};
@@ -111,6 +112,29 @@ pub struct CsRequest {
     pub bo_handles: Vec<u32>,
     /// DEPENDENCIES and SCHEDULED_DEPENDENCIES.
     pub deps: Vec<Dep>,
+    /// The FENCE chunk.
+    pub user_fence: Option<UserFence>,
+}
+
+/// `struct drm_amdgpu_cs_chunk_fence`: where the job's handle is written
+/// (64 bits) once it completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserFence {
+    /// GEM handle of the fence BO.
+    pub handle: u32,
+    /// Byte offset in it.
+    pub offset: u32,
+}
+
+/// `amdgpu_cs_p1_user_fence`'s check of the BO: exactly one page, the
+/// 8-byte write inside it. Also 8-byte aligned, which Linux leaves to the
+/// UMD (EVENT_WRITE_EOP drops the low address bits; Mesa and libdrm use
+/// multiples of 8).
+pub fn check_user_fence(bo_size: u64, offset: u32) -> Result<(), CsError> {
+    if bo_size != 4096 || u64::from(offset) > bo_size - 8 || !offset.is_multiple_of(8) {
+        return Err(CsError::Invalid);
+    }
+    Ok(())
 }
 
 /// Why CS was refused.
@@ -215,6 +239,7 @@ pub fn decode_cs(payload: &[u8]) -> Result<CsRequest, CsError> {
         ibs: Vec::new(),
         bo_handles: Vec::new(),
         deps: Vec::new(),
+        user_fence: None,
     };
     let mut have_bo_chunk = false;
     let mut at = CS_IN_BYTES;
@@ -242,8 +267,16 @@ pub fn decode_cs(payload: &[u8]) -> Result<CsRequest, CsError> {
             }
             chunk::DEPENDENCIES | chunk::SCHEDULED_DEPENDENCIES => deps(data, &mut req.deps)?,
             chunk::CP_GFX_SHADOW => {}
-            chunk::FENCE
-            | chunk::SYNCOBJ_IN
+            chunk::FENCE => {
+                if req.user_fence.is_some() || data.len() < 8 {
+                    return Err(CsError::Invalid);
+                }
+                req.user_fence = Some(UserFence {
+                    handle: u32_at(data, 0)?,
+                    offset: u32_at(data, 4)?,
+                });
+            }
+            chunk::SYNCOBJ_IN
             | chunk::SYNCOBJ_OUT
             | chunk::SYNCOBJ_TIMELINE_WAIT
             | chunk::SYNCOBJ_TIMELINE_SIGNAL => return Err(CsError::Unsupported(id)),

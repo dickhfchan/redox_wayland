@@ -184,3 +184,13 @@ fn fence_window_latest_of_none() {
     let w = FenceWindow::new();
     assert_eq!(w.lookup(u64::MAX), Ok(None));
 }
+
+#[test]
+fn next_handle_is_what_push_returns() {
+    let mut w = FenceWindow::new();
+    assert_eq!(w.next_handle(), 1);
+    let h = w.push(40);
+    assert_eq!(h, 1);
+    assert_eq!(w.next_handle(), 2);
+    assert_eq!(w.push(41), 2);
+}

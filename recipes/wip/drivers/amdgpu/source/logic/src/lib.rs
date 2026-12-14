@@ -18,6 +18,7 @@ pub mod gem;
 pub mod gfx;
 pub mod gmc;
 pub mod ih;
+pub mod marshal;
 pub mod mem;
 pub mod pci_ids;
 mod reg;

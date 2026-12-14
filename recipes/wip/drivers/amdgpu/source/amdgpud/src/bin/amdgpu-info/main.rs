@@ -358,6 +358,21 @@ fn bad_requests(out: &mut Out, fd: &File) {
     );
 }
 
+/// M5c1: the libdrm_amdgpu client (amdgpu-drm-test recipe), which logs
+/// its own lines and exits with its count of failed checks.
+fn drm_test(out: &mut Out) {
+    const BIN: &str = "/usr/bin/amdgpu-drm-test";
+    if !std::path::Path::new(BIN).exists() {
+        out.say(&format!("{BIN} not installed: libdrm path not tested"));
+        return;
+    }
+    let status = std::process::Command::new(BIN).status();
+    out.check(
+        matches!(status, Ok(s) if s.success()),
+        &format!("amdgpu-drm-test passes ({status:?})"),
+    );
+}
+
 fn main() {
     let serial = OpenOptions::new().write(true).open("/scheme/debug").ok();
     let mut out = Out { serial, failed: 0 };
@@ -386,6 +401,7 @@ fn main() {
     bad_requests(&mut out, &fd);
     gem::run(&mut out, &fd);
     submit::run(&mut out, &fd);
+    drm_test(&mut out);
     let verdict = if out.failed == 0 { "PASS" } else { "FAIL" };
     out.say(&format!("{} check(s) failed", out.failed));
     out.say(&format!("RESULT: {verdict}"));

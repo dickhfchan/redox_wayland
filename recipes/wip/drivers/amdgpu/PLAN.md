@@ -657,11 +657,32 @@ M5b in two hardware steps:
   the faulting write's retries), GPUVM_FAULT reported the page, and the
   next job ran in 100 us; refusals as Linux; VM freed on close.
 
-**M5c relibc and libdrm.** Changes outside this directory (section 2):
-relibc picks the amdgpu marshallers by the driver behind the fd and
-flattens CS/INFO/BO_LIST; driver-graphics gains SYNCOBJ_*, GET_CLIENT,
-GEM_FLINK/OPEN; libdrm built with `-Damdgpu=enabled`. Hardware: libdrm's
-`amdgpu_test` basic suites.
+**M5c relibc and libdrm.** What Mesa 24.0's amdgpu winsys and libdrm
+2.4.125's libdrm_amdgpu send, checked in their sources: every gfx CS
+carries a user FENCE chunk; syncobjs are optional (no DRM_CAP_SYNCOBJ:
+radeonsi only loses fence fds); libdrm asks GET_CLIENT only of non-render
+nodes; GEM_METADATA on export, GEM_OP(GET_GEM_CREATE_INFO) on import. In
+two hardware steps:
+- **M5c1 the libdrm path.** Driver: the FENCE chunk (`amdgpu_cs_p1_user_fence`:
+  a one-page BO, offset <= size - 8; the BO gets a GART mapping, as Linux
+  pins it in GTT, and the frame gains a 64-bit, non-interrupting fence of
+  the job's handle before the ring fence), GEM_METADATA (kept per BO),
+  GEM_OP (GET_GEM_CREATE_INFO, SET_PLACEMENT). relibc
+  (`redox-amdgpu-ioctl.patch`): driver ioctls (0x40..=0x55) on an fd whose
+  path is `display.amdgpu` go to an amdgpu marshaller, the rest as before;
+  INFO and GEM_OP's pointers are carried inline and copied back; CS is
+  flattened into M5b2's format; BO_LIST, WAIT_FENCES, USERPTR and
+  FENCE_TO_HANDLE are sent as their structs and refused by the driver.
+  libdrm: `-Damdgpu=enabled` with amdgpu.ids. Hardware: a C client on
+  libdrm_amdgpu (`amdgpu_device_initialize`, `amdgpu_query_gpu_info`,
+  BO alloc/map/VA, `amdgpu_cs_submit` with a user fence,
+  `amdgpu_cs_query_fence_status`), as libdrm's CUnit `amdgpu_test` needs
+  CUnit, which Redox lacks.
+- **M5c2 syncobjs and hardening.** driver-graphics: SYNCOBJ_* (binary,
+  then timeline), driver-graphics' panics on malformed calls (M5a's
+  accepted risk), the GEM_CLOSE hook (M5b2's accepted risk), the
+  VRAM-mapping revocation (M5b1's); the driver: SYNCOBJ_IN/OUT chunks,
+  FENCE_TO_HANDLE.
 
 **M5d Mesa.** radeonsi, then RADV (needs the R3 decision on LLVM or a
 newer Mesa with ACO-only builds).
@@ -823,3 +844,30 @@ SET_CLIENT_CAP, GEM_CLOSE (virtio path), PRIME_*.
 Decisions wanted from the user: R1 (how to test display), R3 (LLVM vs newer
 Mesa), whether relibc/driver-graphics changes for section 2 may be made on
 the `amdgpu` branch, and whether to add `llvm-tools` for coverage.
+
+**M5c1 review (before hardware).**
+- Fixed:
+  - The user-fence GART pool is now 4096 pages instead of 64. Mesa keeps one fence BO per context.
+  - GEM_METADATA with an unknown op returns 0, as Linux does.
+  - relibc asks the fd's path only for nr 0x40..=0x55, so the virtio-gpu path pays less.
+- Accepted:
+  - A user-fence offset must be a multiple of 8.
+  - `bo_info_size` must be a multiple of 4.
+  - Dumb BOs report domain CPU.
+  - SET_PLACEMENT leaves the allowed domains alone.
+  - INFO copies the whole answer area in and back.
+  - The virtio-gpu nrs in 0x40..=0x55 still pay one `fpath` call each.
+
+**M5c1 hardware rounds.**
+1. libdrm asked DRM_IOCTL_GET_CLIENT. Its node-type check runs `access("/dev/dri/renderD<minor>")`, which fails on Redox, so the node did not look like a render node. relibc now answers GET_CLIENT the way `drm_getclient` does for idx 0: authenticated, with the caller's pid.
+2. GEM_VA was refused with EFAULT. libdrm 2.4.125's `drm_amdgpu_gem_va` is 64 bytes (timeline and userq fields added after Linux 6.12). The dispatcher now applies `drm_ioctl`'s size rule to fixed-size ioctls (`uapi::size`): the caller's bytes are zero-filled or cut to v6.12's size, and only the caller's size is copied back. libdrm's other structs match v6.12.
+   - DEV_INFO is 448 bytes there and 440 here; INFO answers are already cut to `min(return_size, answer)`.
+3. Bring-up logging: every refused amdgpu ioctl is logged at info level, except WAIT_CS's ETIME and INFO's ENOENT.
+4. Metadata read back empty because the op values were swapped: amdgpu_drm.h has SET_METADATA 1 and GET_METADATA 2. The tests carried the same mistake and now use the header's values.
+   - Everything else passed through libdrm:
+     - BOs mapped into VMID 2.
+     - Two jobs, each writing its word, with user fences 1 and 2 (3.0 and 4.2 ms including submit and wait).
+     - A fence past the page is refused with EINVAL.
+     - `amdgpu_bo_wait_for_idle` reports idle.
+     - The VM is freed on close.
+5. PASS on hardware, twice. amdgpu-drm-test reported 0 failed checks and amdgpu-info `RESULT: PASS`. Through libdrm, each job takes 2.6–4.3 ms from submit to its fence being seen, against M5b2's 100 µs in the driver; M5c2 looks at the submit/wait path.

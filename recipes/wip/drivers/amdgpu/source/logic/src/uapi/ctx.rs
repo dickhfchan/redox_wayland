@@ -142,6 +142,11 @@ impl FenceWindow {
         Self::default()
     }
 
+    /// The handle the next [`Self::push`] returns (the user fence's value).
+    pub fn next_handle(&self) -> u64 {
+        self.next
+    }
+
     /// Record a job fenced by `ring_seq`; returns its handle.
     pub fn push(&mut self, ring_seq: u32) -> u64 {
         let handle = self.next;

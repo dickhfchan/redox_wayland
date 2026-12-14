@@ -89,6 +89,7 @@ fn frame_in_linux_order() {
         seq: 11,
         prev_seq: 10,
         ctx_switch: true,
+        user_fence: None,
     };
     let d = job_frame(&job).unwrap();
     let mut want = Vec::new();
@@ -129,6 +130,7 @@ fn preamble_runs_without_a_context_switch() {
         seq: 11,
         prev_seq: 10,
         ctx_switch: false,
+        user_fence: None,
     };
     let d = job_frame(&job).unwrap();
     let preamble_ib = ib_packets(
@@ -168,6 +170,7 @@ fn bad_ibs_are_refused() {
             seq: 2,
             prev_seq: 1,
             ctx_switch: true,
+            user_fence: None,
         })
     };
     assert_eq!(job(&[]), Err(GfxError::Empty));
@@ -180,4 +183,28 @@ fn bad_ibs_are_refused() {
         job(&[ib(1 << 40, 4, false, false)]),
         Err(GfxError::AddressTooHigh)
     );
+}
+
+#[test]
+fn user_fence_comes_before_the_ring_fence() {
+    let ibs = [ib(0x10_0000, 16, false, false)];
+    let job = Job {
+        vmid: 1,
+        pd_addr: 0x40_0000,
+        ibs: &ibs,
+        fence_addr: 0x1500,
+        seq: 9,
+        prev_seq: 8,
+        ctx_switch: false,
+        user_fence: Some((0x30_0040, 5)),
+    };
+    let d = job_frame(&job).unwrap();
+    let user = fence_packets(0x30_0040, 5, true, false).unwrap();
+    let ring = fence_packets(0x1500, 9, false, true).unwrap();
+    assert!(d.ends_with(&[&user[..], &ring[..]].concat()));
+    let odd = Job {
+        user_fence: Some((0x30_0044, 5)),
+        ..job
+    };
+    assert_eq!(job_frame(&odd), Err(GfxError::Misaligned));
 }

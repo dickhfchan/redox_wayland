@@ -26,6 +26,7 @@ use crate::client::Inflight;
 use crate::info::Device;
 use crate::m3;
 use crate::m4c::ring::{cp_state, submit_waiting, WB_GFX_FENCE};
+use crate::ufence::user_fence_addr;
 
 /// Linux's default gfx job timeout (amdgpu.lockup_timeout).
 pub const JOB_TIMEOUT: Duration = Duration::from_secs(10);
@@ -217,11 +218,26 @@ pub fn cs(
         // One in-order ring: an earlier job is done before this one runs.
         w.lookup(d.handle).map_err(|e: CtxError| errno(e.errno()))?;
     }
-    let bos = req
+    let mut bos = req
         .bo_handles
         .iter()
         .map(|&h| client.buffer(h).cloned().ok_or(errno(ENOENT)))
         .collect::<syscall::Result<Vec<_>>>()?;
+    let handle = c
+        .ctxs
+        .get(req.ctx_id)
+        .map(|w| w.next_handle())
+        .ok_or(errno(EINVAL))?;
+    let user_fence = match req.user_fence {
+        Some(uf) => {
+            // amdgpu_cs_p1_user_fence: an unknown handle is EINVAL there.
+            let bo = client.buffer(uf.handle).cloned().ok_or(errno(EINVAL))?;
+            let addr = user_fence_addr(dev, &bo, uf.offset)?;
+            bos.push(bo);
+            Some((addr, handle))
+        }
+        None => None,
+    };
     let mut ibs = Vec::with_capacity(req.ibs.len());
     for ib in &req.ibs {
         if ib.ib_bytes % 4 != 0 {
@@ -254,6 +270,7 @@ pub fn cs(
         seq,
         prev_seq,
         ctx_switch,
+        user_fence,
     })
     .map_err(|e| {
         log::debug!("amdgpud: client {id}: job refused: {e:?}");
@@ -268,11 +285,12 @@ pub fn cs(
     dev.users.inflight.push_back(Inflight { seq, _bos: bos });
     let c = dev.users.clients.entry(id).or_default();
     c.last_seq = Some(seq);
-    let handle = c
+    let pushed = c
         .ctxs
         .get_mut(req.ctx_id)
         .map(|w| w.push(seq))
         .ok_or(errno(EINVAL))?;
+    debug_assert_eq!(pushed, handle);
     encode_cs_out(payload, handle).map_err(|e| errno(e.errno()))?;
     log::debug!(
         "amdgpud: client {id}: job {handle} on VMID {vmid}: {} IB(s), fence {seq:#x}",
