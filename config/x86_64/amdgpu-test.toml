@@ -7,7 +7,8 @@
 include = ["../minimal.toml"]
 
 [general]
-filesystem_size = 512
+# Mesa (68 MB) and libLLVM (118 MB) for the M5d radeonsi test
+filesystem_size = 1024
 
 [packages]
 # Local builds: base carries the pcid BAR-sizing fix VFIO needs
@@ -17,6 +18,11 @@ amdgpu = "source"
 # M5c1: amdgpu-info runs amdgpu-drm-test (libdrm_amdgpu) at its end
 libdrm = "source"
 amdgpu-drm-test = "source"
+# M5d: and then amdgpu-gl-test (Mesa's radeonsi, LLVM's AMDGPU backend)
+llvm21 = "source"
+elfutils = "source"
+mesa = "source"
+amdgpu-gl-test = "source"
 
 # M5a: once amdgpud serves /scheme/display.amdgpu, query it as a client.
 # amdgpu-info writes "[amdgpu-info] ..." lines to the serial console and

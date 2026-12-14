@@ -720,6 +720,18 @@ two hardware steps:
 **M5d Mesa.** radeonsi, then RADV (needs the R3 decision on LLVM or a
 newer Mesa with ACO-only builds).
 
+- **M5d1 radeonsi builds and renders.** Mesa 24.0.8 with radeonsi against LLVM 21:
+  - **LLVM:** llvm21 builds the AMDGPU target on x86. The cross `llvm-config` answers from the build host's LLVM, so Mesa's recipe wraps it: AMDGPU components are listed, and dropped from library queries (libLLVM-21 has them). radeonsi is added only for dynamic x86 builds.
+  - **Libraries:** libdrm_radeon; libelf (elfutils, libelf only, with build-time shims for relibc's missing `libintl.h`, `byteswap.h`, `ar.h` and `search.h`, and elfutils' own `elf.h` as `<elfutils/elf.h>`, since relibc's lacks types libelf's users need).
+  - **Mesa patch** `redox-radeonsi.patch`: the loader maps kernel driver "amdgpu" to radeonsi (no PCI ids on Redox); PCI bus info only from a PCI device; drm.h's ioctl macros from `sys/ioctl.h`; no `open_memstream` (debug dumps skipped); LLVM 21's `setTargetTriple`; no dma-buf names.
+  - **Test** `amdgpu-gl-test`: GBM on the render node, EGL's GBM platform, a surfaceless GLES2 context, an RGBA8 framebuffer cleared and then drawn into with a compiled shader, pixels read back. On the Linux host's own Pitcairn (Linux radeonsi) it passes; with llvmpipe forced it fails the renderer check. amdgpu-info runs it, with a 120 s limit per client test.
+  - **Hardware (2026-12-14):** amdgpu-info PASS. `AMD Radeon R9 200 Series (radeonsi, pitcairn, LLVM 21.1.2, DRM 3.59)`, OpenGL ES 3.2, Mesa 24.0.8. EGL initialize 22 ms, context 4 ms, clear 41 ms, compile + link + draw 25 ms; every pixel as on the host.
+  - **Seen, to follow up:**
+    - Each VRAM BO release at teardown takes about 250 ms (six in 1.25 s).
+    - About 4 s from the open to GBM, likely loading the 122 MB libLLVM.
+    - Mesa warns that it cannot tell whether two DRM fds share a file description (relibc has no kcmp); harmless with one fd.
+    - On the host, Mesa 26's radeonsi used only INFO, GEM_CREATE, GEM_MMAP, GEM_VA, CTX, CS, VERSION, GET_CAP, GEM_CLOSE and syncobjs for this test; Mesa 24 uses syncobjs only if DRM_CAP_SYNCOBJ is set, which amdgpud does not set.
+
 ### M6 Power management (SI DPM / SMC)
 - Linux: `pm/legacy-dpm/si_dpm.c` (8k lines), `si_smc.c` (SMC SRAM upload,
   `si_load_smc_ucode`), `legacy_dpm.c`, powerplay table parsing from ATOM

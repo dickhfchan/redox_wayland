@@ -12,7 +12,8 @@ mesonflags = [
     "-Damdgpu=enabled",
     "-Dintel=disabled",
     "-Dnouveau=disabled",
-    "-Dradeon=disabled",
+    # Mesa radeonsi needs libdrm_radeon too (shared radeon winsys bits)
+    "-Dradeon=enabled",
     "-Dvmwgfx=disabled",
     "-Dinstall-test-programs=true",
 ]

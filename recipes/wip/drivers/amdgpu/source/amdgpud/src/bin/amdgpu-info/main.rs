@@ -360,18 +360,43 @@ fn bad_requests(out: &mut Out, fd: &File) {
     );
 }
 
-/// M5c1: the libdrm_amdgpu client (amdgpu-drm-test recipe), which logs
-/// its own lines and exits with its count of failed checks.
-fn drm_test(out: &mut Out) {
-    const BIN: &str = "/usr/bin/amdgpu-drm-test";
-    if !std::path::Path::new(BIN).exists() {
-        out.say(&format!("{BIN} not installed: libdrm path not tested"));
+/// How long a client test may run: a GPU hang inside it (a fence that
+/// never signals) must still end in a verdict on the serial console.
+const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A client test in its own recipe, which logs its own lines and exits
+/// with its count of failed checks; `what` names the path it covers.
+fn client_test(out: &mut Out, name: &str, what: &str) {
+    let bin = format!("/usr/bin/{name}");
+    if !std::path::Path::new(&bin).exists() {
+        out.say(&format!("{bin} not installed: {what} not tested"));
         return;
     }
-    let status = std::process::Command::new(BIN).status();
+    let mut child = match std::process::Command::new(&bin).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            out.check(false, &format!("{name} starts ({e})"));
+            return;
+        }
+    };
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) if start.elapsed() < CLIENT_TIMEOUT => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("killed after {} s", CLIENT_TIMEOUT.as_secs()));
+            }
+            Err(e) => break Err(e.to_string()),
+        }
+    };
     out.check(
         matches!(status, Ok(s) if s.success()),
-        &format!("amdgpu-drm-test passes ({status:?})"),
+        &format!("{name} passes ({status:?})"),
     );
 }
 
@@ -405,7 +430,9 @@ fn main() {
     submit::run(&mut out, &fd);
     harden::run(&mut out, &fd);
     defer::run(&mut out, &fd);
-    drm_test(&mut out);
+    // M5c1: libdrm_amdgpu; M5d: Mesa's radeonsi through GBM and EGL.
+    client_test(&mut out, "amdgpu-drm-test", "the libdrm path");
+    client_test(&mut out, "amdgpu-gl-test", "radeonsi");
     let verdict = if out.failed == 0 { "PASS" } else { "FAIL" };
     out.say(&format!("{} check(s) failed", out.failed));
     out.say(&format!("RESULT: {verdict}"));

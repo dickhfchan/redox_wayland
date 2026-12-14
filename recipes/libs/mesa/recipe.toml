@@ -12,10 +12,16 @@ patches = [
     "redox-anon-file-shm.patch",
     # Fail a swap whose back buffer has no image instead of crashing
     "redox-swap-no-image.patch",
+    # radeonsi for amdgpud: the loader maps the kernel driver "amdgpu" to radeonsi (no PCI
+    # ids on Redox); PCI bus info only from a PCI device; drm.h's ioctl macros from
+    # sys/ioctl.h; no open_memstream (debug dumps skipped); LLVM 21's setTargetTriple
+    "redox-radeonsi.patch",
 ]
 [build]
 template = "custom"
 dependencies = [
+    # libelf: radeonsi's shader loader (ac_rtld)
+    "elfutils",
     "expat",
     "libdrm",
     "liborbital",
@@ -34,7 +40,49 @@ DYNAMIC_INIT
 
 #TODO: Should be CPPFLAGS but cookbook_meson isn't reading it
 export CFLAGS+=" -DHAVE_PTHREAD=1 -I${COOKBOOK_SYSROOT}/include/libdrm"
+# relibc's stdlib.h does not declare alloca as glibc's does (radeonsi, ac_*)
+export CFLAGS+=" -include alloca.h"
+export CXXFLAGS+=" -include alloca.h"
 export LLVM_CONFIG="${TARGET}-llvm-config"
+# radeonsi (amdgpud, AMD GCN) where llvm21 builds the AMDGPU target (x86) and
+# libLLVM is shared (static builds would need the LLVMAMDGPU* archives listed).
+GALLIUM_DRIVERS=swrast,virgl
+case "${TARGET}" in
+x86_64-*|i686-*|i586-*)
+    if [ "${COOKBOOK_DYNAMIC}" = "1" ]; then
+        GALLIUM_DRIVERS="${GALLIUM_DRIVERS},radeonsi"
+    fi
+    ;;
+esac
+case "${GALLIUM_DRIVERS}" in
+*radeonsi*)
+    # The cross llvm-config wrapper answers from the build host's LLVM, which has no
+    # AMDGPU target; the Redox llvm21 package in the sysroot has it (radeonsi), so
+    # list its AMDGPU components too. Headers and libraries already come from the
+    # sysroot. meson's cross file runs ${TARGET}-llvm-config from PATH.
+    REAL_LLVM_CONFIG="$(command -v "${TARGET}-llvm-config")"
+    AMDGPU_BIN="${COOKBOOK_BUILD}/llvm-amdgpu-bin"
+    mkdir -p "${AMDGPU_BIN}"
+    cat > "${AMDGPU_BIN}/${TARGET}-llvm-config" <<EOS
+#!/bin/sh
+# The host llvm-config does not know the AMDGPU components: drop them from
+# the arguments (libLLVM-21 has them).
+for a in "\\$@"; do
+    shift
+    case "\\$a" in amdgpu*) ;; *) set -- "\\$@" "\\$a" ;; esac
+done
+out="\\$("${REAL_LLVM_CONFIG}" "\\$@")" || exit \\$?
+case " \\$* " in
+*" --components "*)
+    out="\\$out amdgpu amdgpuasmparser amdgpucodegen amdgpudesc amdgpudisassembler amdgpuinfo amdgputargetmca amdgpuutils"
+    ;;
+esac
+echo "\\$out"
+EOS
+    chmod +x "${AMDGPU_BIN}/${TARGET}-llvm-config"
+    export PATH="${AMDGPU_BIN}:${PATH}"
+    ;;
+esac
 export LDFLAGS+=" -lorbital"
 
 if [ "${COOKBOOK_DYNAMIC}" = "1" ]; then
@@ -71,7 +119,7 @@ cookbook_meson \
     -Dllvm=enabled \
     -Dosmesa=true \
     -Dshader-cache=disabled \
-    -Dgallium-drivers=swrast,virgl
+    -Dgallium-drivers="${GALLIUM_DRIVERS}"
 
 # install_megadrivers hardlinks the DRI drivers; strip fails on hardlinks on
 # the podman shared mount, so use a symlink instead.
@@ -81,6 +129,11 @@ if [ -e "${DRI}/swrast_dri.so" ]; then
     rm -f "${DRI}/swrast_dri.so" "${DRI}/kms_swrast_dri.so" "${DRI}/virtio_gpu_dri.so"
     mv "${DRI}/swrast_dri.so.new" "${DRI}/swrast_dri.so"
     ln -s swrast_dri.so "${DRI}/kms_swrast_dri.so"
+    # radeonsi (amdgpud, AMD GCN): in the megadriver, with LLVM's AMDGPU target
+    rm -f "${DRI}/radeonsi_dri.so"
+    case "${GALLIUM_DRIVERS}" in
+    *radeonsi*) ln -s swrast_dri.so "${DRI}/radeonsi_dri.so" ;;
+    esac
     # virgl (virtio-gpu 3D, driver name "virtio_gpu"): the driver without LLVM
     VIRGL="${COOKBOOK_BUILD}/virgl-only-stage/usr/lib/dri/virtio_gpu_dri.so"
     if [ -e "${VIRGL}" ]; then
