@@ -73,6 +73,14 @@ pub struct Device {
     pub(crate) users: Users,
     /// GART pages of user-fence BOs (M5c1).
     pub(crate) ufence: crate::ufence::UfenceGart,
+    /// When a parked wait must run again at the latest (CLOCK_MONOTONIC
+    /// ns); recomputed by the waits each time they run (M5c2b1).
+    pub(crate) wake_at: Option<u64>,
+    /// The gfx fence value last seen and when it was first seen (ns): the
+    /// job timeout runs from the ring's last progress, as drm_sched's.
+    pub(crate) progress: (u32, u64),
+    /// The fence whose hang was last logged (once each).
+    pub(crate) hang_logged: Option<u32>,
 }
 
 impl fmt::Debug for Device {
@@ -117,6 +125,9 @@ impl Device {
             acct: Arc::default(),
             users: Users::default(),
             ufence: Default::default(),
+            wake_at: None,
+            progress: (0, 0),
+            hang_logged: None,
         };
         (dev, result)
     }

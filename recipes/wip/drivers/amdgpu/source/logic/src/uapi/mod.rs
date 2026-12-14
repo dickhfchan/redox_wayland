@@ -16,6 +16,7 @@ pub mod abi;
 mod answer;
 pub mod cs;
 pub mod ctx;
+pub mod defer;
 mod dev_info;
 mod facts;
 pub mod gem;

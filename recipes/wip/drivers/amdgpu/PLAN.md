@@ -692,8 +692,30 @@ two hardware steps:
     - VRAM usage stays up after GEM_CLOSE of a mapped BO, and drops after munmap.
     - A closed BO's VA can be mapped again.
     - The malformed calls are refused and the node keeps serving.
-- **M5c2b syncobjs.** driver-graphics: SYNCOBJ_* (binary, then
-  timeline); the driver: SYNCOBJ_IN/OUT chunks, FENCE_TO_HANDLE.
+- **M5c2b syncobjs.** Mesa 24's amdgpu winsys uses binary syncobjs:
+  - create, destroy, wait
+  - import by fd
+  - export and import as a sync_file
+  - FENCE_TO_HANDLE
+  - the CS SYNCOBJ_IN/OUT chunks
+
+  Timeline syncobjs come only through libdrm helpers. A syncobj wait can wait for a submit (WAIT_FOR_SUBMIT) that only another request can make, and every wait today blocks the single-threaded daemon, WAIT_CS's included. So waits come first:
+  - **M5c2b1 deferred waits.**
+    - driver-graphics opts in to scheme-utils' `ReadinessBased` handler: a request that returns EWOULDBLOCK is parked and run again on `poll_pending`. Other drivers keep `Blocking`.
+    - amdgpud's serve loop wakes on three things: the scheme, a pipe its IRQ thread writes after each interrupt, and a `/scheme/time` timer armed for the earliest parked deadline. On each wake it drains the IH and re-polls.
+    - WAIT_CS and GEM_WAIT_IDLE answer when the fence signals or the absolute deadline passes, and park otherwise. M5b2's 10 s cap stays as the hang limit, counted from the job's submit.
+    - GEM_VA's and GEM_CLOSE's idle waits stay blocking; they are bounded.
+    - Hardware:
+      - the libdrm latency without the FENCE chunk
+      - a wait that parks
+      - a second client served while the first waits
+  - **M5c2b2 binary syncobjs in a process.**
+    - driver-graphics: a per-handle table of syncobjs holding an adapter fence; CREATE, DESTROY, RESET, SIGNAL, QUERY, and WAIT (deferred, with WAIT_ALL and WAIT_FOR_SUBMIT).
+    - amdgpud: SYNCOBJ_OUT installs the job's fence; SYNCOBJ_IN needs no wait on the one in-order ring, but a syncobj without a fence is EINVAL as in Linux; FENCE_TO_HANDLE.
+    - relibc marshals WAIT, RESET and SIGNAL, which carry handle arrays.
+  - **M5c2b3 sharing.** HANDLE_TO_FD and FD_TO_HANDLE; sync_file export and import as a pollable fd.
+    - DRM_CAP_SYNCOBJ is advertised only from here, so Mesa never meets half an implementation.
+  - **M5c2b4 timeline syncobjs** (RADV, compositor explicit sync).
 
 **M5d Mesa.** radeonsi, then RADV (needs the R3 decision on LLVM or a
 newer Mesa with ACO-only builds).
@@ -901,3 +923,24 @@ the `amdgpu` branch, and whether to add `llvm-tools` for coverage.
   - A closed BO's VA maps again.
   - GETPLANE of an unknown plane is refused and the node keeps serving.
   - The libdrm jobs take 2.6 and 3.9 ms, with submit only 193 and 71 µs. The time is in the wait. M5c2b times a job without the FENCE chunk to tell user-fence GPU cost from the libdrm wait path.
+
+**M5c2b1 review (before hardware).**
+- Fixed:
+  - **GEM_WAIT_IDLE now waits for the BO's own last job.** CS records the fence on each listed BO. It used to re-read the ring's newest fence on every re-run, so it could starve for ever behind a busy compositor.
+  - **The job timeout runs from the job's submit or the ring's last progress, whichever is later** (drm_sched's TDR). A job queued behind long but healthy ones is no longer called hung. Each hang is logged once.
+  - **The timer is armed after the first tick too, and re-armed after every fire,** whatever the daemon's clock reads.
+  - **`deferred_waits` documents that only driver ioctls may return EWOULDBLOCK.**
+  - **amdgpu-info's parked job is released by a Drop guard,** so a panic can't leave the ring waiting. A killed run still needs a reboot; the window is about 200 ms.
+  - **The interrupt release is now asserted:** the parked wait must answer within 100 ms of the flag write.
+- Accepted:
+  - WAIT_CS with handle u64::MAX resolves "latest" again on each re-run.
+  - A hung fence answers busy at once on every later wait. There is no ring reset, so a looping client spins.
+  - `client_closed` and `buffer_closed` still wait synchronously, up to 10 s. To defer later: a teardown list drained in `service()`.
+  - For deferred drivers, an unknown opcode is EOPNOTSUPP rather than ENOSYS.
+- **Hardware: PASS.**
+  - Parked waits:
+    - A second fd is answered in 63 us while a WAIT_CS is parked.
+    - Zero timeout: busy in 58 us.
+    - 50 ms timeout: busy after 51 ms.
+    - The parked WAIT_CS answers 60 us after the flag write, woken by the end-of-pipe interrupt.
+  - libdrm job latency is 2.4 ms with or without the FENCE chunk, with submit about 0.1 ms. So it is neither the user fence nor the wait path; it lies between the ring and the fence. M5c2b2 times the daemon's steps.

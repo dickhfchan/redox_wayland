@@ -65,7 +65,13 @@ pub struct GemBo {
     pub(crate) preferred: AtomicU64,
     /// GEM_METADATA's tiling flags and blob.
     pub(crate) meta: Mutex<BoMeta>,
+    /// The fence of the last job that listed it ([`NOT_USED`] if none):
+    /// what GEM_WAIT_IDLE waits for (its reservation fences in Linux).
+    pub(crate) last_use: AtomicU64,
 }
+
+/// [`GemBo::last_use`] of a BO no job has used.
+pub(crate) const NOT_USED: u64 = u64::MAX;
 
 impl fmt::Debug for GemBo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -104,6 +110,7 @@ impl GemBo {
             preferred: AtomicU64::new(create.domains),
             create,
             meta: Mutex::new(BoMeta::default()),
+            last_use: AtomicU64::new(NOT_USED),
         }
     }
 
@@ -313,7 +320,9 @@ pub fn mmap(client: DriverClient<'_, AmdgpuAdapter>, payload: &mut [u8]) -> sysc
     Ok(0)
 }
 
-/// `amdgpu_gem_wait_idle_ioctl` (see [`crate::jobs::gem_wait_idle`]);
+/// `amdgpu_gem_wait_idle_ioctl`: wait for the last job that used the BO
+/// (a fence that does not move while the wait is parked, unless the BO is
+/// submitted again), up to the deadline and the job timeout;
 /// Linux leaves `domain` zero.
 pub fn wait_idle(
     a: &mut AmdgpuAdapter,
@@ -321,8 +330,13 @@ pub fn wait_idle(
     payload: &mut [u8],
 ) -> syscall::Result<usize> {
     let args = decode_gem_wait_idle(payload).map_err(|e| err(e.errno()))?;
-    client.buffer(args.handle).ok_or(err(ENOENT))?;
-    let idle = crate::jobs::gem_wait_idle(&mut a.dev, args.timeout);
+    let bo = client.buffer(args.handle).ok_or(err(ENOENT))?;
+    let idle = match bo.last_use.load(Ordering::Relaxed) {
+        NOT_USED => true,
+        seq => a.dev.fence_wait(seq as u32, args.timeout, || {
+            format!("client {} GEM_WAIT_IDLE of BO {}", client.id, args.handle)
+        })?,
+    };
     encode_gem_wait_idle_out(payload, u32::from(!idle), 0).map_err(|e| err(e.errno()))?;
     Ok(0)
 }

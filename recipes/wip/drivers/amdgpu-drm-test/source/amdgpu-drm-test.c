@@ -113,7 +113,8 @@ static unsigned write_data(uint32_t *ib, uint64_t va, uint32_t value)
 	return 5;
 }
 
-/* One gfx job the way Mesa sends it: BO_HANDLES, FENCE, IB. */
+/* One gfx job the way Mesa sends it: BO_HANDLES, FENCE, IB (no FENCE
+ * chunk when `fence` is NULL). */
 static int submit(amdgpu_device_handle dev, amdgpu_context_handle ctx, struct gbo *ib,
 		  unsigned ib_dw, struct gbo *fence, uint64_t fence_slot,
 		  struct gbo **bos, unsigned nbos, uint64_t *seq)
@@ -126,9 +127,11 @@ static int submit(amdgpu_device_handle dev, amdgpu_context_handle ctx, struct gb
 	};
 	for (unsigned i = 0; i < nbos; i++)
 		entries[i] = (struct drm_amdgpu_bo_list_entry){ .bo_handle = bos[i]->kms };
-	struct amdgpu_cs_fence_info fi = { .handle = fence->bo, .offset = fence_slot };
 	struct drm_amdgpu_cs_chunk_data fence_data;
-	amdgpu_cs_chunk_fence_info_to_data(&fi, &fence_data);
+	if (fence) {
+		struct amdgpu_cs_fence_info fi = { .handle = fence->bo, .offset = fence_slot };
+		amdgpu_cs_chunk_fence_info_to_data(&fi, &fence_data);
+	}
 	struct drm_amdgpu_cs_chunk_ib ib_data = {
 		.va_start = ib->va,
 		.ib_bytes = ib_dw * 4,
@@ -140,6 +143,10 @@ static int submit(amdgpu_device_handle dev, amdgpu_context_handle ctx, struct gb
 		  (uintptr_t)&fence_data },
 		{ AMDGPU_CHUNK_ID_IB, sizeof(ib_data) / 4, (uintptr_t)&ib_data },
 	};
+	if (!fence) {
+		chunks[1] = chunks[2];
+		return amdgpu_cs_submit_raw2(dev, ctx, 0, 2, chunks, seq);
+	}
 	return amdgpu_cs_submit_raw2(dev, ctx, 0, 3, chunks, seq);
 }
 
@@ -207,14 +214,18 @@ static void jobs(amdgpu_device_handle dev)
 	volatile uint32_t *d = dst.cpu;
 	volatile uint64_t *uf = (uint64_t *)fence.cpu + FENCE_SLOT;
 	struct gbo *bos[] = { &dst, &ib, &fence };
-	for (unsigned job = 0; job < 2; job++) {
+	/* Jobs 0 and 1 carry a user fence; job 2 does not (its time against
+	 * theirs tells the user fence's cost from the wait's). */
+	for (unsigned job = 0; job < 3; job++) {
+		bool user_fence = job < 2;
 		unsigned n = write_data(ib.cpu, dst.va + 4 * job, MAGIC + job);
 		uint64_t seq = 0;
 		struct timespec t0, ts, t1;
 		clock_gettime(CLOCK_MONOTONIC, &t0);
-		r = submit(dev, ctx, &ib, n, &fence, FENCE_SLOT, bos, 3, &seq);
+		r = submit(dev, ctx, &ib, n, user_fence ? &fence : NULL, FENCE_SLOT, bos, 3, &seq);
 		clock_gettime(CLOCK_MONOTONIC, &ts);
-		if (!check(r == 0, "amdgpu_cs_submit_raw2 (BO_HANDLES, FENCE, IB)")) {
+		if (!check(r == 0, user_fence ? "amdgpu_cs_submit_raw2 (BO_HANDLES, FENCE, IB)"
+					       : "amdgpu_cs_submit_raw2 (BO_HANDLES, IB)")) {
 			say("submit: %d", r);
 			break;
 		}
@@ -230,7 +241,8 @@ static void jobs(amdgpu_device_handle dev)
 		say("job %u: handle %" PRIu64 ", %ld us (submit %ld us), dst %#x, user fence %" PRIu64,
 		    job, seq, us, sub, d[job], *uf);
 		check(d[job] == MAGIC + job, "the GPU wrote the word");
-		check(*uf == seq, "the user fence holds the job's handle");
+		if (user_fence)
+			check(*uf == seq, "the user fence holds the job's handle");
 	}
 	/* amdgpu_cs_p1_user_fence: the 8 bytes must lie inside the one page. */
 	uint64_t seq = 0;

@@ -33,7 +33,7 @@ const CHUNK_BO_HANDLES: u32 = 6;
 
 /// PACKET3(WRITE_DATA, n): DST_SEL(1) memory (GRBM; SI has no DST_SEL 5,
 /// as Mesa's si_cp_dma.c and radeon's si.c show), WR_CONFIRM, ME engine.
-fn write_data(va: u64, data: &[u32]) -> Vec<u32> {
+pub(super) fn write_data(va: u64, data: &[u32]) -> Vec<u32> {
     let mut d = vec![
         (3 << 30) | (((data.len() as u32 + 2) & 0x3FFF) << 16) | (0x37 << 8),
         (1 << 8) | (1 << 20),
@@ -45,14 +45,14 @@ fn write_data(va: u64, data: &[u32]) -> Vec<u32> {
 }
 
 /// Pad an IB to 8 dwords (HW_IP_INFO: 32-byte size alignment).
-fn pad(mut d: Vec<u32>) -> Vec<u32> {
+pub(super) fn pad(mut d: Vec<u32>) -> Vec<u32> {
     while !d.len().is_multiple_of(8) {
         d.push(0x8000_0000);
     }
     d
 }
 
-fn ctx(fd: &File, op: u32, id: u32) -> Result<u32, usize> {
+pub(super) fn ctx(fd: &File, op: u32, id: u32) -> Result<u32, usize> {
     let mut p = [0u8; 16];
     p[0..4].copy_from_slice(&op.to_le_bytes());
     p[8..12].copy_from_slice(&id.to_le_bytes());
@@ -93,7 +93,7 @@ fn cs_payload(ctx_id: u32, chunks: &[(u32, Vec<u32>)]) -> Vec<u8> {
     p
 }
 
-fn ib_chunk(va: u64, dwords: usize, ip: u32) -> (u32, Vec<u32>) {
+pub(super) fn ib_chunk(va: u64, dwords: usize, ip: u32) -> (u32, Vec<u32>) {
     let data = vec![
         0,
         0,
@@ -107,7 +107,7 @@ fn ib_chunk(va: u64, dwords: usize, ip: u32) -> (u32, Vec<u32>) {
     (CHUNK_IB, data)
 }
 
-fn bo_chunk(handles: &[u32]) -> (u32, Vec<u32>) {
+pub(super) fn bo_chunk(handles: &[u32]) -> (u32, Vec<u32>) {
     let mut d = vec![0, 0, handles.len() as u32, 8, 0, 0];
     for &h in handles {
         d.extend([h, 0]);
@@ -115,14 +115,14 @@ fn bo_chunk(handles: &[u32]) -> (u32, Vec<u32>) {
     (CHUNK_BO_HANDLES, d)
 }
 
-fn submit(fd: &File, ctx_id: u32, chunks: &[(u32, Vec<u32>)]) -> Result<u64, usize> {
+pub(super) fn submit(fd: &File, ctx_id: u32, chunks: &[(u32, Vec<u32>)]) -> Result<u64, usize> {
     let mut p = cs_payload(ctx_id, chunks);
     call(fd, nr(DRM_AMDGPU_CS), &mut p)?;
     Ok(u64_at(&p, 0))
 }
 
 /// WAIT_CS with `ms` from now; Ok(true) when the job is done.
-fn wait(fd: &File, ctx_id: u32, handle: u64, ms: u64) -> Result<bool, usize> {
+pub(super) fn wait(fd: &File, ctx_id: u32, handle: u64, ms: u64) -> Result<bool, usize> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

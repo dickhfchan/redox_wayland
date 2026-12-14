@@ -27,6 +27,9 @@ pub struct Client {
 pub struct Inflight {
     /// Its fence value.
     pub seq: u32,
+    /// When it was submitted (CLOCK_MONOTONIC ns): its timeout runs from
+    /// here.
+    pub at: u64,
     /// BO_HANDLES, kept until the fence signals.
     pub _bos: Vec<Arc<GemBo>>,
 }

@@ -4,10 +4,12 @@
 //!
 //! A read of a `/scheme/irq` handle does not block: it returns 0 bytes
 //! while nothing is pending. The thread waits on an event queue and reads
-//! after each event, as virtio-core does.
+//! after each event, as virtio-core does. After passing one on it writes a
+//! byte to a pipe, so the serving loop (an event queue too) wakes for it
+//! (M5c2b1).
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -28,6 +30,19 @@ pub struct Irq {
     rx: Receiver<Token>,
     /// MSI (edge) rather than INTx (level).
     pub msi: bool,
+    /// The read end of the wake pipe (non-blocking).
+    wake: File,
+}
+
+/// A pipe whose ends do not block: (read, write).
+fn wake_pipe() -> Result<(File, File), String> {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two descriptors pipe2 writes.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return Err(format!("wake pipe: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: pipe2 just opened both; each File owns one.
+    Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
 }
 
 impl Irq {
@@ -44,6 +59,7 @@ impl Irq {
             .subscribe(fd, 0, EventFlags::READ)
             .map_err(|e| format!("subscribe to the IRQ handle: {e}"))?;
         let reader = Arc::clone(&vector);
+        let (wake, mut waker) = wake_pipe()?;
         thread::Builder::new()
             .name("amdgpud-irq".into())
             .spawn(move || {
@@ -55,7 +71,10 @@ impl Irq {
                     let mut token = [0u8; 8];
                     let mut handle: &File = reader.irq_handle();
                     match handle.read(&mut token) {
-                        Ok(8) if tx.send(token).is_ok() => {}
+                        Ok(8) if tx.send(token).is_ok() => {
+                            // A full pipe already has a wake pending.
+                            let _ = waker.write(&[1]);
+                        }
                         Ok(8) => break,
                         // Nothing pending (already acknowledged)
                         Ok(0) => {}
@@ -72,7 +91,21 @@ impl Irq {
             vector,
             rx,
             msi: matches!(method, InterruptMethod::Msi),
+            wake,
         })
+    }
+
+    /// The wake pipe's read end, to wait on with an event queue.
+    pub fn wake_fd(&self) -> usize {
+        self.wake.as_raw_fd() as usize
+    }
+
+    /// Empty the wake pipe (the interrupts themselves are handled by
+    /// [`Self::flush`] and the IH drain).
+    pub fn clear_wakes(&self) {
+        let mut buf = [0u8; 64];
+        let mut wake: &File = &self.wake;
+        while matches!(wake.read(&mut buf), Ok(n) if n > 0) {}
     }
 
     /// The vector number (MSI-X table entry; 0 for MSI and INTx).

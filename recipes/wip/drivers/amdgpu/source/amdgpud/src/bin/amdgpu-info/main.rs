@@ -16,6 +16,7 @@ use std::time::Duration;
 use amdgpu_logic::uapi::abi::*;
 use syscall::CallFlags;
 
+mod defer;
 mod gem;
 mod harden;
 mod submit;
@@ -403,6 +404,7 @@ fn main() {
     gem::run(&mut out, &fd);
     submit::run(&mut out, &fd);
     harden::run(&mut out, &fd);
+    defer::run(&mut out, &fd);
     drm_test(&mut out);
     let verdict = if out.failed == 0 { "PASS" } else { "FAIL" };
     out.say(&format!("{} check(s) failed", out.failed));

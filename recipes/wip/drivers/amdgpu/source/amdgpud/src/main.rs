@@ -33,6 +33,7 @@ mod ufence;
 mod vbios;
 mod vmm;
 mod vram;
+mod waits;
 
 use std::path::PathBuf;
 use std::process;

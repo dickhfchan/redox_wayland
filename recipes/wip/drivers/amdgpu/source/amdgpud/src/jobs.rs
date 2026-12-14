@@ -2,11 +2,12 @@
 //! WAIT_CS, and the servicing every ioctl and wait does first: drain the
 //! IH ring, record VM faults, retire signaled jobs.
 //!
-//! Waits poll the fence writeback (the IH is drained meanwhile, so the
-//! end-of-pipe IVs do not pile up), up to the client's deadline and at
-//! most [`JOB_TIMEOUT`] (Linux's gfx job timeout), after which the job
-//! is reported as a hang. The daemon is single-threaded: a wait holds up
-//! the other clients.
+//! The client waits (WAIT_CS, GEM_WAIT_IDLE) are deferred (see
+//! [`crate::waits`]): they run up to the client's deadline and at most
+//! [`JOB_TIMEOUT`] (Linux's gfx job timeout) from the job's submit, after
+//! which the job is reported as a hang. The daemon's own waits (VM
+//! changes, a closing client) poll the fence writeback, draining the IH
+//! meanwhile, and are bounded.
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use amdgpu_logic::gmc::regs as gmc_regs;
 use amdgpu_logic::ih::{classify, IrqSource};
 use amdgpu_logic::uapi::cs::{check_ring, decode_cs, encode_cs_out, IB_FLAG_CE};
 use amdgpu_logic::uapi::ctx::{ctx_ioctl, decode_ctx, encode_ctx_out, CtxError};
-use amdgpu_logic::uapi::wait_cs::{decode_wait_cs, encode_wait_cs_out, remaining_ns};
+use amdgpu_logic::uapi::wait_cs::{decode_wait_cs, encode_wait_cs_out};
 use amdgpu_logic::uapi::GpuvmFault;
 use driver_graphics::DriverClient;
 use syscall::{Error, EBUSY, EINVAL, ENOENT};
@@ -40,7 +41,7 @@ fn errno(e: i32) -> Error {
 }
 
 /// CLOCK_MONOTONIC in ns (what WAIT_CS deadlines are in).
-fn now_ns() -> u64 {
+pub(crate) fn now_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -59,7 +60,7 @@ impl Device {
     }
 
     /// Whether the gfx fence has reached `seq` (32-bit wrap-safe).
-    fn signaled(&self, seq: u32) -> bool {
+    pub(crate) fn signaled(&self, seq: u32) -> bool {
         self.fence_value()
             .is_some_and(|v| v.wrapping_sub(seq) as i32 >= 0)
     }
@@ -81,6 +82,11 @@ impl Device {
             log::warn!("amdgpud: acking interrupts: {e}");
         }
         self.check_fault();
+        if let Some(v) = self.fence_value() {
+            if v != self.progress.0 {
+                self.progress = (v, now_ns());
+            }
+        }
         while let Some(j) = self.users.inflight.front() {
             if !self.signaled(j.seq) {
                 break;
@@ -143,7 +149,7 @@ impl Device {
         }
     }
 
-    fn log_hang(&mut self, what: &str) {
+    pub(crate) fn log_hang(&mut self, what: &str) {
         if let Some(g) = self.gpu.as_ref() {
             let state = cp_state(&mut self.mmio, &g.m3, &g.m4c);
             log::error!(
@@ -175,15 +181,6 @@ impl Device {
             self.users.last_ctx = None;
         }
     }
-}
-
-/// `amdgpu_gem_wait_idle_ioctl`: jobs are not tracked per BO, so wait for
-/// every job on the ring (a superset of the BO's fences), up to the
-/// deadline and [`JOB_TIMEOUT`]; status 1 if still busy.
-pub fn gem_wait_idle(dev: &mut Device, timeout: u64) -> bool {
-    let left = remaining_ns(timeout, now_ns()).map(Duration::from_nanos);
-    let limit = left.map_or(JOB_TIMEOUT, |l| l.min(JOB_TIMEOUT));
-    dev.wait_ring_idle(limit)
 }
 
 /// `amdgpu_ctx_ioctl`.
@@ -282,7 +279,15 @@ pub fn cs(
     }
     g.m4c.set_seq(seq);
     dev.users.last_ctx = Some((id, req.ctx_id));
-    dev.users.inflight.push_back(Inflight { seq, _bos: bos });
+    for bo in &bos {
+        bo.last_use
+            .store(u64::from(seq), std::sync::atomic::Ordering::Relaxed);
+    }
+    dev.users.inflight.push_back(Inflight {
+        seq,
+        at: now_ns(),
+        _bos: bos,
+    });
     let c = dev.users.clients.entry(id).or_default();
     c.last_seq = Some(seq);
     let pushed = c
@@ -313,15 +318,9 @@ pub fn wait_cs(dev: &mut Device, client: u64, payload: &mut [u8]) -> syscall::Re
         .map_err(|e| errno(e.errno()))?;
     let done = match seq {
         None => true,
-        Some(seq) => {
-            let left = remaining_ns(args.timeout, now_ns()).map(Duration::from_nanos);
-            let limit = left.map_or(JOB_TIMEOUT, |l| l.min(JOB_TIMEOUT));
-            let done = dev.wait_seq(seq, limit);
-            if !done && limit == JOB_TIMEOUT {
-                dev.log_hang(&format!("client {client} job {}", args.handle));
-            }
-            done
-        }
+        Some(seq) => dev.fence_wait(seq, args.timeout, || {
+            format!("client {client} job {}", args.handle)
+        })?,
     };
     encode_wait_cs_out(payload, !done).map_err(|e| errno(e.errno()))?;
     Ok(0)

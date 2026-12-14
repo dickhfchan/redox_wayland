@@ -127,6 +127,11 @@ impl GraphicsAdapter for AmdgpuAdapter {
         self.dev.client_closed(client_id);
     }
 
+    /// WAIT_CS and GEM_WAIT_IDLE park instead of blocking (M5c2b1).
+    fn deferred_waits(&self) -> bool {
+        true
+    }
+
     fn driver_ioctl(
         &mut self,
         client: DriverClient<'_, Self>,
@@ -150,11 +155,13 @@ impl GraphicsAdapter for AmdgpuAdapter {
             }
             _ => self.dispatch(client, nr, payload),
         };
-        // Bring-up: say which call a client was refused (WAIT_CS's ETIME and
-        // INFO's ENOENT are normal answers, not worth a line).
+        // Bring-up: say which call a client was refused (WAIT_CS's ETIME,
+        // INFO's ENOENT and a parked wait are normal answers, not worth a
+        // line).
         if let Err(e) = &res {
             let quiet = (nr == abi::DRM_AMDGPU_INFO && e.errno == syscall::ENOENT)
-                || e.errno == syscall::ETIME;
+                || e.errno == syscall::ETIME
+                || e.errno == syscall::EWOULDBLOCK;
             if !quiet {
                 log::info!("amdgpud: client {id}: amdgpu ioctl {nr:#x} refused: {e}");
             }

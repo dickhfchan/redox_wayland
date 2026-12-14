@@ -22,6 +22,9 @@ patches = [
     # driver-graphics: mapped buffers live until munmap, a GEM_CLOSE hook for drivers,
     # no panics on calls without metadata, plain dups, unknown planes, big dumb maps
     "redox-graphics-hardening.patch",
+    # driver-graphics: drivers may answer calls later (a call returning EWOULDBLOCK is parked
+    # and run again on poll_pending); scheme-utils' ReadinessBased says how many it read
+    "redox-graphics-deferred.patch",
 ]
 
 [build]
