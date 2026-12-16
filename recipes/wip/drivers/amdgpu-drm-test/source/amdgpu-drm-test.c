@@ -5,6 +5,10 @@
  * IB submitted with amdgpu_cs_submit_raw2 carrying BO_HANDLES, a user
  * FENCE and IB chunks, the fence waited on (WAIT_CS) and read from the
  * user fence BO, BO metadata set and read back (GEM_METADATA, GEM_OP).
+ * share.c adds syncobjs, sync_files and PRIME (M5c2b2, M5c2b3).
+ *
+ * AMDGPU_NODE names another node (e.g. /dev/dri/renderD128 to check the
+ * test against Linux amdgpu).
  *
  * Lines go to /scheme/debug (the serial console) as "[amdgpu-drm-test] ...";
  * the exit status is the number of failed checks (amdgpu-info runs this
@@ -20,8 +24,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <amdgpu.h>
-#include <amdgpu_drm.h>
+#include <stdlib.h>
+
+#include "drm-test.h"
 
 #define NODE "/scheme/display.amdgpu/1"
 #define MAGIC 0xC0FFEE42u
@@ -30,7 +35,7 @@
 static FILE *out;
 static int failed;
 
-static void say(const char *fmt, ...)
+void say(const char *fmt, ...)
 {
 	va_list ap;
 	fprintf(out, "[amdgpu-drm-test] ");
@@ -41,7 +46,7 @@ static void say(const char *fmt, ...)
 	fflush(out);
 }
 
-static bool check(bool ok, const char *what)
+bool check(bool ok, const char *what)
 {
 	say("%s: %s", ok ? "ok" : "FAIL", what);
 	if (!ok)
@@ -50,21 +55,13 @@ static bool check(bool ok, const char *what)
 }
 
 /* Name the call that failed, with its result and errno. */
-static int step(const char *call, int r)
+int step(const char *call, int r)
 {
 	say("%s: %d (errno %d: %s)", call, r, errno, strerror(errno));
 	return r;
 }
 
-struct gbo {
-	amdgpu_bo_handle bo;
-	amdgpu_va_handle va_handle;
-	uint64_t va;
-	void *cpu;
-	uint32_t kms;
-};
-
-static int gbo_new(amdgpu_device_handle dev, uint32_t heap, struct gbo *g)
+int gbo_new(amdgpu_device_handle dev, uint32_t heap, struct gbo *g)
 {
 	struct amdgpu_bo_alloc_request req = {
 		.alloc_size = 4096,
@@ -91,7 +88,7 @@ static int gbo_new(amdgpu_device_handle dev, uint32_t heap, struct gbo *g)
 	return r ? step("amdgpu_bo_export", r) : 0;
 }
 
-static void gbo_free(struct gbo *g)
+void gbo_free(struct gbo *g)
 {
 	if (!g->bo)
 		return;
@@ -103,7 +100,7 @@ static void gbo_free(struct gbo *g)
 }
 
 /* PACKET3(WRITE_DATA): DST_SEL(1) memory, WR_CONFIRM; SI has no DST_SEL 5. */
-static unsigned write_data(uint32_t *ib, uint64_t va, uint32_t value)
+unsigned write_data(uint32_t *ib, uint64_t va, uint32_t value)
 {
 	ib[0] = (3u << 30) | ((3u & 0x3FFF) << 16) | (0x37u << 8);
 	ib[1] = (1u << 8) | (1u << 20);
@@ -265,9 +262,12 @@ int main(void)
 	out = fopen("/scheme/debug", "w");
 	if (!out)
 		out = stderr;
-	int fd = open(NODE, O_RDWR | O_CLOEXEC);
+	const char *node = getenv("AMDGPU_NODE");
+	if (!node)
+		node = NODE;
+	int fd = open(node, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
-		say("open %s failed", NODE);
+		say("open %s failed", node);
 		return 1;
 	}
 	uint32_t major = 0, minor = 0;
@@ -280,6 +280,7 @@ int main(void)
 	say("DRM %u.%u", major, minor);
 	gpu_info(dev);
 	jobs(dev);
+	share_tests(dev, fd, node);
 	amdgpu_device_deinitialize(dev);
 	close(fd);
 	say("%d check(s) failed", failed);

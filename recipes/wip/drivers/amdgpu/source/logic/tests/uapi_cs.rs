@@ -165,19 +165,36 @@ fn refusals() {
 }
 
 #[test]
-fn unsupported_chunks_are_refused() {
-    for id in [
-        chunk::SYNCOBJ_IN,
-        chunk::SYNCOBJ_OUT,
-        chunk::SYNCOBJ_TIMELINE_WAIT,
-    ] {
+fn timeline_chunks_are_refused() {
+    for id in [chunk::SYNCOBJ_TIMELINE_WAIT, chunk::SYNCOBJ_TIMELINE_SIGNAL] {
         let p = Cs::new(1, 0)
             .ib(0x10_0000, 16, 0, 0, 0)
             .chunk(id, &[0; 4])
             .done();
         assert_eq!(decode_cs(&p), Err(CsError::Unsupported(id)), "chunk {id}");
     }
-    assert_eq!(CsError::Unsupported(4).errno(), errno::EINVAL);
+    assert_eq!(CsError::Unsupported(8).errno(), errno::EINVAL);
+}
+
+#[test]
+fn syncobj_chunks_list_their_handles() {
+    // drm_amdgpu_cs_chunk_sem: one u32 handle each (amdgpu_cs_p2_syncobj_in/out).
+    let p = Cs::new(1, 0)
+        .chunk(chunk::SYNCOBJ_IN, &[3, 4])
+        .ib(0x10_0000, 16, 0, 0, 0)
+        .chunk(chunk::SYNCOBJ_OUT, &[9])
+        .chunk(chunk::SYNCOBJ_IN, &[5])
+        .done();
+    let req = decode_cs(&p).unwrap();
+    assert_eq!(req.syncobj_in, vec![3, 4, 5]);
+    assert_eq!(req.syncobj_out, vec![9]);
+    // Empty chunks are allowed and add nothing.
+    let p = Cs::new(1, 0)
+        .ib(0x10_0000, 16, 0, 0, 0)
+        .chunk(chunk::SYNCOBJ_OUT, &[])
+        .done();
+    let req = decode_cs(&p).unwrap();
+    assert!(req.syncobj_in.is_empty() && req.syncobj_out.is_empty());
 }
 
 #[test]

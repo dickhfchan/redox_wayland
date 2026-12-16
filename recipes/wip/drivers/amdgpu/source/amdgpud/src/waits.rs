@@ -10,6 +10,23 @@ use crate::info::Device;
 use crate::jobs::{now_ns, JOB_TIMEOUT};
 
 impl Device {
+    /// When the job of fence `seq` counts as hung: [`JOB_TIMEOUT`] after it
+    /// was submitted or the ring last made progress, whichever is later (a
+    /// job queued behind long but healthy ones is not hung). A fence not
+    /// signaled is of a job still in flight; one that is not (nothing else
+    /// uses the ring once it serves) is a hang `now`.
+    pub(crate) fn hang_at(&self, seq: u32, now: u64) -> u64 {
+        let progress = self.progress.1;
+        self.users
+            .inflight
+            .iter()
+            .find(|j| j.seq == seq)
+            .map_or(now, |j| {
+                j.at.max(progress)
+                    .saturating_add(JOB_TIMEOUT.as_nanos() as u64)
+            })
+    }
+
     /// Fence `seq`'s wait until the client's absolute `timeout_ns` (the
     /// uapi's; negative as an i64 is forever), and at most until the job's
     /// timeout: Ok(true) signaled, Ok(false) busy (a hang is logged as
@@ -23,21 +40,7 @@ impl Device {
         self.service();
         let now = now_ns();
         let deadline = ((timeout_ns as i64) >= 0).then_some(timeout_ns);
-        // The job timeout runs from when the job was submitted or the
-        // ring last made progress, whichever is later: a job queued behind
-        // long but healthy ones is not hung. A fence not signaled is of a
-        // job still in flight; one that is not (nothing else uses the ring
-        // once it serves) is a hang now.
-        let progress = self.progress.1;
-        let hang = self
-            .users
-            .inflight
-            .iter()
-            .find(|j| j.seq == seq)
-            .map_or(now, |j| {
-                j.at.max(progress)
-                    .saturating_add(JOB_TIMEOUT.as_nanos() as u64)
-            });
+        let hang = self.hang_at(seq, now);
         match step(self.signaled(seq), now, deadline, hang) {
             Step::Done => Ok(true),
             Step::Busy => Ok(false),

@@ -208,3 +208,60 @@ fn relibc_carries_this_very_file() {
         .collect();
     assert_eq!(added, here, "regenerate redox-amdgpu-ioctl.patch");
 }
+
+#[test]
+fn syncobj_wait_carries_its_handles_and_answers_first_signaled() {
+    let mut mem = Mem::default();
+    mem.put(0x2000, &le32(&[7, 9, 11]));
+    let mut arg = Vec::new();
+    arg.extend(le64(0x2000)); // handles
+    arg.extend(le64(u64::MAX >> 1)); // timeout_nsec
+    arg.extend(le32(&[3, 1, 0, 0])); // count, flags (WAIT_ALL), first_signaled, pad
+    arg.extend(le64(0)); // deadline_nsec
+    let wire = to_wire(0xC3, &arg, &mem).unwrap();
+    assert_eq!(wire.len(), 40 + 12);
+    assert_eq!(&wire[..40], &arg[..]);
+    assert_eq!(&wire[40..], &le32(&[7, 9, 11])[..]);
+    let mut back = wire.clone();
+    back[24..28].copy_from_slice(&le32(&[2]));
+    from_wire(0xC3, &mut arg, &back, &mut mem).unwrap();
+    assert_eq!(&arg[24..28], &le32(&[2])[..]);
+    assert_eq!(arg.len(), 40);
+}
+
+#[test]
+fn syncobj_reset_and_signal_carry_their_handles() {
+    let mut mem = Mem::default();
+    mem.put(0x3000, &le32(&[5, 6]));
+    let mut arg = Vec::new();
+    arg.extend(le64(0x3000));
+    arg.extend(le32(&[2, 0]));
+    for nr in [0xC4, 0xC5] {
+        let wire = to_wire(nr, &arg, &mem).unwrap();
+        assert_eq!(&wire[..16], &arg[..]);
+        assert_eq!(&wire[16..], &le32(&[5, 6])[..]);
+    }
+    // No handles: no pointer is read.
+    let mut none = Vec::new();
+    none.extend(le64(0));
+    none.extend(le32(&[0, 0]));
+    assert_eq!(to_wire(0xC4, &none, &Mem::default()).unwrap(), none);
+}
+
+#[test]
+fn syncobj_arrays_refuse_bad_shapes() {
+    let mem = Mem::default();
+    // Wrong struct sizes.
+    assert_eq!(to_wire(0xC3, &[0; 32], &mem), Err(MarshalError::Invalid));
+    assert_eq!(to_wire(0xC5, &[0; 24], &mem), Err(MarshalError::Invalid));
+    // A pointer to nothing.
+    let mut arg = Vec::new();
+    arg.extend(le64(0x9000));
+    arg.extend(le32(&[1, 0]));
+    assert_eq!(to_wire(0xC4, &arg, &mem), Err(MarshalError::Fault));
+    // More handles than a call carries.
+    let mut big = Vec::new();
+    big.extend(le64(0x9000));
+    big.extend(le32(&[u32::MAX, 0]));
+    assert_eq!(to_wire(0xC4, &big, &mem), Err(MarshalError::TooBig));
+}

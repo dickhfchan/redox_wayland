@@ -1,0 +1,53 @@
+# COSMIC dev desktop (cosmic-dev.toml) plus amdgpud and Mesa's radeonsi, for a
+# machine with an AMD GCN 1.0 GPU (the Mac Pro 2013's FirePro D300/D500/D700):
+#   make image CONFIG_NAME=cosmic-amdgpu
+#   sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-cosmic.sh   (VFIO)
+#
+# amdgpud is render-only (no display until M1): the screen, VTs and the
+# compositor's scanout stay on vesad (or virtio-gpu in QEMU), and amdgpud
+# serves /scheme/display.amdgpu as a render node. pcid starts it only when
+# it finds an SI GPU, so on other machines this is cosmic-dev.
+#
+# What renders on amdgpud:
+# - GBM/EGL clients that open the render node (amdgpu-gl-test, run at boot
+#   by amdgpu-info with amdgpu-drm-test; "[amdgpu-info] RESULT: PASS|FAIL"
+#   on the serial console).
+# - Not yet Wayland GL clients or cosmic-comp: cosmic-comp's Redox backend
+#   renders on the EGL device of the display scheme (vesad has none, so
+#   llvmpipe) and advertises linux-dmabuf only then; clients follow it. It
+#   needs a render-node choice (see recipes/wip/drivers/amdgpu/PLAN.md, M5d2).
+
+include = ["cosmic-dev.toml"]
+
+[general]
+# cosmic-dev's 4096 MiB plus amdgpud's firmware, the source LLVM's AMDGPU
+# backend and the test clients
+filesystem_size = 4608
+
+[packages]
+amdgpu = "source"
+amdgpu-drm-test = "source"
+amdgpu-gl-test = "source"
+libdrm = "source"
+# radeonsi needs LLVM's AMDGPU target and libelf (cosmic-dev takes the
+# prebuilt llvm21, which has no AMDGPU target)
+llvm21 = "source"
+elfutils = "source"
+mesa = "source"
+
+# The render node checks at boot (amdgpu-info, then amdgpu-drm-test and
+# amdgpu-gl-test), as in the amdgpu-test image. Without the GPU amdgpu-info
+# finds no node and reports FAIL; nothing else depends on it.
+[[files]]
+path = "/usr/lib/init.d/90_amdgpu-info.service"
+data = """
+[unit]
+description = "amdgpu render node test (amdgpu-info)"
+requires_weak = [
+    "00_pcid-spawner.service",
+]
+
+[service]
+cmd = "/usr/bin/amdgpu-info"
+type = "oneshot_async"
+"""

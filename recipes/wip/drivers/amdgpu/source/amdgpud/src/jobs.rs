@@ -215,6 +215,8 @@ pub fn cs(
         // One in-order ring: an earlier job is done before this one runs.
         w.lookup(d.handle).map_err(|e: CtxError| errno(e.errno()))?;
     }
+    crate::syncobj::check_in(client, &req.syncobj_in)?;
+    crate::syncobj::check_out(client, &req.syncobj_out)?;
     let mut bos = req
         .bo_handles
         .iter()
@@ -278,11 +280,15 @@ pub fn cs(
         return Err(errno(EBUSY));
     }
     g.m4c.set_seq(seq);
+    dev.emitted64 += 1;
+    debug_assert_eq!(dev.emitted64 as u32, seq);
+    let fence64 = dev.emitted64;
     dev.users.last_ctx = Some((id, req.ctx_id));
     for bo in &bos {
         bo.last_use
-            .store(u64::from(seq), std::sync::atomic::Ordering::Relaxed);
+            .store(fence64, std::sync::atomic::Ordering::Relaxed);
     }
+    crate::syncobj::signal_out(client, &req.syncobj_out, fence64);
     dev.users.inflight.push_back(Inflight {
         seq,
         at: now_ns(),

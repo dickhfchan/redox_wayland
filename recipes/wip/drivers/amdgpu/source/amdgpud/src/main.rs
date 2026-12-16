@@ -29,6 +29,7 @@ mod m4c;
 mod mmio;
 mod serve;
 mod steps;
+mod syncobj;
 mod ufence;
 mod vbios;
 mod vmm;

@@ -709,12 +709,17 @@ two hardware steps:
       - the libdrm latency without the FENCE chunk
       - a wait that parks
       - a second client served while the first waits
-  - **M5c2b2 binary syncobjs in a process.**
-    - driver-graphics: a per-handle table of syncobjs holding an adapter fence; CREATE, DESTROY, RESET, SIGNAL, QUERY, and WAIT (deferred, with WAIT_ALL and WAIT_FOR_SUBMIT).
-    - amdgpud: SYNCOBJ_OUT installs the job's fence; SYNCOBJ_IN needs no wait on the one in-order ring, but a syncobj without a fence is EINVAL as in Linux; FENCE_TO_HANDLE.
-    - relibc marshals WAIT, RESET and SIGNAL, which carry handle arrays.
-  - **M5c2b3 sharing.** HANDLE_TO_FD and FD_TO_HANDLE; sync_file export and import as a pollable fd.
-    - DRM_CAP_SYNCOBJ is advertised only from here, so Mesa never meets half an implementation.
+  - **M5c2b2 binary syncobjs in a process** (done, hardware test pending).
+    - driver-graphics (`redox-graphics-syncobj.patch`), for drivers that opt in with `GraphicsAdapter::syncobjs()`: a per-handle table of syncobjs, each holding `Signaled` or a 64-bit adapter fence. CREATE (with CREATE_SIGNALED), DESTROY, RESET, SIGNAL, and WAIT, deferred, with WAIT_ALL, WAIT_FOR_SUBMIT, an absolute CLOCK_MONOTONIC deadline, and first_signaled. The wait logic (`syncobj.rs`) is pure and host-tested. Other drivers answer EINVAL as before.
+    - QUERY and the timeline ioctls are not implemented (M5c2b4). Mesa 24's radeonsi does not use them.
+    - amdgpud: ring fences are extended to 64 bits (`emitted64`, `extend_seq`). SYNCOBJ_OUT installs the job's fence. SYNCOBJ_IN is checked (ENOENT for an unknown syncobj, EINVAL for one without a fence, as Linux) but needs no wait on the one in-order ring. All checks run before anything is written to the ring. FENCE_TO_HANDLE(GET_SYNCOBJ) gives a syncobj of a job's fence, or a signalled one for a retired seq.
+    - relibc marshals WAIT, RESET and SIGNAL, which carry handle arrays (`marshal.rs`).
+  - **M5c2b3 sharing** (done, hardware test pending).
+    - Syncobj fds use the PRIME mechanism: HANDLE_TO_FD is a `dup` of the DRM fd (`[0xC1][handle][flags]`) that gives a syncobj-file or sync_file resource; FD_TO_HANDLE is a call carrying `[drm fd, fd]`. A sync_file polls readable once its fence signals: driver-graphics posts the events on IRQ and timer wakes. IMPORT_SYNC_FILE installs its fence in an existing syncobj.
+    - A dmabuf fd polls readable once its BO's last job is done (`buffer_fence`), as a Linux dmabuf's implicit fence does.
+    - PRIME import returns the handle the client already has for that BO, as Linux does and libdrm_amdgpu's `amdgpu_bo_import` relies on. This is opt-in (`prime_import_reuses_handle`) so virtio-gpud keeps its behaviour.
+    - FENCE_TO_HANDLE's GET_SYNCOBJ_FD and GET_SYNC_FILE_FD are composed in relibc: a syncobj, then its export, then destroy.
+    - DRM_CAP_SYNCOBJ is advertised only for drivers that opt in (amdgpud), so Mesa never meets half an implementation. With it Mesa 24 turns on EGL_ANDROID_native_fence_sync and the CS syncobj chunks.
   - **M5c2b4 timeline syncobjs** (RADV, compositor explicit sync).
 
 **M5d Mesa.** radeonsi, then RADV (needs the R3 decision on LLVM or a
@@ -727,10 +732,13 @@ newer Mesa with ACO-only builds).
   - **Test** `amdgpu-gl-test`: GBM on the render node, EGL's GBM platform, a surfaceless GLES2 context, an RGBA8 framebuffer cleared and then drawn into with a compiled shader, pixels read back. On the Linux host's own Pitcairn (Linux radeonsi) it passes; with llvmpipe forced it fails the renderer check. amdgpu-info runs it, with a 120 s limit per client test.
   - **Hardware (2026-12-14):** amdgpu-info PASS. `AMD Radeon R9 200 Series (radeonsi, pitcairn, LLVM 21.1.2, DRM 3.59)`, OpenGL ES 3.2, Mesa 24.0.8. EGL initialize 22 ms, context 4 ms, clear 41 ms, compile + link + draw 25 ms; every pixel as on the host.
   - **Seen, to follow up:**
-    - Each VRAM BO release at teardown takes about 250 ms (six in 1.25 s).
-    - About 4 s from the open to GBM, likely loading the 122 MB libLLVM.
+    - Each VRAM BO release at teardown took about 250 ms (six in 1.25 s). Cause: amdgpud's release log read every dword of the BO through uncached BAR0 for a digest (about 250 ns a read, so a 4 MiB BO took about 250 ms). The waits on close are bounded and the jobs were already done. Fixed: the digest is taken only for BOs up to 64 KiB (`gem::wants_release_digest`), which still covers amdgpu-info's checks.
+    - About 4 s from the open to GBM. The serial log has amdgpud idle between the drm-test's end and radeonsi's first VM: the time is process start, linking, and loading radeonsi_dri.so (the 24 MB megadriver) and the 122 MB libLLVM from disk. amdgpu-gl-test now times `dlopen` of the driver and `gbm_create_device` separately to confirm.
     - Mesa warns that it cannot tell whether two DRM fds share a file description (relibc has no kcmp); harmless with one fd.
-    - On the host, Mesa 26's radeonsi used only INFO, GEM_CREATE, GEM_MMAP, GEM_VA, CTX, CS, VERSION, GET_CAP, GEM_CLOSE and syncobjs for this test; Mesa 24 uses syncobjs only if DRM_CAP_SYNCOBJ is set, which amdgpud does not set.
+    - On the host, Mesa 26's radeonsi used only INFO, GEM_CREATE, GEM_MMAP, GEM_VA, CTX, CS, VERSION, GET_CAP, GEM_CLOSE and syncobjs for this test; Mesa 24 uses syncobjs only if DRM_CAP_SYNCOBJ is set, which amdgpud sets from M5c2b3.
+- **M5d2 COSMIC on amdgpud** (prepared). `config/x86_64/cosmic-amdgpu.toml` is cosmic-dev plus amdgpud, the source llvm21 (cosmic-dev's prebuilt one has no AMDGPU target) and radeonsi; the screen stays on vesad. `tools/vfio-gpu-cosmic.sh` boots it with the FirePro passed through and the VM's std VGA in a window. What remains:
+  - cosmic-comp's Redox backend renders on the EGL device of its display scheme (vesad: none, so llvmpipe), and advertises linux-dmabuf only when it has a hardware render node. To render on amdgpud while scanning out on vesad it needs to pick the render node by itself, and to copy each frame into the vesad framebuffer (a CPU read of a GTT BO). That is a cosmic-comp change.
+  - Wayland GL clients then get amdgpud dmabufs through linux-dmabuf. amdgpu-gl-test checks that path between two processes.
 
 ### M6 Power management (SI DPM / SMC)
 - Linux: `pm/legacy-dpm/si_dpm.c` (8k lines), `si_smc.c` (SMC SRAM upload,
@@ -956,3 +964,26 @@ the `amdgpu` branch, and whether to add `llvm-tools` for coverage.
     - 50 ms timeout: busy after 51 ms.
     - The parked WAIT_CS answers 60 us after the flag write, woken by the end-of-pipe interrupt.
   - libdrm job latency is 2.4 ms with or without the FENCE chunk, with submit about 0.1 ms. So it is neither the user fence nor the wait path; it lies between the ring and the fence. M5c2b2 times the daemon's steps.
+
+**M5c2b2 and M5c2b3 (before hardware).**
+- Tests:
+  - Host: logic crate 581 tests (syncobj chunks, FENCE_TO_HANDLE, `extend_seq`, the marshalled WAIT/RESET/SIGNAL); driver-graphics' `syncobj.rs` 10 unit tests (`rustc --test`).
+  - amdgpu-drm-test's `share.c`, through libdrm, passes against Linux amdgpu on the host's Pitcairn:
+    - syncobj create, signal, reset and wait (WAIT_ALL, first_signaled, timeouts);
+    - a job held on the GPU by a WAIT_REG_MEM: its sync_file and its dmabuf do not poll ready until it is released, then do;
+    - a forked WAIT_FOR_SUBMIT waiter, answered once the job is submitted;
+    - SYNCOBJ_IN/OUT and their refusals;
+    - FENCE_TO_HANDLE in its three kinds;
+    - PRIME reimport giving the same handle, and another process importing a dmabuf on its own fd (size by lseek, GEM_MMAP and dmabuf mmap, a write seen by the exporter).
+  - amdgpu-gl-test's `gl-share.c`, through radeonsi, passes on the host: an EGL native fence fd that polls ready, imported back and waited on by the GPU and the CPU; a rendered texture exported as a dmabuf, imported by a second process as an EGLImage, and read back.
+  - amdgpu-info: CS with an unknown syncobj is ENOENT; a timeline chunk stays EINVAL.
+- Review fixed:
+  - **A hung job's fence counts as signaled once its job timeout passes** (`signaled64`), as Linux's timeout handler signals it after a reset, so syncobj waits with Mesa's INT64_MAX timeout, sync_file and dmabuf polls end as WAIT_CS does. Until then the timer is armed for that moment, since a hung GPU raises no interrupts. The hang is logged once.
+  - **GEM_WAIT_IDLE checks the BO's 64-bit fence first**: a BO idle for 2^31 jobs or more no longer looks like a future fence.
+  - Test fixes: the forked syncobj waiter is timed from before the fork; gl-share checks its `dup`.
+- Accepted:
+  - **A parked WAIT re-reads the syncobjs' fences on each run**; Linux takes them when the wait starts. So a SIGNAL, RESET or newer SYNCOBJ_OUT on a syncobj under a parked wait changes what it waits for, and a RESET or DESTROY makes it fail. radeonsi creates a syncobj per fence and holds it while it waits, and a sync_file already captures its fence at export, so GL does not hit this. Vulkan reuses syncobjs: fix with M5c2b4 (a fence snapshot per parked request, which needs scratch space in the marshalled call).
+  - PRIME import reuses the first handle found for the buffer; a client with several handles to one BO (GETFB, a KMS path amdgpud lacks) may get another than Linux would.
+  - WAIT with zero handles or a nonzero pad is EINVAL; the relibc HANDLE_TO_FD/FD_TO_HANDLE path does not check `pad`; the syncobj fd's CLOEXEC is set just after the dup, not atomically; FENCE_TO_HANDLE's fd kinds ignore a failed destroy of their temporary syncobj. Mesa does none of these.
+  - QUERY, the timeline ioctls, SYNC_IOC_MERGE on a sync_file and DMA_BUF_IOCTL_EXPORT_SYNC_FILE (compositor implicit sync) are not supported (EINVAL).
+- Hardware steps: `sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-test.sh 300` on the amdgpu-test image. PASS is `[amdgpu-info] RESULT: PASS` with amdgpu-drm-test and amdgpu-gl-test reporting `0 check(s) failed`. Note the GL test's `dlopen` and `gbm_create_device` times and the release lines at teardown. Then, on the cosmic-amdgpu image, `sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-cosmic.sh`: the same RESULT line, with the desktop running on vesad.

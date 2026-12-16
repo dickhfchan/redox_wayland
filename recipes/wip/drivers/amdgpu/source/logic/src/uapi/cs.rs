@@ -28,8 +28,10 @@
 //! the first 8 bytes. Bytes that do not parse are EFAULT (Linux:
 //! `copy_from_user`); the checks of `amdgpu_cs_pass1`, `amdgpu_cs_p1_ib`
 //! and `amdgpu_bo_create_list_entry_array` are EINVAL as there. Only gfx
-//! ring 0 takes jobs; the SYNCOBJ chunks wait for M5c2. A FENCE chunk names
-//! the user fence (`amdgpu_cs_p1_user_fence`); its BO is the caller's.
+//! ring 0 takes jobs. SYNCOBJ_IN and SYNCOBJ_OUT list binary syncobj
+//! handles (M5c2b2); the timeline chunks wait for M5c2b4. A FENCE chunk
+//! names the user fence (`amdgpu_cs_p1_user_fence`); its BO is the
+//! caller's.
 use alloc::vec::Vec;
 
 use super::abi::{AMDGPU_HW_IP_GFX, AMDGPU_HW_IP_NUM};
@@ -114,6 +116,10 @@ pub struct CsRequest {
     pub deps: Vec<Dep>,
     /// The FENCE chunk.
     pub user_fence: Option<UserFence>,
+    /// SYNCOBJ_IN: syncobjs whose fences the job waits for.
+    pub syncobj_in: Vec<u32>,
+    /// SYNCOBJ_OUT: syncobjs that get the job's fence.
+    pub syncobj_out: Vec<u32>,
 }
 
 /// `struct drm_amdgpu_cs_chunk_fence`: where the job's handle is written
@@ -222,6 +228,13 @@ fn deps(d: &[u8], out: &mut Vec<Dep>) -> Result<(), CsError> {
     Ok(())
 }
 
+fn sems(d: &[u8], out: &mut Vec<u32>) -> Result<(), CsError> {
+    for e in d.chunks_exact(4) {
+        out.push(u32_at(e, 0)?);
+    }
+    Ok(())
+}
+
 /// Decode and check a flattened CS payload. The context, the BO handles
 /// and the dependencies' jobs are looked up by the caller.
 pub fn decode_cs(payload: &[u8]) -> Result<CsRequest, CsError> {
@@ -240,6 +253,8 @@ pub fn decode_cs(payload: &[u8]) -> Result<CsRequest, CsError> {
         bo_handles: Vec::new(),
         deps: Vec::new(),
         user_fence: None,
+        syncobj_in: Vec::new(),
+        syncobj_out: Vec::new(),
     };
     let mut have_bo_chunk = false;
     let mut at = CS_IN_BYTES;
@@ -276,10 +291,13 @@ pub fn decode_cs(payload: &[u8]) -> Result<CsRequest, CsError> {
                     offset: u32_at(data, 4)?,
                 });
             }
-            chunk::SYNCOBJ_IN
-            | chunk::SYNCOBJ_OUT
-            | chunk::SYNCOBJ_TIMELINE_WAIT
-            | chunk::SYNCOBJ_TIMELINE_SIGNAL => return Err(CsError::Unsupported(id)),
+            // drm_amdgpu_cs_chunk_sem: a u32 handle each; a partial
+            // entry is ignored, as Linux's division drops it.
+            chunk::SYNCOBJ_IN => sems(data, &mut req.syncobj_in)?,
+            chunk::SYNCOBJ_OUT => sems(data, &mut req.syncobj_out)?,
+            chunk::SYNCOBJ_TIMELINE_WAIT | chunk::SYNCOBJ_TIMELINE_SIGNAL => {
+                return Err(CsError::Unsupported(id))
+            }
             _ => return Err(CsError::Invalid),
         }
         at = end;

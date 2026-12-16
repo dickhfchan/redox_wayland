@@ -29,6 +29,7 @@ const OP_MAP: u32 = 1;
 const OP_UNMAP: u32 = 2;
 const CHUNK_IB: u32 = 1;
 const CHUNK_SYNCOBJ_IN: u32 = 4;
+const CHUNK_SYNCOBJ_TIMELINE_WAIT: u32 = 8;
 const CHUNK_BO_HANDLES: u32 = 6;
 
 /// PACKET3(WRITE_DATA, n): DST_SEL(1) memory (GRBM; SI has no DST_SEL 5,
@@ -357,10 +358,21 @@ fn refusals(out: &mut Out, fd: &File, ctx_id: u32, bos: &Bos) {
         r == Err(EINVAL),
         &format!("CS on the DMA ring is EINVAL for now ({r:?})"),
     );
+    // Syncobjs (M5c2b2): an unknown one is ENOENT, as Linux's
+    // drm_syncobj_find_fence; timeline points wait for M5c2b4.
     let r = submit(fd, ctx_id, &[ib[0].clone(), (CHUNK_SYNCOBJ_IN, vec![0; 4])]);
     out.check(
+        r == Err(ENOENT),
+        &format!("CS waiting for an unknown syncobj is ENOENT ({r:?})"),
+    );
+    let r = submit(
+        fd,
+        ctx_id,
+        &[ib[0].clone(), (CHUNK_SYNCOBJ_TIMELINE_WAIT, vec![0; 4])],
+    );
+    out.check(
         r == Err(EINVAL),
-        &format!("CS with syncobjs is EINVAL until M5c ({r:?})"),
+        &format!("CS with timeline syncobjs is EINVAL until M5c2b4 ({r:?})"),
     );
     let r = wait(fd, ctx_id, 1 << 40, 10);
     out.check(

@@ -11,12 +11,14 @@ use amdgpu_logic::uapi::{abi, size};
 use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcState};
 use driver_graphics::kms::objects::{KmsObjectId, KmsObjects};
 use driver_graphics::kms::plane::{KmsPlane, KmsPlaneState};
-use driver_graphics::{Damage, DriverClient, DumbBufferConfig, GraphicsAdapter};
+use std::sync::atomic::Ordering;
+
+use driver_graphics::{Damage, DriverClient, DumbBufferConfig, GraphicsAdapter, SyncFence};
 use syscall::{Error, EINVAL, PAGE_SIZE};
 
 use crate::gem::{self, GemBo};
 use crate::info::{self, Device};
-use crate::{gem_meta, jobs, vmm};
+use crate::{gem_meta, jobs, syncobj, vmm};
 
 /// `DRM_COMMAND_BASE`: driver ioctl numbers start here.
 const DRM_COMMAND_BASE: u64 = 0x40;
@@ -132,6 +134,33 @@ impl GraphicsAdapter for AmdgpuAdapter {
         true
     }
 
+    /// Binary syncobjs and sync_files (M5c2b2, M5c2b3).
+    fn syncobjs(&self) -> bool {
+        true
+    }
+
+    fn fence_signaled(&mut self, fence: u64) -> bool {
+        self.dev.signaled64(fence)
+    }
+
+    fn wake_at(&mut self, at_ns: u64) {
+        let w = &mut self.dev.wake_at;
+        *w = Some(w.map_or(at_ns, |w| w.min(at_ns)));
+    }
+
+    /// A dmabuf poll waits for the last job that used the BO.
+    fn buffer_fence(&mut self, buffer: &GemBo) -> Option<SyncFence> {
+        match buffer.last_use.load(Ordering::Relaxed) {
+            gem::NOT_USED => None,
+            f => Some(SyncFence::Driver(f)),
+        }
+    }
+
+    /// libdrm_amdgpu finds an imported BO by its handle.
+    fn prime_import_reuses_handle(&self) -> bool {
+        true
+    }
+
     fn driver_ioctl(
         &mut self,
         client: DriverClient<'_, Self>,
@@ -188,6 +217,7 @@ impl AmdgpuAdapter {
             abi::DRM_AMDGPU_GEM_WAIT_IDLE => gem::wait_idle(self, client, payload),
             abi::DRM_AMDGPU_GEM_METADATA => gem_meta::metadata(client, payload),
             abi::DRM_AMDGPU_GEM_OP => gem_meta::op(client, payload),
+            abi::DRM_AMDGPU_FENCE_TO_HANDLE => syncobj::fence_to_handle(self, client, payload),
             _ => {
                 log::warn!(
                     "amdgpud: client {}: amdgpu ioctl {nr:#x} not supported yet",

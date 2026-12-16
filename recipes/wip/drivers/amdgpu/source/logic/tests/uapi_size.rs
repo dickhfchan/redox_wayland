@@ -15,6 +15,7 @@ fn fixed_sizes_are_linux_6_12s() {
     assert_eq!(kernel_size(abi::DRM_AMDGPU_GEM_WAIT_IDLE), Some(16));
     assert_eq!(kernel_size(abi::DRM_AMDGPU_GEM_VA), Some(40));
     assert_eq!(kernel_size(abi::DRM_AMDGPU_WAIT_CS), Some(32));
+    assert_eq!(kernel_size(abi::DRM_AMDGPU_FENCE_TO_HANDLE), Some(32));
     // Carried with what they point at: decoded as they come.
     assert_eq!(kernel_size(abi::DRM_AMDGPU_INFO), None);
     assert_eq!(kernel_size(abi::DRM_AMDGPU_CS), None);

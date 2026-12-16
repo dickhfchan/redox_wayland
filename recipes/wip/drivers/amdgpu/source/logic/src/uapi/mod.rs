@@ -17,6 +17,7 @@ mod answer;
 pub mod cs;
 pub mod ctx;
 pub mod defer;
+pub mod fence_handle;
 mod dev_info;
 mod facts;
 pub mod gem;

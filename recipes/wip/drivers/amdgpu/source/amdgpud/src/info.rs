@@ -81,6 +81,9 @@ pub struct Device {
     pub(crate) progress: (u32, u64),
     /// The fence whose hang was last logged (once each).
     pub(crate) hang_logged: Option<u32>,
+    /// The last gfx fence emitted, in 64 bits (syncobj fences, M5c2b2):
+    /// the ring's `last_seq` without its wraps.
+    pub(crate) emitted64: u64,
 }
 
 impl fmt::Debug for Device {
@@ -117,6 +120,7 @@ impl Device {
             Ok(f) => (f, Ok(())),
             Err(e) => (placeholder_facts(chip), Err(e)),
         };
+        let emitted64 = u64::from(m4c.last_seq());
         let dev = Self {
             mmio,
             gpu: Some(Gpu { m2, m3, m4, m4c }),
@@ -128,6 +132,7 @@ impl Device {
             wake_at: None,
             progress: (0, 0),
             hang_logged: None,
+            emitted64,
         };
         (dev, result)
     }

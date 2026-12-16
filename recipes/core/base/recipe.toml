@@ -25,6 +25,11 @@ patches = [
     # driver-graphics: drivers may answer calls later (a call returning EWOULDBLOCK is parked
     # and run again on poll_pending); scheme-utils' ReadinessBased says how many it read
     "redox-graphics-deferred.patch",
+    # driver-graphics: DRM syncobjs (binary) and their sharing, for drivers that opt in
+    # (syncobjs()): CREATE/DESTROY/WAIT/RESET/SIGNAL, HANDLE_TO_FD/FD_TO_HANDLE as syncobj
+    # fds and sync_files (poll-ready on the fence), dmabuf poll on the BO's last fence;
+    # DRM_CAP_SYNCOBJ only for those drivers. Others are unchanged.
+    "redox-graphics-syncobj.patch",
 ]
 
 [build]

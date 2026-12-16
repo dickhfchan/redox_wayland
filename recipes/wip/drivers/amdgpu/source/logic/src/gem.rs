@@ -301,3 +301,14 @@ pub fn validate_create(args: &GemCreateIn, limits: &GemLimits) -> Result<GemCrea
         flags,
     })
 }
+
+/// The largest VRAM BO whose contents amdgpud logs a digest of when it is
+/// released (M5b1's check that a client's BAR0 mapping reaches VRAM; the
+/// test BOs are 64 KiB). A digest reads every dword through BAR0, which is
+/// uncached: about 250 ms for Mesa's 4 MiB BOs, paid at each release.
+pub const RELEASE_DIGEST_MAX: usize = 64 << 10;
+
+/// Whether to log a released VRAM BO's digest.
+pub fn wants_release_digest(bytes: usize) -> bool {
+    bytes <= RELEASE_DIGEST_MAX
+}

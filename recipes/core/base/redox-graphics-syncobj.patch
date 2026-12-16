@@ -1,0 +1,1062 @@
+diff --git a/drivers/graphics/driver-graphics/src/lib.rs b/drivers/graphics/driver-graphics/src/lib.rs
+--- a/drivers/graphics/driver-graphics/src/lib.rs
++++ b/drivers/graphics/driver-graphics/src/lib.rs
+@@ -34,6 +34,10 @@
+ mod ioctl;
+ mod mappings;
+ pub mod kms;
++mod sync_file;
++mod syncobj;
++
++pub use syncobj::Fence as SyncFence;
+ 
+ #[derive(Debug, Copy, Clone)]
+ pub struct Damage {
+@@ -181,6 +185,36 @@
+     fn deferred_waits(&self) -> bool {
+         false
+     }
++
++    /// Binary syncobjs (DRM_CAP_SYNCOBJ): CREATE, DESTROY, RESET, SIGNAL,
++    /// WAIT, their fds and sync_files. The driver puts its fences in them
++    /// through [`DriverClient`] and answers [`Self::fence_signaled`]. Their
++    /// waits are parked, so this needs [`Self::deferred_waits`] too.
++    fn syncobjs(&self) -> bool {
++        false
++    }
++
++    /// Whether driver fence `fence` (a value the driver put in a syncobj
++    /// or returned from [`Self::buffer_fence`]) has signaled.
++    fn fence_signaled(&mut self, _fence: u64) -> bool {
++        true
++    }
++
++    /// A parked syncobj wait times out at `at_ns` (CLOCK_MONOTONIC): run
++    /// [`GraphicsScheme::poll_pending`] by then.
++    fn wake_at(&mut self, _at_ns: u64) {}
++
++    /// The fence a poll of the buffer's dmabuf waits for (its implicit
++    /// fence: the last GPU job that used it); `None`: ready now.
++    fn buffer_fence(&mut self, _buffer: &Self::Buffer) -> Option<SyncFence> {
++        None
++    }
++
++    /// PRIME import of a buffer the client already holds answers the
++    /// handle it has, as Linux does; otherwise each import makes a handle.
++    fn prime_import_reuses_handle(&self) -> bool {
++        false
++    }
+ }
+ 
+ /// A client's view of its DRM handle, for `GraphicsAdapter::driver_ioctl`.
+@@ -188,6 +222,7 @@
+     pub id: u64,
+     next_buffer_id: &'a mut u32,
+     buffers: &'a mut HashMap<u32, Arc<T::Buffer>>,
++    syncobjs: &'a mut syncobj::Syncobjs,
+ }
+ 
+ impl<'a, T: GraphicsAdapter> DriverClient<'a, T> {
+@@ -206,6 +241,29 @@
+         self.buffers.get(&handle)
+     }
+ 
++    /// The fence of syncobj `handle`: `None` if there is no such syncobj,
++    /// `Some(None)` if it has no fence.
++    pub fn syncobj_fence(&self, handle: u32) -> Option<Option<SyncFence>> {
++        self.syncobjs.get(handle).map(|o| *syncobj::lock(o))
++    }
++
++    /// Put `fence` in syncobj `handle` (replacing its fence); whether the
++    /// syncobj exists.
++    pub fn set_syncobj_fence(&self, handle: u32, fence: SyncFence) -> bool {
++        match self.syncobjs.get(handle) {
++            Some(o) => {
++                *syncobj::lock(o) = Some(fence);
++                true
++            }
++            None => false,
++        }
++    }
++
++    /// A new syncobj of this client holding `fence`; its handle.
++    pub fn add_syncobj(&mut self, fence: Option<SyncFence>) -> u32 {
++        self.syncobjs.create(fence)
++    }
++
+     /// The fake mmap offset for a GEM handle, as returned by MODE_MAP_DUMB.
+     pub fn map_offset(&self, handle: u32) -> syscall::Result<u64> {
+         let buffer = self.buffers.get(&handle).ok_or(Error::new(syscall::ENOENT))?;
+@@ -402,20 +460,31 @@
+     }
+ 
+     fn post_events(&mut self) {
+-        for (&id, handle) in self.inner.handles_mut_and_scheme_data().0 {
+-            match handle {
+-                GraphicsResource::DrmHandle(handle) => {
+-                    if handle.should_post_event() {
+-                        self.handler
+-                            .socket()
+-                            .write_response(
+-                                Response::post_fevent(id, EventFlags::EVENT_READ.bits()),
+-                                SignalBehavior::Restart,
+-                            )
+-                            .unwrap();
++        let (handles, data) = self.inner.handles_mut_and_scheme_data();
++        for (&id, handle) in handles {
++            let flags = match handle {
++                GraphicsResource::DrmHandle(handle) if handle.should_post_event() => {
++                    EventFlags::EVENT_READ
++                }
++                // Polls waiting for a fence that has signaled since.
++                GraphicsResource::SyncFile(f) => {
++                    if f.take_event(&mut data.adapter) {
++                        EventFlags::EVENT_READ
++                    } else {
++                        EventFlags::empty()
+                     }
+                 }
+-                _ => {}
++                GraphicsResource::DrmBuffer(b) => b.take_events(&mut data.adapter),
++                _ => EventFlags::empty(),
++            };
++            if !flags.is_empty() {
++                self.handler
++                    .socket()
++                    .write_response(
++                        Response::post_fevent(id, flags.bits()),
++                        SignalBehavior::Restart,
++                    )
++                    .unwrap();
+             }
+         }
+     }
+@@ -430,6 +499,8 @@
+         Control(Control<T>),
+         DrmHandle(DrmHandle<T>),
+         DrmBuffer(DrmBuffer<T>),
++        SyncobjFile(sync_file::SyncobjFile<T>),
++        SyncFile(sync_file::SyncFile<T>),
+     }
+ }
+ 
+diff --git a/drivers/graphics/driver-graphics/src/buffer.rs b/drivers/graphics/driver-graphics/src/buffer.rs
+--- a/drivers/graphics/driver-graphics/src/buffer.rs
++++ b/drivers/graphics/driver-graphics/src/buffer.rs
+@@ -4,12 +4,41 @@
+ use scheme_utils::ResourceSync;
+ use syscall::{EINVAL, Error, EventFlags, Result};
+ 
++use crate::syncobj::fence_done;
+ use crate::{Buffer, GraphicsAdapter, GraphicsResource, GraphicsSchemeData};
+ 
+ #[derive(Debug)]
+ pub(crate) struct DrmBuffer<T: GraphicsAdapter> {
+     pub buffer: Arc<T::Buffer>,
+     pub writable: bool,
++    /// Events a poll waits for until the buffer's fence signals.
++    pub waiting: EventFlags,
++}
++
++impl<T: GraphicsAdapter> DrmBuffer<T> {
++    pub(crate) fn new(buffer: Arc<T::Buffer>, writable: bool) -> Self {
++        Self {
++            buffer,
++            writable,
++            waiting: EventFlags::empty(),
++        }
++    }
++
++    /// Whether the buffer's implicit fence (`GraphicsAdapter::buffer_fence`)
++    /// has signaled; no fence counts as signaled.
++    fn idle(&self, adapter: &mut T) -> bool {
++        adapter
++            .buffer_fence(&self.buffer)
++            .is_none_or(|f| fence_done(f, |v| adapter.fence_signaled(v)))
++    }
++
++    /// The events a waiting poll is now due (it is then not waiting).
++    pub(crate) fn take_events(&mut self, adapter: &mut T) -> EventFlags {
++        if self.waiting.is_empty() || !self.idle(adapter) {
++            return EventFlags::empty();
++        }
++        std::mem::replace(&mut self.waiting, EventFlags::empty())
++    }
+ }
+ 
+ impl<T: GraphicsAdapter> ResourceSync for DrmBuffer<T> {
+@@ -17,14 +46,22 @@
+     type ResourceEnum = GraphicsResource<T>;
+ 
+     /// Polling a dmabuf waits for its implicit fences, as compositors do before
+-    /// using a client buffer. There are none to wait for (virgl runs commands
+-    /// in order on the host), so the buffer is always ready.
++    /// using a client buffer: the adapter's `buffer_fence` (the last job that
++    /// used it), for reads and writes alike. Adapters without one (virgl runs
++    /// commands in order on the host) have the buffer always ready.
+     fn fevent(
+         &mut self,
+-        _scheme_data: &mut Self::SchemeData,
++        scheme_data: &mut Self::SchemeData,
+         flags: EventFlags,
+     ) -> Result<EventFlags> {
+-        Ok(flags & (EventFlags::EVENT_READ | EventFlags::EVENT_WRITE))
++        let flags = flags & (EventFlags::EVENT_READ | EventFlags::EVENT_WRITE);
++        if self.idle(&mut scheme_data.adapter) {
++            self.waiting = EventFlags::empty();
++            return Ok(flags);
++        }
++        // Posted by `GraphicsScheme::post_events` once the fence signals.
++        self.waiting = flags;
++        Ok(EventFlags::empty())
+     }
+ 
+     fn fsize(&mut self, _scheme_data: &mut Self::SchemeData) -> Result<u64> {
+diff --git a/drivers/graphics/driver-graphics/src/handle.rs b/drivers/graphics/driver-graphics/src/handle.rs
+--- a/drivers/graphics/driver-graphics/src/handle.rs
++++ b/drivers/graphics/driver-graphics/src/handle.rs
+@@ -35,6 +35,8 @@
+     pub(crate) fbs: BTreeMap<KmsObjectId, KmsRcObjectRef<KmsFramebuffer<T>>>,
+     pub(crate) next_buffer_id: u32,
+     pub(crate) buffers: HashMap<u32, Arc<T::Buffer>>,
++    /// Syncobj handles (adapters with `syncobjs()`).
++    pub(crate) syncobjs: crate::syncobj::Syncobjs,
+     /// Buffers mapped into the client, kept until unmapped.
+     mappings: crate::mappings::Mappings<Arc<T::Buffer>>,
+     events: VecDeque<Box<[u8]>>,
+@@ -56,6 +58,7 @@
+             fbs: BTreeMap::new(),
+             next_buffer_id: 0,
+             buffers: HashMap::new(),
++            syncobjs: Default::default(),
+             mappings: Default::default(),
+             events: VecDeque::new(),
+             requested_events: EventFlags::empty(),
+@@ -246,7 +249,7 @@
+ 
+     fn dup(
+         &mut self,
+-        _scheme_data: &mut Self::SchemeData,
++        scheme_data: &mut Self::SchemeData,
+         buf: &[u8],
+         _ctx: &CallerCtx,
+     ) -> Result<scheme_utils::ResourceOpenResult<Self::ResourceEnum>> {
+@@ -256,7 +259,24 @@
+         }
+         let cmd = u64::from_ne_bytes(buf[0..8].try_into().unwrap());
+         let handle = u32::from_ne_bytes(buf[8..12].try_into().unwrap());
+-        let writable = u32::from_ne_bytes(buf[12..16].try_into().unwrap()) != 0;
++        let arg = u32::from_ne_bytes(buf[12..16].try_into().unwrap());
++        let writable = arg != 0;
++        if cmd == ioctl::syncobj::HANDLE_TO_FD {
++            // `arg` is the flags here.
++            use crate::sync_file::{SyncFile, SyncobjFile};
++            use ioctl::syncobj::{Export, export};
++            let data = match export(&scheme_data.adapter, self, handle, arg)? {
++                Export::Syncobj(syncobj) => GraphicsResource::SyncobjFile(SyncobjFile {
++                    syncobj,
++                    _adapter: std::marker::PhantomData,
++                }),
++                Export::SyncFile(fence) => GraphicsResource::SyncFile(SyncFile::new(fence)),
++            };
++            return Ok(scheme_utils::ResourceOpenResult::ThisScheme {
++                data,
++                flags: syscall::schemev2::NewFdFlags::empty(),
++            });
++        }
+         if cmd != ipc::PRIME_HANDLE_TO_FD {
+             return Err(Error::new(EINVAL));
+         }
+@@ -267,7 +287,7 @@
+             .ok_or(Error::new(ENOENT))?;
+ 
+         Ok(scheme_utils::ResourceOpenResult::ThisScheme {
+-            data: GraphicsResource::DrmBuffer(DrmBuffer { buffer, writable }),
++            data: GraphicsResource::DrmBuffer(DrmBuffer::new(buffer, writable)),
+             flags: syscall::schemev2::NewFdFlags::empty(),
+         })
+     }
+diff --git a/drivers/graphics/driver-graphics/src/ioctl/mod.rs b/drivers/graphics/driver-graphics/src/ioctl/mod.rs
+--- a/drivers/graphics/driver-graphics/src/ioctl/mod.rs
++++ b/drivers/graphics/driver-graphics/src/ioctl/mod.rs
+@@ -15,6 +15,7 @@
+ mod framebuffer;
+ mod plane;
+ mod property;
++pub(crate) mod syncobj;
+ 
+ /// A GEM handle was closed: tell the driver once no other handle of the
+ /// client names the buffer (PRIME import and GETFB hand out new handles
+@@ -35,6 +36,9 @@
+     cmd: u64,
+     payload: &mut [u8],
+ ) -> syscall::Result<usize> {
++    if let Some(res) = syncobj::call(adapter, handle, cmd, payload) {
++        return res;
++    }
+     match cmd {
+         ipc::VERSION => ipc::DrmVersion::with(payload, |data| driver_info::version(adapter, data)),
+         ipc::GET_UNIQUE => {
+@@ -220,6 +224,7 @@
+                 id: handle.id,
+                 next_buffer_id: &mut handle.next_buffer_id,
+                 buffers: &mut handle.buffers,
++                syncobjs: &mut handle.syncobjs,
+             };
+             adapter.driver_ioctl(client, cmd, payload)
+         }
+@@ -237,7 +242,7 @@
+     handle: &mut DrmHandle<T>,
+     cmd: u64,
+     handles: &mut [GraphicsResource<T>],
+-    _payload: &mut [u8],
++    payload: &mut [u8],
+ ) -> syscall::Result<usize> {
+     match cmd {
+         ipc::PRIME_FD_TO_HANDLE => {
+@@ -245,13 +250,55 @@
+                 [GraphicsResource::DrmBuffer(drm_buffer)] => drm_buffer.buffer.clone(),
+                 _ => return Err(Error::new(EINVAL)),
+             };
++            // drm_gem_prime_fd_to_handle: a buffer the client already has
++            // keeps its handle (libdrm_amdgpu relies on it), for adapters
++            // that ask; the others get a new handle each time, as before.
++            if adapter.prime_import_reuses_handle() {
++                if let Some((&id, _)) = handle
++                    .buffers
++                    .iter()
++                    .find(|(_, b)| Arc::ptr_eq(b, &buffer))
++                {
++                    return Ok(id as usize);
++                }
++            }
+             adapter.buffer_imported(handle.id, &buffer);
+-            // FIXME reuse existing id if the client already has a reference to this buffer
+             handle.next_buffer_id += 1;
+             handle.buffers.insert(handle.next_buffer_id, buffer);
+             Ok(handle.next_buffer_id as usize)
+         }
+ 
++        syncobj::FD_TO_HANDLE => import_syncobj(adapter, handle, handles, payload),
++
+         _ => return Err(Error::new(EINVAL)),
+     }
+ }
++
++/// SYNCOBJ_FD_TO_HANDLE: the payload is `flags` and `handle` (u32 each).
++/// A syncobj fd gets a new handle sharing its syncobj; with
++/// IMPORT_SYNC_FILE, a sync_file's fence replaces the fence of syncobj
++/// `handle` (`drm_syncobj_import_sync_file_fence`) and the answer is 0.
++fn import_syncobj<T: GraphicsAdapter>(
++    adapter: &mut T,
++    handle: &mut DrmHandle<T>,
++    handles: &mut [GraphicsResource<T>],
++    payload: &[u8],
++) -> syscall::Result<usize> {
++    if !adapter.syncobjs() || payload.len() != 8 {
++        return Err(Error::new(EINVAL));
++    }
++    let flags = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
++    let target = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
++    let sync_file = crate::syncobj::check_fd_flags(flags).map_err(Error::new)?;
++    match (sync_file, handles) {
++        (false, [GraphicsResource::SyncobjFile(f)]) => {
++            Ok(handle.syncobjs.insert(f.syncobj.clone()) as usize)
++        }
++        (true, [GraphicsResource::SyncFile(f)]) => {
++            let obj = handle.syncobjs.get(target).ok_or(Error::new(ENOENT))?;
++            *crate::syncobj::lock(obj) = Some(f.fence);
++            Ok(0)
++        }
++        _ => Err(Error::new(EINVAL)),
++    }
++}
+diff --git a/drivers/graphics/driver-graphics/src/ioctl/driver_info.rs b/drivers/graphics/driver-graphics/src/ioctl/driver_info.rs
+--- a/drivers/graphics/driver-graphics/src/ioctl/driver_info.rs
++++ b/drivers/graphics/driver-graphics/src/ioctl/driver_info.rs
+@@ -3,7 +3,7 @@
+ 
+ use drm_sys::{
+     DRM_CAP_CURSOR_HEIGHT, DRM_CAP_CURSOR_WIDTH, DRM_CAP_DUMB_BUFFER, DRM_CAP_DUMB_PREFER_SHADOW,
+-    DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PRIME, DRM_CAP_TIMESTAMP_MONOTONIC,
++    DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PRIME, DRM_CAP_SYNCOBJ, DRM_CAP_TIMESTAMP_MONOTONIC,
+     DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_PRIME_CAP_EXPORT,
+     DRM_PRIME_CAP_IMPORT,
+ };
+@@ -82,6 +82,8 @@
+         ),
+         DRM_CAP_PRIME => u64::from(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT),
+         DRM_CAP_TIMESTAMP_MONOTONIC => 1,
++        // Unknown (EINVAL) to adapters without syncobjs, as before.
++        DRM_CAP_SYNCOBJ if adapter.syncobjs() => 1,
+         DRM_CAP_CURSOR_WIDTH => {
+             if let Some((width, _height)) = adapter.cursor_size() {
+                 width
+diff --git a/drivers/graphics/driver-graphics/src/syncobj.rs b/drivers/graphics/driver-graphics/src/syncobj.rs
+new file mode 100644
+--- /dev/null
++++ b/drivers/graphics/driver-graphics/src/syncobj.rs
+@@ -0,0 +1,419 @@
++//! Binary DRM syncobjs (Linux `drm_syncobj.c`), for drivers that opt in
++//! with `GraphicsAdapter::syncobjs`.
++//!
++//! A syncobj holds nothing, an always-signaled stub (SIGNAL, CREATE with
++//! SIGNALED, an old job) or a driver fence: a `u64` only the driver reads
++//! (`GraphicsAdapter::fence_signaled`). Each DRM handle has its own table
++//! of syncobj handles; a syncobj fd (HANDLE_TO_FD) shares the syncobj
++//! itself, so it is reference counted. A sync_file holds a fence, not a
++//! syncobj.
++//!
++//! This module is pure: the wire decoders treat every byte as hostile, and
++//! the wait decision takes the clock and the fence check as arguments, so
++//! it is tested on the host (`rustc --edition 2024 --test src/syncobj.rs`).
++//! Wire formats are the Linux structs, little-endian; WAIT, RESET and
++//! SIGNAL carry their handles after the struct (relibc puts them there).
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex, MutexGuard};
++
++/// errno values (Linux and Redox share them).
++pub const EINVAL: i32 = 22;
++/// No such syncobj.
++pub const ENOENT: i32 = 2;
++/// The deadline passed.
++pub const ETIME: i32 = 62;
++
++/// DRM_SYNCOBJ_CREATE_SIGNALED.
++pub const CREATE_SIGNALED: u32 = 1 << 0;
++/// DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL.
++pub const WAIT_ALL: u32 = 1 << 0;
++/// DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT.
++pub const WAIT_FOR_SUBMIT: u32 = 1 << 1;
++/// DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE (a hint: ignored).
++pub const WAIT_DEADLINE: u32 = 1 << 3;
++/// DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, and FD_TO_HANDLE's
++/// IMPORT_SYNC_FILE (the same bit).
++pub const SYNC_FILE: u32 = 1 << 0;
++/// The TIMELINE flag of HANDLE_TO_FD / FD_TO_HANDLE (refused: binary only).
++#[cfg(test)]
++pub const TIMELINE: u32 = 1 << 1;
++
++/// `sizeof(struct drm_syncobj_wait)`.
++pub const WAIT_BYTES: usize = 40;
++/// `sizeof(struct drm_syncobj_array)`.
++pub const ARRAY_BYTES: usize = 16;
++/// `sizeof(struct drm_syncobj_create)` and of `drm_syncobj_destroy`.
++pub const CREATE_BYTES: usize = 8;
++
++/// What a syncobj or sync_file waits for.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Fence {
++    /// Already signaled (Linux's `dma_fence_get_stub`).
++    Signaled,
++    /// A driver fence.
++    Driver(u64),
++}
++
++/// A syncobj: shared by every handle and fd that names it.
++pub type Syncobj = Arc<Mutex<Option<Fence>>>;
++
++/// Lock a syncobj (a poisoned lock still holds a valid `Option<Fence>`).
++pub fn lock(obj: &Syncobj) -> MutexGuard<'_, Option<Fence>> {
++    obj.lock().unwrap_or_else(|p| p.into_inner())
++}
++
++/// One DRM handle's syncobj handles (1-based, as Linux's idr).
++#[derive(Debug, Default)]
++pub struct Syncobjs {
++    last: u32,
++    by_handle: HashMap<u32, Syncobj>,
++}
++
++impl Syncobjs {
++    /// A new syncobj holding `fence`.
++    pub fn create(&mut self, fence: Option<Fence>) -> u32 {
++        self.insert(Arc::new(Mutex::new(fence)))
++    }
++
++    /// A new handle for `obj` (imported from a syncobj fd).
++    pub fn insert(&mut self, obj: Syncobj) -> u32 {
++        loop {
++            self.last = self.last.wrapping_add(1);
++            if self.last != 0 && !self.by_handle.contains_key(&self.last) {
++                break;
++            }
++        }
++        self.by_handle.insert(self.last, obj);
++        self.last
++    }
++
++    /// Drop a handle; whether it existed.
++    pub fn destroy(&mut self, handle: u32) -> bool {
++        self.by_handle.remove(&handle).is_some()
++    }
++
++    /// The syncobj behind `handle`.
++    pub fn get(&self, handle: u32) -> Option<&Syncobj> {
++        self.by_handle.get(&handle)
++    }
++
++    /// The syncobjs behind `handles`, or ENOENT if any is unknown
++    /// (`drm_syncobj_array_find`).
++    pub fn find_all(&self, handles: &[u32]) -> Result<Vec<Syncobj>, i32> {
++        handles
++            .iter()
++            .map(|h| self.get(*h).cloned().ok_or(ENOENT))
++            .collect()
++    }
++
++    /// Handles in the table.
++    #[cfg(test)]
++    pub fn len(&self) -> usize {
++        self.by_handle.len()
++    }
++}
++
++fn u32_at(b: &[u8], off: usize) -> Result<u32, i32> {
++    let s = b.get(off..off + 4).ok_or(EINVAL)?;
++    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
++}
++
++fn u64_at(b: &[u8], off: usize) -> Result<u64, i32> {
++    Ok(u64::from(u32_at(b, off)?) | (u64::from(u32_at(b, off + 4)?) << 32))
++}
++
++/// `count` handles at `off`, which must be all that is left of `b`.
++fn handles_at(b: &[u8], off: usize, count: u32) -> Result<Vec<u32>, i32> {
++    let rest = b.get(off..).ok_or(EINVAL)?;
++    if Some(rest.len()) != (count as usize).checked_mul(4) {
++        return Err(EINVAL);
++    }
++    rest.chunks_exact(4).map(|c| u32_at(c, 0)).collect()
++}
++
++/// `struct drm_syncobj_create`: the flags, checked.
++pub fn decode_create(p: &[u8]) -> Result<u32, i32> {
++    if p.len() != CREATE_BYTES {
++        return Err(EINVAL);
++    }
++    let flags = u32_at(p, 4)?;
++    if flags & !CREATE_SIGNALED != 0 {
++        return Err(EINVAL);
++    }
++    Ok(flags)
++}
++
++/// `struct drm_syncobj_destroy`: the handle (pad must be 0).
++pub fn decode_destroy(p: &[u8]) -> Result<u32, i32> {
++    if p.len() != CREATE_BYTES || u32_at(p, 4)? != 0 {
++        return Err(EINVAL);
++    }
++    u32_at(p, 0)
++}
++
++/// `struct drm_syncobj_array` and its handles (RESET, SIGNAL): pad 0 and
++/// at least one handle, as `drm_syncobj_reset_ioctl` checks.
++pub fn decode_array(p: &[u8]) -> Result<Vec<u32>, i32> {
++    if p.len() < ARRAY_BYTES {
++        return Err(EINVAL);
++    }
++    let count = u32_at(p, 8)?;
++    if u32_at(p, 12)? != 0 || count == 0 {
++        return Err(EINVAL);
++    }
++    handles_at(p, ARRAY_BYTES, count)
++}
++
++/// A decoded SYNCOBJ_WAIT.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct WaitIn {
++    /// The syncobjs.
++    pub handles: Vec<u32>,
++    /// Absolute CLOCK_MONOTONIC deadline, ns.
++    pub timeout_ns: i64,
++    /// WAIT_ALL, WAIT_FOR_SUBMIT, WAIT_DEADLINE.
++    pub flags: u32,
++}
++
++/// `struct drm_syncobj_wait` and its handles: the flags
++/// `drm_syncobj_wait_ioctl` allows (WAIT_AVAILABLE is timeline-only), pad
++/// 0, at least one handle.
++pub fn decode_wait(p: &[u8]) -> Result<WaitIn, i32> {
++    if p.len() < WAIT_BYTES {
++        return Err(EINVAL);
++    }
++    let count = u32_at(p, 16)?;
++    let flags = u32_at(p, 20)?;
++    if flags & !(WAIT_ALL | WAIT_FOR_SUBMIT | WAIT_DEADLINE) != 0
++        || u32_at(p, 28)? != 0
++        || count == 0
++    {
++        return Err(EINVAL);
++    }
++    Ok(WaitIn {
++        handles: handles_at(p, WAIT_BYTES, count)?,
++        timeout_ns: u64_at(p, 8)? as i64,
++        flags,
++    })
++}
++
++/// Write `first_signaled` into a WAIT payload.
++pub fn encode_wait_out(p: &mut [u8], first: u32) -> Result<(), i32> {
++    p.get_mut(24..28)
++        .ok_or(EINVAL)?
++        .copy_from_slice(&first.to_le_bytes());
++    Ok(())
++}
++
++/// A HANDLE_TO_FD or FD_TO_HANDLE request: flags, then the handle.
++pub fn check_fd_flags(flags: u32) -> Result<bool, i32> {
++    if flags & !SYNC_FILE != 0 {
++        // TIMELINE, or flags Linux does not define.
++        return Err(EINVAL);
++    }
++    Ok(flags & SYNC_FILE != 0)
++}
++
++/// What a wait does when it runs.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum WaitStep {
++    /// Done: answer with this `first_signaled`.
++    Done(u32),
++    /// Refused with this errno (no fence and no WAIT_FOR_SUBMIT, or the
++    /// deadline passed: ETIME).
++    Fail(i32),
++    /// Run again later, by this time (ns) at the latest if any.
++    Park(Option<u64>),
++}
++
++/// One run of `drm_syncobj_array_wait_timeout` over the syncobjs' current
++/// fences, at `now` (ns), with `signaled` telling driver fences apart.
++/// A fence installed or replaced while the wait is parked counts at the
++/// next run (Linux captures it when it is installed; the same for one
++/// in-order ring).
++pub fn wait_step(
++    fences: &[Option<Fence>],
++    mut signaled: impl FnMut(u64) -> bool,
++    flags: u32,
++    now: u64,
++    timeout_ns: i64,
++) -> WaitStep {
++    if flags & WAIT_FOR_SUBMIT == 0 && fences.iter().any(Option::is_none) {
++        return WaitStep::Fail(EINVAL);
++    }
++    let done: Vec<bool> = fences
++        .iter()
++        .map(|f| match f {
++            None => false,
++            Some(Fence::Signaled) => true,
++            Some(Fence::Driver(v)) => signaled(*v),
++        })
++        .collect();
++    let finished = if flags & WAIT_ALL != 0 {
++        done.iter().all(|&d| d)
++    } else {
++        done.iter().any(|&d| d)
++    };
++    if finished {
++        let first = done.iter().position(|&d| d).unwrap_or(0);
++        return WaitStep::Done(first as u32);
++    }
++    // drm_timeout_abs_to_jiffies: a deadline not after now is a poll.
++    if timeout_ns <= 0 || timeout_ns as u64 <= now {
++        return WaitStep::Fail(ETIME);
++    }
++    // INT64_MAX is Mesa's "forever": no timer for it.
++    WaitStep::Park((timeout_ns != i64::MAX).then_some(timeout_ns as u64))
++}
++
++/// Whether `fence` has signaled.
++pub fn fence_done(fence: Fence, signaled: impl FnOnce(u64) -> bool) -> bool {
++    match fence {
++        Fence::Signaled => true,
++        Fence::Driver(v) => signaled(v),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn le(words: &[u32]) -> Vec<u8> {
++        words.iter().flat_map(|w| w.to_le_bytes()).collect()
++    }
++
++    fn wait(handles: &[u32], timeout: i64, flags: u32) -> Vec<u8> {
++        let mut p = le(&[0xAAAA, 0]); // the handles pointer: ignored
++        p.extend(timeout.to_le_bytes());
++        p.extend(le(&[handles.len() as u32, flags, 0, 0, 0, 0]));
++        p.extend(le(handles));
++        p
++    }
++
++    #[test]
++    fn handles_are_one_based_and_never_reused_while_live() {
++        let mut t = Syncobjs::default();
++        let a = t.create(None);
++        let b = t.create(Some(Fence::Signaled));
++        assert_eq!((a, b), (1, 2));
++        assert!(t.destroy(a));
++        assert!(!t.destroy(a));
++        assert_eq!(t.create(None), 3);
++        // Wrapping skips 0 and live handles.
++        t.last = u32::MAX;
++        assert_eq!(t.create(None), 1);
++        t.last = 1;
++        assert_eq!(t.create(None), 4);
++        assert_eq!(t.len(), 4);
++    }
++
++    #[test]
++    fn an_imported_syncobj_is_shared() {
++        let mut t = Syncobjs::default();
++        let h = t.create(None);
++        let obj = t.get(h).unwrap().clone();
++        let mut other = Syncobjs::default();
++        let h2 = other.insert(obj);
++        *lock(other.get(h2).unwrap()) = Some(Fence::Driver(9));
++        assert_eq!(*lock(t.get(h).unwrap()), Some(Fence::Driver(9)));
++        assert_eq!(t.find_all(&[h, 7]).unwrap_err(), ENOENT);
++    }
++
++    #[test]
++    fn create_and_destroy_are_checked() {
++        assert_eq!(decode_create(&le(&[0, 1])), Ok(1));
++        assert_eq!(decode_create(&le(&[0, 2])), Err(EINVAL));
++        assert_eq!(decode_create(&le(&[0])), Err(EINVAL));
++        assert_eq!(decode_destroy(&le(&[5, 0])), Ok(5));
++        assert_eq!(decode_destroy(&le(&[5, 1])), Err(EINVAL));
++    }
++
++    #[test]
++    fn arrays_carry_their_handles() {
++        let mut p = le(&[0, 0, 2, 0]);
++        p.extend(le(&[4, 5]));
++        assert_eq!(decode_array(&p), Ok(vec![4, 5]));
++        // No handles, pad set, handles missing or extra.
++        assert_eq!(decode_array(&le(&[0, 0, 0, 0])), Err(EINVAL));
++        assert_eq!(decode_array(&le(&[0, 0, 1, 1, 4])), Err(EINVAL));
++        assert_eq!(decode_array(&le(&[0, 0, 2, 0, 4])), Err(EINVAL));
++        assert_eq!(decode_array(&le(&[0, 0, 1, 0, 4, 5])), Err(EINVAL));
++        // A count whose bytes overflow.
++        assert_eq!(decode_array(&le(&[0, 0, u32::MAX, 0])), Err(EINVAL));
++    }
++
++    #[test]
++    fn wait_requests_are_checked() {
++        let w = decode_wait(&wait(&[3, 4], 77, WAIT_ALL)).unwrap();
++        assert_eq!(
++            w,
++            WaitIn {
++                handles: vec![3, 4],
++                timeout_ns: 77,
++                flags: WAIT_ALL
++            }
++        );
++        // WAIT_AVAILABLE (4) is for timelines; unknown flags; no handles.
++        assert_eq!(decode_wait(&wait(&[3], 0, 4)), Err(EINVAL));
++        assert_eq!(decode_wait(&wait(&[3], 0, 1 << 7)), Err(EINVAL));
++        assert_eq!(decode_wait(&wait(&[], 0, 0)), Err(EINVAL));
++        assert!(decode_wait(&wait(&[3], 0, WAIT_DEADLINE)).is_ok());
++        let mut p = wait(&[3], 0, 0);
++        encode_wait_out(&mut p, 1).unwrap();
++        assert_eq!(&p[24..28], &1u32.to_le_bytes());
++    }
++
++    #[test]
++    fn fd_flags() {
++        assert_eq!(check_fd_flags(0), Ok(false));
++        assert_eq!(check_fd_flags(SYNC_FILE), Ok(true));
++        assert_eq!(check_fd_flags(TIMELINE), Err(EINVAL));
++    }
++
++    const NOW: u64 = 1_000;
++
++    #[test]
++    fn a_wait_without_fences_needs_wait_for_submit() {
++        let f = [Some(Fence::Signaled), None];
++        assert_eq!(wait_step(&f, |_| true, 0, NOW, 2_000), WaitStep::Fail(EINVAL));
++        // With it, any signaled one is enough (no WAIT_ALL).
++        assert_eq!(wait_step(&f, |_| true, WAIT_FOR_SUBMIT, NOW, 2_000), WaitStep::Done(0));
++        // WAIT_ALL waits for the submit.
++        assert_eq!(
++            wait_step(&f, |_| true, WAIT_FOR_SUBMIT | WAIT_ALL, NOW, 2_000),
++            WaitStep::Park(Some(2_000))
++        );
++    }
++
++    #[test]
++    fn any_or_all() {
++        let f = [Some(Fence::Driver(5)), Some(Fence::Driver(9))];
++        let upto7 = |v: u64| v <= 7;
++        assert_eq!(wait_step(&f, upto7, 0, NOW, 2_000), WaitStep::Done(0));
++        assert_eq!(wait_step(&f, upto7, WAIT_ALL, NOW, 2_000), WaitStep::Park(Some(2_000)));
++        let f = [Some(Fence::Driver(9)), Some(Fence::Driver(5))];
++        assert_eq!(wait_step(&f, upto7, 0, NOW, 2_000), WaitStep::Done(1));
++        assert_eq!(wait_step(&f, |_| true, WAIT_ALL, NOW, 2_000), WaitStep::Done(0));
++    }
++
++    #[test]
++    fn deadlines() {
++        let f = [Some(Fence::Driver(5))];
++        let never = |_| false;
++        // Past, now, zero or negative: a poll that times out.
++        for t in [0, -1, NOW as i64, 500] {
++            assert_eq!(wait_step(&f, never, 0, NOW, t), WaitStep::Fail(ETIME), "{t}");
++        }
++        // Mesa's forever: parked with no timer.
++        assert_eq!(wait_step(&f, never, 0, NOW, i64::MAX), WaitStep::Park(None));
++        // A signaled fence answers even past the deadline.
++        assert_eq!(wait_step(&f, |_| true, 0, NOW, 0), WaitStep::Done(0));
++    }
++
++    #[test]
++    fn fence_done_reads_driver_fences() {
++        assert!(fence_done(Fence::Signaled, |_| false));
++        assert!(!fence_done(Fence::Driver(3), |v| v < 3));
++        assert!(fence_done(Fence::Driver(3), |v| v <= 3));
++    }
++}
+diff --git a/drivers/graphics/driver-graphics/src/sync_file.rs b/drivers/graphics/driver-graphics/src/sync_file.rs
+new file mode 100644
+--- /dev/null
++++ b/drivers/graphics/driver-graphics/src/sync_file.rs
+@@ -0,0 +1,76 @@
++//! The fds of syncobjs (`DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD`): a syncobj fd,
++//! which another DRM handle imports to share the syncobj, and a sync_file,
++//! which holds one fence and polls readable once it signals (Linux's
++//! `sync_file_poll`). Both are files of the graphics scheme, so they can
++//! be passed to other processes like any fd.
++use scheme_utils::ResourceSync;
++use syscall::{EventFlags, Result};
++
++use crate::syncobj::{Fence, Syncobj, fence_done};
++use crate::{GraphicsAdapter, GraphicsResource, GraphicsSchemeData};
++
++/// A syncobj fd: nothing but the syncobj it shares.
++#[derive(Debug)]
++pub(crate) struct SyncobjFile<T> {
++    pub syncobj: Syncobj,
++    pub _adapter: std::marker::PhantomData<T>,
++}
++
++impl<T: GraphicsAdapter> ResourceSync for SyncobjFile<T> {
++    type SchemeData = GraphicsSchemeData<T>;
++    type ResourceEnum = GraphicsResource<T>;
++}
++
++/// A sync_file: one fence, readable once it signaled.
++#[derive(Debug)]
++pub(crate) struct SyncFile<T> {
++    pub fence: Fence,
++    /// A poll is waiting for EVENT_READ and has not been told yet.
++    pub waiting: bool,
++    pub _adapter: std::marker::PhantomData<T>,
++}
++
++impl<T> SyncFile<T> {
++    pub(crate) fn new(fence: Fence) -> Self {
++        Self {
++            fence,
++            waiting: false,
++            _adapter: std::marker::PhantomData,
++        }
++    }
++}
++
++impl<T: GraphicsAdapter> SyncFile<T> {
++    /// Whether a waiting poll is now due its event (it is then not
++    /// waiting any more).
++    pub(crate) fn take_event(&mut self, adapter: &mut T) -> bool {
++        if self.waiting && fence_done(self.fence, |v| adapter.fence_signaled(v)) {
++            self.waiting = false;
++            return true;
++        }
++        false
++    }
++}
++
++impl<T: GraphicsAdapter> ResourceSync for SyncFile<T> {
++    type SchemeData = GraphicsSchemeData<T>;
++    type ResourceEnum = GraphicsResource<T>;
++
++    fn fevent(
++        &mut self,
++        scheme_data: &mut Self::SchemeData,
++        flags: EventFlags,
++    ) -> Result<EventFlags> {
++        if !flags.contains(EventFlags::EVENT_READ) {
++            self.waiting = false;
++            return Ok(EventFlags::empty());
++        }
++        if fence_done(self.fence, |v| scheme_data.adapter.fence_signaled(v)) {
++            self.waiting = false;
++            return Ok(EventFlags::EVENT_READ);
++        }
++        // Posted by `GraphicsScheme::post_events` once it signals.
++        self.waiting = true;
++        Ok(EventFlags::empty())
++    }
++}
+diff --git a/drivers/graphics/driver-graphics/src/ioctl/syncobj.rs b/drivers/graphics/driver-graphics/src/ioctl/syncobj.rs
+new file mode 100644
+--- /dev/null
++++ b/drivers/graphics/driver-graphics/src/ioctl/syncobj.rs
+@@ -0,0 +1,158 @@
++//! The binary syncobj ioctls (`drm_syncobj.c`), for adapters whose
++//! `syncobjs()` is true; others refuse them (EINVAL) as before. The fd
++//! ones are not here: HANDLE_TO_FD is a dup of the DRM handle and
++//! FD_TO_HANDLE a call with the fd attached (see `handle.rs`).
++//!
++//! WAIT is parked (EWOULDBLOCK) while it is not done, so the adapter must
++//! also defer waits (`deferred_waits`); a parked wait with a deadline asks
++//! the adapter to wake `poll_pending` by then (`wake_at`).
++use syscall::{EINVAL, EWOULDBLOCK, Error, Result};
++
++use crate::syncobj::{
++    self, CREATE_SIGNALED, Fence, WaitStep, decode_array, decode_create, decode_destroy,
++    decode_wait, encode_wait_out, lock, wait_step,
++};
++use crate::{DrmHandle, GraphicsAdapter};
++
++/// DRM_IOCTL_SYNCOBJ_CREATE's number.
++pub(crate) const CREATE: u64 = 0xBF;
++/// DRM_IOCTL_SYNCOBJ_DESTROY's number.
++pub(crate) const DESTROY: u64 = 0xC0;
++/// DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD's number (a dup's command).
++pub(crate) const HANDLE_TO_FD: u64 = 0xC1;
++/// DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE's number (a call with an fd).
++pub(crate) const FD_TO_HANDLE: u64 = 0xC2;
++/// DRM_IOCTL_SYNCOBJ_WAIT's number.
++pub(crate) const WAIT: u64 = 0xC3;
++/// DRM_IOCTL_SYNCOBJ_RESET's number.
++pub(crate) const RESET: u64 = 0xC4;
++/// DRM_IOCTL_SYNCOBJ_SIGNAL's number.
++pub(crate) const SIGNAL: u64 = 0xC5;
++
++fn err(errno: i32) -> Error {
++    Error::new(errno)
++}
++
++/// CLOCK_MONOTONIC in ns, the clock of the uapi's absolute timeouts.
++pub(crate) fn now_ns() -> u64 {
++    let mut ts = syscall::TimeSpec::default();
++    if syscall::clock_gettime(syscall::CLOCK_MONOTONIC, &mut ts).is_err() {
++        return 0;
++    }
++    (ts.tv_sec as u64)
++        .saturating_mul(1_000_000_000)
++        .saturating_add(ts.tv_nsec as u64)
++}
++
++/// A syncobj ioctl, or `None` if `cmd` is not one.
++pub(crate) fn call<T: GraphicsAdapter>(
++    adapter: &mut T,
++    handle: &mut DrmHandle<T>,
++    cmd: u64,
++    p: &mut [u8],
++) -> Option<Result<usize>> {
++    if !matches!(cmd, CREATE | DESTROY | WAIT | RESET | SIGNAL) {
++        return None;
++    }
++    if !adapter.syncobjs() {
++        return Some(Err(err(EINVAL)));
++    }
++    Some(match cmd {
++        CREATE => create(handle, p),
++        DESTROY => decode_destroy(p).map_err(err).and_then(|h| {
++            if handle.syncobjs.destroy(h) {
++                Ok(0)
++            } else {
++                Err(err(EINVAL))
++            }
++        }),
++        RESET => set_all(handle, p, None),
++        SIGNAL => set_all(handle, p, Some(Fence::Signaled)),
++        _ => wait(adapter, handle, p),
++    })
++}
++
++fn create<T: GraphicsAdapter>(handle: &mut DrmHandle<T>, p: &mut [u8]) -> Result<usize> {
++    let flags = decode_create(p).map_err(err)?;
++    let fence = (flags & CREATE_SIGNALED != 0).then_some(Fence::Signaled);
++    let h = handle.syncobjs.create(fence);
++    p[0..4].copy_from_slice(&h.to_le_bytes());
++    Ok(0)
++}
++
++/// RESET (no fence) and SIGNAL (the stub) of every syncobj named, once
++/// all are known.
++fn set_all<T: GraphicsAdapter>(
++    handle: &mut DrmHandle<T>,
++    p: &[u8],
++    fence: Option<Fence>,
++) -> Result<usize> {
++    let handles = decode_array(p).map_err(err)?;
++    for obj in handle.syncobjs.find_all(&handles).map_err(err)? {
++        *lock(&obj) = fence;
++    }
++    Ok(0)
++}
++
++fn wait<T: GraphicsAdapter>(
++    adapter: &mut T,
++    handle: &mut DrmHandle<T>,
++    p: &mut [u8],
++) -> Result<usize> {
++    let w = decode_wait(p).map_err(err)?;
++    let fences: Vec<Option<Fence>> = handle
++        .syncobjs
++        .find_all(&w.handles)
++        .map_err(err)?
++        .iter()
++        .map(|o| *lock(o))
++        .collect();
++    match wait_step(
++        &fences,
++        |v| adapter.fence_signaled(v),
++        w.flags,
++        now_ns(),
++        w.timeout_ns,
++    ) {
++        WaitStep::Done(first) => {
++            encode_wait_out(p, first).map_err(err)?;
++            Ok(0)
++        }
++        WaitStep::Fail(e) => Err(err(e)),
++        WaitStep::Park(until) => {
++            if let Some(at) = until {
++                adapter.wake_at(at);
++            }
++            Err(err(EWOULDBLOCK))
++        }
++    }
++}
++
++/// HANDLE_TO_FD: what the new fd is, from the dup's handle and flags: the
++/// syncobj itself, or (EXPORT_SYNC_FILE) a sync_file of its fence, which
++/// it must have (`drm_syncobj_export_sync_file`: EINVAL).
++pub(crate) enum Export {
++    Syncobj(syncobj::Syncobj),
++    SyncFile(Fence),
++}
++
++pub(crate) fn export<T: GraphicsAdapter>(
++    adapter: &T,
++    handle: &DrmHandle<T>,
++    obj: u32,
++    flags: u32,
++) -> Result<Export> {
++    if !adapter.syncobjs() {
++        return Err(err(EINVAL));
++    }
++    let sync_file = syncobj::check_fd_flags(flags).map_err(err)?;
++    // Linux: drm_syncobj_handle_to_fd's lookup is EINVAL, the sync_file
++    // export's (drm_syncobj_find_fence) ENOENT.
++    let missing = if sync_file { syscall::ENOENT } else { EINVAL };
++    let o = handle.syncobjs.get(obj).cloned().ok_or(err(missing))?;
++    if !sync_file {
++        return Ok(Export::Syncobj(o));
++    }
++    let fence = (*lock(&o)).ok_or(err(EINVAL))?;
++    Ok(Export::SyncFile(fence))
++}

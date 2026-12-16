@@ -13,7 +13,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use amdgpu_logic::gem::{domain, validate_create, GemCreateIn, GemCreatePlan, GemLimits};
+use amdgpu_logic::gem::{
+    domain, validate_create, wants_release_digest, GemCreateIn, GemCreatePlan, GemLimits,
+};
 use amdgpu_logic::gmc::setup::VramBo;
 use amdgpu_logic::mem::AllocId;
 use amdgpu_logic::uapi::gem::{
@@ -65,8 +67,9 @@ pub struct GemBo {
     pub(crate) preferred: AtomicU64,
     /// GEM_METADATA's tiling flags and blob.
     pub(crate) meta: Mutex<BoMeta>,
-    /// The fence of the last job that listed it ([`NOT_USED`] if none):
-    /// what GEM_WAIT_IDLE waits for (its reservation fences in Linux).
+    /// The 64-bit fence of the last job that listed it ([`NOT_USED`] if
+    /// none): what GEM_WAIT_IDLE and a poll of its dmabuf wait for (its
+    /// reservation fences in Linux).
     pub(crate) last_use: AtomicU64,
 }
 
@@ -203,11 +206,21 @@ impl Drop for GemBo {
                 }
             }
             Backing::Vram { bo, ptr } => {
-                log::info!(
-                    "amdgpud: VRAM BO at {:#x} released, contents through BAR0: {:#010x}",
-                    bo.offset,
-                    vram_digest(*ptr, self.size)
-                );
+                // A digest reads the BO through uncached BAR0: only for
+                // the small BOs amdgpu-info checks, not Mesa's MiB ones.
+                if wants_release_digest(self.size) {
+                    log::info!(
+                        "amdgpud: VRAM BO at {:#x} released, contents through BAR0: {:#010x}",
+                        bo.offset,
+                        vram_digest(*ptr, self.size)
+                    );
+                } else {
+                    log::debug!(
+                        "amdgpud: VRAM BO at {:#x} ({} bytes) released",
+                        bo.offset,
+                        self.size
+                    );
+                }
                 if let Some(a) = &self.acct {
                     match a.released.lock() {
                         Ok(mut v) => v.push(bo.id),
@@ -333,6 +346,8 @@ pub fn wait_idle(
     let bo = client.buffer(args.handle).ok_or(err(ENOENT))?;
     let idle = match bo.last_use.load(Ordering::Relaxed) {
         NOT_USED => true,
+        // 64-bit first: a BO idle for 2^31 jobs or more is not a future fence
+        seq if a.dev.signaled64(seq) => true,
         seq => a.dev.fence_wait(seq as u32, args.timeout, || {
             format!("client {} GEM_WAIT_IDLE of BO {}", client.id, args.handle)
         })?,

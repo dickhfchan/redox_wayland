@@ -3,12 +3,15 @@
  * node, EGL's GBM platform, a GLES2 context with no surface, then into
  * an offscreen framebuffer: a clear, and a draw with a compiled shader
  * (LLVM's AMDGPU backend, Mesa's ELF loader, a GPU draw), each read back
- * and checked.
+ * and checked. gl-share.c adds native fence fds and a dmabuf shared
+ * with another process (M5c2b3). The time to load the driver (radeonsi
+ * and libLLVM) is measured on its own.
  *
  * Lines go to /scheme/debug (the serial console) as "[amdgpu-gl-test] ...",
  * and Mesa's own messages (stderr) go there too. The exit status is the
  * number of failed checks (amdgpu-info runs this and reports it).
  */
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -23,14 +26,21 @@
 #include <GLES2/gl2.h>
 #include <gbm.h>
 
+#include "gl-test.h"
+
 #define NODE "/scheme/display.amdgpu/1"
-#define W 64
-#define H 64
+/* Where Mesa's loader finds radeonsi on Redox. */
+#define DRI_DRIVER "/usr/lib/dri/radeonsi_dri.so"
 
 static FILE *out;
 static int failed;
 
-static void say(const char *fmt, ...)
+int failures(void)
+{
+	return failed;
+}
+
+void say(const char *fmt, ...)
 {
 	va_list ap;
 	fprintf(out, "[amdgpu-gl-test] ");
@@ -41,7 +51,7 @@ static void say(const char *fmt, ...)
 	fflush(out);
 }
 
-static bool check(bool ok, const char *what)
+bool check(bool ok, const char *what)
 {
 	say("%s: %s", ok ? "ok" : "FAIL", what);
 	if (!ok)
@@ -49,7 +59,7 @@ static bool check(bool ok, const char *what)
 	return ok;
 }
 
-static double now_ms(void)
+double now_ms(void)
 {
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
@@ -57,7 +67,7 @@ static double now_ms(void)
 }
 
 /* Within one step of 8 bits: the GPU's rounding of a float colour. */
-static bool near(const unsigned char *px, unsigned r, unsigned g, unsigned b, unsigned a)
+bool near(const unsigned char *px, unsigned r, unsigned g, unsigned b, unsigned a)
 {
 	const unsigned want[4] = {r, g, b, a};
 	for (int i = 0; i < 4; i++) {
@@ -186,7 +196,7 @@ done:
 	glDeleteRenderbuffers(1, &rb);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	out = fopen("/scheme/debug", "w");
 	if (!out)
@@ -195,6 +205,8 @@ int main(void)
 	if (out != stderr && !freopen("/scheme/debug", "w", stderr))
 		say("stderr stays where it was: Mesa's messages may be lost");
 	setenv("EGL_LOG_LEVEL", "warning", 0);
+	if (argc > 1 && strcmp(argv[1], "--import") == 0)
+		return import_main(argc, argv);
 
 	/* AMDGPU_GL_TEST_NODE: another node, to run this on a Linux host. */
 	const char *node = getenv("AMDGPU_GL_TEST_NODE");
@@ -204,7 +216,17 @@ int main(void)
 	say("node %s", node);
 	if (!check(fd >= 0, "open the render node"))
 		return 1;
+	/* The driver's load (dynamic linking of radeonsi and libLLVM) apart
+	 * from GBM's own work; the loader's dlopen then finds it loaded. */
+	double t_load = now_ms();
+	void *dri = dlopen(DRI_DRIVER, RTLD_NOW | RTLD_GLOBAL);
+	if (dri)
+		say("dlopen %s took %.1f ms", DRI_DRIVER, now_ms() - t_load);
+	else
+		say("dlopen %s: %s (not timed)", DRI_DRIVER, dlerror());
+	double t_gbm = now_ms();
 	struct gbm_device *gbm = gbm_create_device(fd);
+	say("gbm_create_device took %.1f ms", now_ms() - t_gbm);
 	if (!check(gbm != NULL, "gbm_create_device")) {
 		close(fd);
 		return failed;
@@ -247,6 +269,8 @@ int main(void)
 	if (check(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx),
 		  "eglMakeCurrent with no surface")) {
 		render();
+		fence_tests(dpy);
+		dmabuf_tests(dpy, ctx, argv[0], node);
 		eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	} else {
 		say("EGL error 0x%x", eglGetError());

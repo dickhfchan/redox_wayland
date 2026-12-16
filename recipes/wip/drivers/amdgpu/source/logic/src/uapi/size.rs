@@ -18,6 +18,7 @@ pub fn kernel_size(nr: u32) -> Option<usize> {
         abi::DRM_AMDGPU_GEM_WAIT_IDLE => 16,
         abi::DRM_AMDGPU_GEM_VA => 40,
         abi::DRM_AMDGPU_WAIT_CS => 32,
+        abi::DRM_AMDGPU_FENCE_TO_HANDLE => 32,
         _ => return None,
     })
 }

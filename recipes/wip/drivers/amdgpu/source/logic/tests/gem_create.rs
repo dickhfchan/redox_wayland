@@ -178,3 +178,14 @@ fn errors_map_to_linux_errno() {
     assert_eq!(GemError::ZeroSize.errno(), 22);
     assert_eq!(GemError::TooLarge.errno(), 12);
 }
+
+#[test]
+fn release_digest_only_for_small_bos() {
+    use amdgpu_logic::gem::{wants_release_digest, RELEASE_DIGEST_MAX};
+    // amdgpu-info's 64 KiB test BOs keep their digest.
+    assert!(wants_release_digest(64 << 10));
+    assert!(wants_release_digest(4096));
+    // Mesa's slabs and textures (MiBs) are not read back through BAR0.
+    assert!(!wants_release_digest(RELEASE_DIGEST_MAX + 4096));
+    assert!(!wants_release_digest(4 << 20));
+}
