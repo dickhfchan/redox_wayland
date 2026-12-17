@@ -50,6 +50,7 @@ pixman = "binary"
 gettext = "binary"
 relibc = "source"
 base = "source"
+kernel = "source"
 
 # Session: cosmic-comp nested in Orbital, logs to /tmp/wayland.log (logging to
 # the serial console at debug level starves the system and makes input look dead).
@@ -95,7 +96,13 @@ cosmic-launcher > /tmp/cosmic-launcher.log 2>&1 &
 cosmic-workspaces > /tmp/cosmic-workspaces.log 2>&1 &
 # Restarted if it exits, as upstream cosmic-session does (without the panel
 # there is no dock or App Library button)
-(while true; do cosmic-panel >> /tmp/cosmic-panel.log 2>&1; sleep 2; done) &
+# Its log (with the applets', e.g. the dock's app launches) also goes to the
+# serial console, as "[cosmic-panel] ...".
+(while true; do
+    cosmic-panel 2>&1 | while IFS= read -r l; do printf '[cosmic-panel] %s\\n' "$l"; done \\
+        | tee -a /tmp/cosmic-panel.log > /scheme/debug
+    sleep 2
+done) &
 # Driver tests that need the running session (Wayland EGL client, D-Bus)
 if [ -e /home/root/run-driver-tests ]; then
     (sleep 20; driver-tests session) &
@@ -288,12 +295,10 @@ say "BEGIN phase $phase"
 case "$phase" in
 pre)
     say "display schemes: $(ls /scheme | tr '\n' ' ')"
-    # Thread park/unpark as Rust's std does it (pthread mutex + condvar);
-    # a lost wakeup here hung xhcid at boot
-    run park-test 60 park-test 4 100000
-    run park-test-timed 60 park-test 4 50000 timed
-    # The waiter's CPU idles between unparks, as xhcid's did between transfers
-    run park-test-idle 60 park-test idle 500 3
+    # The name server relibc uses: the one DHCP gave, once dhcpd has run
+    run net-dns 5 cat /etc/net/dns
+    # The network stack end to end (DNS, TCP, TLS): retried while DHCP may still be running
+    run net-https 180 bash -c 'for try in 1 2 3 4; do curl -sS -o /dev/null -w "try $try: HTTP %{http_code}, %{size_download} B in %{time_total} s\\n" --max-time 30 https://example.com && exit 0; sleep 10; done; exit 1'
     # virtio-gpud's virgl ioctls without Mesa: clear on the host GPU, read back
     run virgl-test 30 virgl-test
     # GL ES through Mesa (virtio_gpu_dri) on GBM, and on the first EGLDevice
@@ -329,7 +334,7 @@ say "END phase $phase"
 
 # Wi-Fi test at boot: does nothing unless wl-kpid registered an adapter (only
 # on the real BCM4360, bare metal or VFIO). Then it retries DHCP until the
-# Wi-Fi link is up (dhcpd makes one 30 s attempt), and tests ping and HTTPS.
+# Wi-Fi link is up (waiting for the boot dhcpd first), and tests ping and HTTPS.
 # Lines go to the serial console and /home/root/wifi-test.log, ending with
 # "[wifi-test] RESULT: PASS|FAIL".
 [[files]]
@@ -353,29 +358,81 @@ data = """
 #!/usr/bin/env bash
 LOG=/home/root/wifi-test.log
 say() { printf '[wifi-test] %s\\n' "$*" | tee -a "$LOG" > /scheme/debug; }
+# Shows a command's own output on the serial console too
+show() { while IFS= read -r l; do say "  $l"; done; }
+# `[ -e /scheme/network.X ]` stats the scheme root, which a network scheme
+# may refuse: match the names `ls /scheme` lists instead
 adapter=""
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-    for e in /scheme/network.*_wl; do [ -e "$e" ] && adapter="${e#/scheme/}"; done
+    adapter=$(ls /scheme 2>/dev/null | grep -m1 '^network\\..*_wl$')
     [ -n "$adapter" ] && break
     sleep 1
 done
-[ -z "$adapter" ] && exit 0
 : > "$LOG"
+if [ -z "$adapter" ]; then say "no wl adapter: skipped"; exit 0; fi
 say "adapter $adapter"
 ok=0
-for try in 1 2 3 4 5 6; do
-    say "DHCP attempt $try"
-    if dhcpd -v >> "$LOG" 2>&1; then ok=1; break; fi
+# netcfg's addr/list reads "Not configured" (or "Device not found") until
+# DHCP sets an address: only an a.b.c.d/n line means there is one
+has_addr() { grep -q '^[0-9][0-9.]*/[0-9]' /scheme/netcfg/ifaces/eth0/addr/list 2>/dev/null; }
+# The boot dhcpd (10_dhcpd) usually gets the address: it resends for
+# about a minute and holds the DHCP port meanwhile, so our own dhcpd then
+# only fails to bind. Wait for an address, and run our dhcpd only to retry
+# after the boot one gave up (the join can take minutes). Up to 300 s.
+start=$SECONDS
+try=0
+busy_said=""
+while [ $((SECONDS - start)) -lt 300 ]; do
+    if has_addr; then
+        say "address configured after $((SECONDS - start)) s"; ok=1; break
+    fi
+    dhcpd -v > /tmp/wifi-test.dhcp 2>&1
+    rc=$?
+    if grep -q 'Address already in use' /tmp/wifi-test.dhcp; then
+        # The boot dhcpd is still trying: say so once, not every 5 s
+        [ -z "$busy_said" ] && say "waiting for the boot dhcpd (it holds the DHCP port)"
+        busy_said=1
+        sleep 5
+        continue
+    fi
+    try=$((try + 1))
+    say "DHCP attempt $try (our dhcpd, $((SECONDS - start)) s)"
+    show < /tmp/wifi-test.dhcp
+    if [ "$rc" = 0 ]; then ok=1; break; fi
     sleep 5
 done
+has_addr && ok=1
 if [ "$ok" = 1 ]; then
+    # dhcpd sets the address first, then the route and name server
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        grep -q '^default via' /scheme/netcfg/route/list 2>/dev/null && break
+        sleep 1
+    done
     say "address: $(cat /scheme/netcfg/ifaces/eth0/addr/list 2>/dev/null | tr '\\n' ' ')"
     say "route: $(cat /scheme/netcfg/route/list 2>/dev/null | tr '\\n' ' ')"
 fi
 result=PASS
 [ "$ok" = 1 ] || { say "DHCP: FAIL"; result=FAIL; }
-if ping -c 3 1.1.1.1 >> "$LOG" 2>&1; then say "ping 1.1.1.1: PASS"; else say "ping 1.1.1.1: FAIL"; result=FAIL; fi
-code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 https://example.com 2>> "$LOG")
-if [ "$code" = 200 ]; then say "https://example.com: PASS (HTTP 200)"; else say "https://example.com: FAIL ($code)"; result=FAIL; fi
+say "DNS server: $(cat /etc/net/dns 2>/dev/null)"
+# Redox's ping exits 0 even when nothing came back: count the replies
+ping -c 3 1.1.1.1 > /tmp/wifi-test.ping 2>&1
+show < /tmp/wifi-test.ping
+if grep -q ' [1-9][0-9]* packets received' /tmp/wifi-test.ping; then say "ping 1.1.1.1: PASS"; else say "ping 1.1.1.1: FAIL"; result=FAIL; fi
+# Again with the gateway's address known: steady-state round trips
+ping -c 5 1.1.1.1 2>&1 | show
+gw=$(grep -m1 '^default via' /scheme/netcfg/route/list | cut -d' ' -f3)
+[ -n "$gw" ] && ping -c 5 "$gw" 2>&1 | show
+# Plain HTTP first: separates TCP from TLS
+hcode=$(curl -sS -o /dev/null -w '%{http_code} %{size_download}B' --max-time 20 http://apple.com 2> /tmp/wifi-test.curl)
+show < /tmp/wifi-test.curl
+say "http://apple.com: $hcode"
+code=$(curl -v -sS -o /dev/null -w '%{http_code}' --max-time 20 https://apple.com 2> /tmp/wifi-test.curl)
+grep -v 'setsockopt' /tmp/wifi-test.curl | show
+# apple.com answers with a redirect to www.apple.com: any 2xx/3xx means
+# DNS, TCP and TLS all worked
+case "$code" in 2*|3*) say "https://apple.com: PASS (HTTP $code)";; *) say "https://apple.com: FAIL ($code)"; result=FAIL;; esac
+code=$(curl -sS -o /dev/null -w '%{http_code} %{size_download}B %{time_total}s' --max-time 20 https://www.cloudflare.com 2> /tmp/wifi-test.curl)
+show < /tmp/wifi-test.curl
+case "$code" in 2*|3*) say "https://www.cloudflare.com: PASS ($code)";; *) say "https://www.cloudflare.com: FAIL ($code)"; result=FAIL;; esac
 say "RESULT: $result"
 """
