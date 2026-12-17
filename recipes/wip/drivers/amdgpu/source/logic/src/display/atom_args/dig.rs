@@ -75,7 +75,7 @@ pub struct DigSetup {
 }
 
 /// `amdgpu_atombios_encoder_get_bpc` (PANEL_*BIT_PER_COLOR).
-fn panel_bpc(bpc: u8) -> u8 {
+pub fn panel_bpc(bpc: u8) -> u8 {
     match bpc {
         0 => 0,
         6 => 1,

@@ -34,10 +34,15 @@ use alloc::vec::Vec;
 
 mod crtc;
 mod dig;
+mod output;
 mod pixel_clock;
 
 pub use crtc::{blank_crtc, crtc_lock, dtd_timing, enable_crtc, powergate, set_crtc_timing};
-pub use dig::{dig_encoder, dig_transmitter, DigSetup};
+pub use dig::{dig_encoder, dig_transmitter, panel_bpc, DigSetup};
+pub use output::{
+    adjust_pll, adjust_pll_result, dig_encoder_asic_id, disp_eng_pll, overscan_off, scaler_off,
+    select_crtc_source, AdjustPll, AdjustedPll, PPLL0,
+};
 pub use pixel_clock::{pixel_clock, PixelClockArgs};
 
 /// Master command table indices (ATOM_MASTER_LIST_OF_COMMAND_TABLES).
@@ -50,12 +55,16 @@ pub mod cmd {
     pub const ENABLE_DISP_POWER_GATING: usize = 13;
     /// AdjustDisplayPll.
     pub const ADJUST_DISPLAY_PLL: usize = 17;
+    /// EnableScaler.
+    pub const ENABLE_SCALER: usize = 33;
     /// BlankCRTC.
     pub const BLANK_CRTC: usize = 34;
     /// EnableCRTC.
     pub const ENABLE_CRTC: usize = 35;
     /// SetCRTC_Timing.
     pub const SET_CRTC_TIMING: usize = 39;
+    /// SetCRTC_OverScan.
+    pub const SET_CRTC_OVERSCAN: usize = 40;
     /// SelectCRTC_Source.
     pub const SELECT_CRTC_SOURCE: usize = 42;
     /// UpdateCRTC_DoubleBufferRegisters (CRTC lock).

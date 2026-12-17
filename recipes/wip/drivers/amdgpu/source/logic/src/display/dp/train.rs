@@ -104,61 +104,95 @@ pub struct Trained {
     pub eq_reads: u32,
 }
 
-struct Ctx<'c, A, S> {
-    aux: &'c mut A,
-    src: &'c mut S,
+/// An AUX channel and a source as one object, for [`link_train_with`].
+pub trait DpLink: AuxChannel + DpSource {}
+impl<T: AuxChannel + DpSource> DpLink for T {}
+
+/// [`link_train`]'s two halves joined.
+struct Pair<'p, A, S> {
+    aux: &'p mut A,
+    src: &'p mut S,
+}
+
+impl<A: AuxChannel, S> AuxChannel for Pair<'_, A, S> {
+    fn transfer(
+        &mut self,
+        msg: &super::aux::AuxMsg,
+        data: &[u8],
+        buf: &mut [u8],
+    ) -> Result<super::aux::AuxReply, AuxError> {
+        self.aux.transfer(msg, data, buf)
+    }
+    fn delay_us(&mut self, us: u32) {
+        self.aux.delay_us(us);
+    }
+}
+
+impl<A, S: DpSource> DpSource for Pair<'_, A, S> {
+    fn start(&mut self) -> Result<(), TrainError> {
+        self.src.start()
+    }
+    fn set_pattern(&mut self, tp: u8) -> Result<(), TrainError> {
+        self.src.set_pattern(tp)
+    }
+    fn set_drive(&mut self, train_set: u8) -> Result<(), TrainError> {
+        self.src.set_drive(train_set)
+    }
+    fn complete(&mut self) -> Result<(), TrainError> {
+        self.src.complete()
+    }
+}
+
+struct Ctx<'c, L> {
+    l: &'c mut L,
     caps: ReceiverCaps,
     cfg: LinkConfig,
     train_set: [u8; 4],
 }
 
-impl<A: AuxChannel, S: DpSource> Ctx<'_, A, S> {
+impl<L: DpLink> Ctx<'_, L> {
     fn status(&mut self) -> Result<LinkStatus, TrainError> {
         let mut raw = [0u8; LINK_STATUS_SIZE];
-        dpcd_read(self.aux, addr::LANE0_1_STATUS, &mut raw)?;
+        dpcd_read(self.l, addr::LANE0_1_STATUS, &mut raw)?;
         Ok(LinkStatus::new(raw))
     }
 
     fn update_drive(&mut self) -> Result<(), TrainError> {
-        self.src.set_drive(self.train_set[0])?;
+        self.l.set_drive(self.train_set[0])?;
         let n = usize::from(self.cfg.lanes);
         let lanes = self.train_set.get(..n).ok_or(TrainError::BadConfig)?;
-        dpcd_write(self.aux, addr::TRAINING_LANE0_SET, lanes)?;
+        dpcd_write(self.l, addr::TRAINING_LANE0_SET, lanes)?;
         Ok(())
     }
 
     fn set_pattern(&mut self, tp: u8) -> Result<(), TrainError> {
-        self.src.set_pattern(tp)?;
-        dpcd_writeb(self.aux, addr::TRAINING_PATTERN_SET, tp)?;
+        self.l.set_pattern(tp)?;
+        dpcd_writeb(self.l, addr::TRAINING_PATTERN_SET, tp)?;
         Ok(())
     }
 
     fn init(&mut self, edp_dp2: bool) -> Result<(), TrainError> {
         if self.caps.rev() >= 0x11 {
-            dpcd_writeb(self.aux, addr::SET_POWER, SET_POWER_D0)?;
-            self.aux.delay_us(POWER_UP_US);
+            dpcd_writeb(self.l, addr::SET_POWER, SET_POWER_D0)?;
+            self.l.delay_us(POWER_UP_US);
         }
         let spread = if self.caps.downspread() {
             SPREAD_AMP_0_5
         } else {
             0
         };
-        dpcd_writeb(self.aux, addr::DOWNSPREAD_CTRL, spread)?;
+        dpcd_writeb(self.l, addr::DOWNSPREAD_CTRL, spread)?;
         if edp_dp2 {
-            dpcd_writeb(self.aux, addr::EDP_CONFIGURATION_SET, 1)?;
+            dpcd_writeb(self.l, addr::EDP_CONFIGURATION_SET, 1)?;
         }
         let mut lanes = self.cfg.lanes;
         if self.caps.enhanced_frame() {
             lanes |= LANE_COUNT_ENHANCED_FRAME_EN;
         }
-        dpcd_writeb(self.aux, addr::LANE_COUNT_SET, lanes)?;
-        dpcd_writeb(
-            self.aux,
-            addr::LINK_BW_SET,
-            khz_to_bw_code(self.cfg.rate_khz),
-        )?;
-        self.src.start()?;
-        dpcd_writeb(self.aux, addr::TRAINING_PATTERN_SET, pattern::DISABLE)?;
+        dpcd_writeb(self.l, addr::LANE_COUNT_SET, lanes)?;
+        dpcd_writeb(self.l, addr::LINK_BW_SET, khz_to_bw_code(self.cfg.rate_khz))?;
+        self.l.start()?;
+        dpcd_writeb(self.l, addr::TRAINING_PATTERN_SET, pattern::DISABLE)?;
         Ok(())
     }
 
@@ -166,12 +200,12 @@ impl<A: AuxChannel, S: DpSource> Ctx<'_, A, S> {
         self.set_pattern(pattern::TPS1)?;
         self.train_set = [0; 4];
         self.update_drive()?;
-        self.aux.delay_us(SETTLE_US);
+        self.l.delay_us(SETTLE_US);
         let mut tries = 0u8;
         let mut voltage = 0xFFu8;
         let mut reads = 0;
         loop {
-            self.aux.delay_us(self.caps.cr_delay_us());
+            self.l.delay_us(self.caps.cr_delay_us());
             let st = self.status()?;
             reads += 1;
             if st.cr_ok(self.cfg.lanes) {
@@ -210,7 +244,7 @@ impl<A: AuxChannel, S: DpSource> Ctx<'_, A, S> {
         let mut tries = 0u8;
         let mut reads = 0;
         loop {
-            self.aux.delay_us(self.caps.eq_delay_us());
+            self.l.delay_us(self.caps.eq_delay_us());
             let st = self.status()?;
             reads += 1;
             if st.eq_ok(self.cfg.lanes) {
@@ -226,9 +260,9 @@ impl<A: AuxChannel, S: DpSource> Ctx<'_, A, S> {
     }
 
     fn finish(&mut self) -> Result<(), TrainError> {
-        self.aux.delay_us(SETTLE_US);
-        let sink = dpcd_writeb(self.aux, addr::TRAINING_PATTERN_SET, pattern::DISABLE);
-        let src = self.src.complete();
+        self.l.delay_us(SETTLE_US);
+        let sink = dpcd_writeb(self.l, addr::TRAINING_PATTERN_SET, pattern::DISABLE);
+        let src = self.l.complete();
         sink?;
         src
     }
@@ -244,12 +278,22 @@ pub fn link_train<A: AuxChannel, S: DpSource>(
     cfg: LinkConfig,
     edp_dp2: bool,
 ) -> Result<Trained, TrainError> {
+    link_train_with(&mut Pair { aux, src }, caps, cfg, edp_dp2)
+}
+
+/// [`link_train`] for an object that is both the AUX channel and the
+/// source (both run through one ATOM interpreter).
+pub fn link_train_with<L: DpLink>(
+    l: &mut L,
+    caps: &ReceiverCaps,
+    cfg: LinkConfig,
+    edp_dp2: bool,
+) -> Result<Trained, TrainError> {
     if !matches!(cfg.lanes, 1 | 2 | 4) || cfg.lanes > caps.max_lanes() {
         return Err(TrainError::BadConfig);
     }
     let mut ctx = Ctx {
-        aux,
-        src,
+        l,
         caps: *caps,
         cfg,
         train_set: [0; 4],

@@ -17,6 +17,8 @@
 //!   DIG encoder/transmitter control arguments.
 //! - [`hpd`]: hotplug and display interrupt decoding.
 //! - [`dp`]: DisplayPort AUX, DPCD, EDID over AUX, link training.
+//! - [`modeset`]: the M1b modeset of one DP output.
+//! - [`pipe`]: LUT, cursor, FMT and interleave registers.
 pub mod atom_args;
 pub mod bandwidth;
 pub mod crtc;
@@ -27,6 +29,8 @@ mod fixed;
 pub mod hpd;
 pub mod limits;
 pub mod mode;
+pub mod modeset;
+pub mod pipe;
 pub mod pll;
 pub mod regs;
 pub mod surface;
