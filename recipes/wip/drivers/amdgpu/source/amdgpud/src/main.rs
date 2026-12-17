@@ -23,6 +23,7 @@ mod info;
 mod irq;
 mod jobs;
 mod m1;
+mod m1b;
 mod m2;
 mod m3;
 mod m4;
@@ -180,10 +181,19 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
     log::info!("VRAM: {} MiB", si::vram_bytes(memsize) >> 20);
 
     log::info!("amdgpud: M0 done, starting M1a (display probe)");
-    m1::probe(&mut mmio, image);
+    let found = m1::probe(&mut mmio, image);
     if m1::stop_after("M1a") {
         log::info!(
             "amdgpud: M0+M1a complete; stopping as {} asks",
+            m1::STOP_AFTER
+        );
+        process::exit(0);
+    }
+    if m1::stop_after("M1b") {
+        log::info!("amdgpud: M1a done, starting M1b (modeset and test pattern)");
+        m1b::run(&mut mmio, &mut pcid, image, found.as_ref(), &clocks);
+        log::info!(
+            "amdgpud: M0+M1a+M1b complete; stopping as {} asks",
             m1::STOP_AFTER
         );
         process::exit(0);

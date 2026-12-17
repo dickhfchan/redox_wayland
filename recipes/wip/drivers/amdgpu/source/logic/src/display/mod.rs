@@ -34,6 +34,7 @@ pub mod pipe;
 pub mod pll;
 pub mod regs;
 pub mod surface;
+pub mod test_pattern;
 pub mod vbios;
 
 /// CRTCs on Tahiti / Pitcairn / Verde (Oland has 2).

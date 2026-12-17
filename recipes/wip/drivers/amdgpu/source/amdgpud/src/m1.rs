@@ -15,11 +15,12 @@ use std::time::Duration;
 use amdgpu_logic::atom::{Interpreter, VbiosImage};
 use amdgpu_logic::display::dp::atom_aux::{AtomAux, HPD_NONE};
 use amdgpu_logic::display::dp::aux::{request, AuxChannel, AuxMsg};
-use amdgpu_logic::display::dp::dpcd::link_config;
+use amdgpu_logic::display::dp::dpcd::{link_config, LinkConfig, ReceiverCaps};
 use amdgpu_logic::display::dp::probe::{probe_sink, SinkProbe};
 use amdgpu_logic::display::edid::Edid;
 use amdgpu_logic::display::hpd::{hpd_enable_write, hpd_regs, hpd_sense};
 use amdgpu_logic::display::limits::ModeLimits;
+use amdgpu_logic::display::mode::Mode;
 use amdgpu_logic::display::vbios::{display_clocks, display_paths, ConnectorType, DisplayPath};
 
 use crate::mmio::Mmio;
@@ -29,12 +30,24 @@ pub const STOP_AFTER: &str = "/etc/amdgpud/stop-after";
 /// HPD connection timer is 2.5 ms by default: give the pin time to settle.
 const HPD_SETTLE: Duration = Duration::from_millis(20);
 
+/// A DP sink M1a read, with what M1b needs to light it.
+pub struct Found {
+    /// Its VBIOS display path.
+    pub path: DisplayPath,
+    /// Its receiver capabilities.
+    pub caps: ReceiverCaps,
+    /// The mode chosen from its EDID.
+    pub mode: Mode,
+    /// The link that carries the mode.
+    pub link: LinkConfig,
+}
+
 /// What happened on one DP connector.
 enum Outcome {
     /// HPD says nothing is plugged in.
     Empty,
-    /// DPCD and EDID read.
-    Read,
+    /// DPCD and EDID read (and the mode fits a link, if `Some`).
+    Read(Option<Box<Found>>),
     /// A sink is there but the probe failed.
     Failed,
 }
@@ -44,13 +57,14 @@ pub fn stop_after(milestone: &str) -> bool {
     std::fs::read_to_string(STOP_AFTER).is_ok_and(|s| s.trim() == milestone)
 }
 
-/// Run the probe and log the result line.
-pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>) {
+/// Run the probe and log the result line; the first sink read whose mode
+/// fits its link.
+pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>) -> Option<Found> {
     let paths = match display_paths(&image) {
         Ok(p) => p,
         Err(e) => {
             log::error!("amdgpud: M1a RESULT: FAIL (Object_Header: {e})");
-            return;
+            return None;
         }
     };
     log::info!("amdgpud: M1a connectors: {} display path(s)", paths.len());
@@ -60,6 +74,7 @@ pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>) {
     let max_clock = display_clocks(&image).map_or(0, |c| c.max_pixel_clock);
     let mut interp = Interpreter::new(image);
     let (mut read, mut failed, mut dp) = (0, 0, 0);
+    let mut found = None;
     for (i, p) in paths.iter().enumerate() {
         if !matches!(
             p.connector_type,
@@ -70,7 +85,10 @@ pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>) {
         dp += 1;
         match probe_dp(mmio, &mut interp, i, p, max_clock) {
             Outcome::Empty => {}
-            Outcome::Read => read += 1,
+            Outcome::Read(f) => {
+                read += 1;
+                found = found.or(f);
+            }
             Outcome::Failed => failed += 1,
         }
     }
@@ -85,6 +103,7 @@ pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>) {
     } else {
         log::info!("amdgpud: M1a RESULT: NONE (no DP sink connected, {dp} DP connector(s))");
     }
+    found.map(|f| *f)
 }
 
 fn log_path(i: usize, p: &DisplayPath) {
@@ -174,10 +193,10 @@ fn probe_dp(
             };
         }
     };
-    report(i, &probe, max_clock_10khz)
+    report(i, p, &probe, max_clock_10khz)
 }
 
-fn report(i: usize, pr: &SinkProbe, max_clock_10khz: u32) -> Outcome {
+fn report(i: usize, path: &DisplayPath, pr: &SinkProbe, max_clock_10khz: u32) -> Outcome {
     let c = &pr.caps;
     if !c.present() {
         log::error!("amdgpud: M1a path {i}: DPCD rev 0 (no receiver caps)");
@@ -222,22 +241,28 @@ fn report(i: usize, pr: &SinkProbe, max_clock_10khz: u32) -> Outcome {
     );
     let limits = ModeLimits::dce6(max_clock_10khz, None, false);
     let mode = edid.choose_mode(&limits);
-    match link_config(c, mode.clock, 8) {
-        Some(l) => log::info!(
-            "amdgpud: M1a path {i}: mode {}x{}@{} ({} kHz) -> link {} kHz x{} lanes",
-            mode.hdisplay,
-            mode.vdisplay,
-            mode.refresh_hz(),
-            mode.clock,
-            l.rate_khz,
-            l.lanes
-        ),
-        None => log::warn!(
+    let Some(link) = link_config(c, mode.clock, 8) else {
+        log::warn!(
             "amdgpud: M1a path {i}: mode {}x{} ({} kHz) does not fit the sink's link",
             mode.hdisplay,
             mode.vdisplay,
             mode.clock
-        ),
-    }
-    Outcome::Read
+        );
+        return Outcome::Read(None);
+    };
+    log::info!(
+        "amdgpud: M1a path {i}: mode {}x{}@{} ({} kHz) -> link {} kHz x{} lanes",
+        mode.hdisplay,
+        mode.vdisplay,
+        mode.refresh_hz(),
+        mode.clock,
+        link.rate_khz,
+        link.lanes
+    );
+    Outcome::Read(Some(Box::new(Found {
+        path: path.clone(),
+        caps: *c,
+        mode,
+        link,
+    })))
 }

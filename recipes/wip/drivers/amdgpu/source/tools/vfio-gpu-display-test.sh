@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M1a display probe of amdgpud on the Mac Pro's DISPLAY FirePro (0000:06:00.0,
+# M1a display probe (or M1b modeset) of amdgpud on the Mac Pro's DISPLAY FirePro (0000:06:00.0,
 # the boot VGA, with all six DisplayPort outputs, and its HDMI audio 06:00.1:
 # one IOMMU group) in a headless Redox VM over VFIO, then gives both back.
 # A copy of vfio-gpu-test.sh (same VBIOS/VFCT handling and hand-back) aimed at
@@ -8,7 +8,14 @@
 # reads each connected monitor's DPCD and EDID over DP AUX. Nothing is
 # modeset and the memory controller is not touched.
 #
-#   sudo tools/vfio-gpu-display-test.sh --take-host-display [seconds]   (default 120)
+# With --stage M1b it boots the amdgpu-display-m1b image instead, which stops
+# after M1b: M1a, then a test pattern drawn into VRAM and a modeset of the
+# first monitor M1a read (CRTC 0, its UNIPHY, PLL, timing, link training, DP
+# video on). The pattern stays up for HOLD seconds (default 30) before the
+# hand-back: look at the monitor.
+#
+#   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b] [seconds]
+#   (seconds: test window, default 120)
 #
 # THE HOST LOSES ITS SCREEN while this runs: 06:00.0 drives the monitor. Run
 # it over SSH, after stopping the desktop (e.g. `sudo systemctl stop
@@ -18,21 +25,32 @@
 # are turned off for the run, but if amdgpu cannot take the card back the
 # host has no display until a reboot.
 #
-# PASS: the run ends with "M1a RESULT: PASS" (a DP sink's DPCD and EDID read).
+# PASS: the run ends with "M1a RESULT: PASS" (a DP sink's DPCD and EDID read);
+# for M1b, "M1b RESULT: PASS" (link trained, CRTC counting frames) and the
+# monitor shows eight colour bars (white, yellow, cyan, green, magenta, red,
+# blue, black) over a grey ramp, inside a white border.
 set -euo pipefail
 
 [ "${1:-}" = --take-host-display ] || {
-    sed -n '2,/^# PASS/p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,/^set -e/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2
     echo "refusing to run without --take-host-display" >&2
     exit 1
 }
 shift
+STAGE=M1a
+if [ "${1:-}" = --stage ]; then STAGE="${2:-}"; shift 2 || true; fi
+case "${STAGE}" in
+    M1a) CONFIG=amdgpu-display-test; DONE='amdgpud: M0\+M1a complete|ERROR\].*amdgpud' ;;
+    M1b) CONFIG=amdgpu-display-m1b; DONE='amdgpud: M0\+M1a\+M1b complete' ;;
+    *) echo "--stage takes M1a or M1b, not '${STAGE}'" >&2; exit 1 ;;
+esac
 DURATION="${1:-120}"
+HOLD="${HOLD:-30}"
 GPU=0000:06:00.0
 FUNCS="0000:06:00.0 0000:06:00.1"
 ROOT="$(cd "$(dirname "$0")/../../../../../.." && pwd)"   # redox checkout
-IMG="${ROOT}/build/x86_64/amdgpu-display-test/harddrive.img"
-OUT="${ROOT}/build/amdgpu-display-test"
+IMG="${ROOT}/build/x86_64/${CONFIG}/harddrive.img"
+OUT="${ROOT}/build/${CONFIG}"
 SERIAL="${OUT}/serial.log"
 ROM="${OUT}/vbios.rom"
 VFCT="${OUT}/vfct.aml"
@@ -177,10 +195,10 @@ give_back() {
     say "serial log: ${SERIAL}"
     grep -aE 'amdgpu|panicked' "${SERIAL}" | tail -n 100 || true
     local verdict
-    verdict="$(grep -aoE 'M1a RESULT: [A-Z]+.*' "${SERIAL}" | tail -n 1 | tr -d '\r')"
+    verdict="$(grep -aoE "${STAGE} RESULT: [A-Z]+.*" "${SERIAL}" | tail -n 1 | tr -d '\r')"
     case "${verdict}" in
-        "M1a RESULT: PASS"*) say "PASS: ${verdict}" ;;
-        "") say "FAIL: no M1a RESULT line" ;;
+        "${STAGE} RESULT: PASS"*) say "PASS: ${verdict}" ;;
+        "") say "FAIL: no ${STAGE} RESULT line" ;;
         *) say "FAIL: ${verdict}" ;;
     esac
     say "restart the desktop yourself if you stopped it (e.g. sudo systemctl start display-manager)"
@@ -189,7 +207,7 @@ give_back() {
 [ "$(id -u)" = 0 ] || die "run with sudo"
 mkdir -p "${OUT}"
 for f in ${FUNCS}; do [ -e "$(sysdev "$f")" ] || die "no PCI device $f"; done
-[ "${DURATION}" = 0 ] || [ -e "${IMG}" ] || die "no image ${IMG} (make image CONFIG_NAME=amdgpu-display-test)"
+[ "${DURATION}" = 0 ] || [ -e "${IMG}" ] || die "no image ${IMG} (make image CONFIG_NAME=${CONFIG})"
 pgrep -f "file=${IMG}" > /dev/null && die "a VM is using ${IMG}; stop it first"
 users=$(fuser $(dri_nodes) 2>&1 | tr -s ' ' || true)
 [ -z "$(fuser $(dri_nodes) 2>/dev/null)" ] || die "processes use the display GPU ($(dri_nodes | tr '\n' ' ')):${users}. Stop the desktop first (over SSH: sudo systemctl stop display-manager)"
@@ -199,7 +217,7 @@ mkdir -p "${OUT}"
 : > "${SERIAL}"
 for f in ${FUNCS}; do HOST_DRIVER[$f]="$(driver_of "$f")"; done
 say "host drivers: ${GPU} ${HOST_DRIVER[${GPU}]:-none}, 0000:06:00.1 ${HOST_DRIVER[0000:06:00.1]:-none}"
-say "taking the host's display GPU ${GPU}: the host screen goes dark until the hand-back"
+say "stage ${STAGE}: taking the host's display GPU ${GPU}: the host screen goes dark until the hand-back"
 [ "${DURATION}" = 0 ] || { dump_vbios; guest_vfct; say "VFCT for guest 00:${GUEST_SLOT}.0: ${VFCT}"; }
 trap '' HUP
 trap give_back EXIT INT TERM
@@ -247,8 +265,16 @@ for _ in $(seq "${DURATION}"); do
         menu_done=1
         say "bootloader menu: pressed Enter"
     fi
-    # Done when amdgpud stops after M1a, or something failed
-    grep -qaE 'amdgpud: M0\+M1a complete|ERROR\].*amdgpud|amdgpu.*panicked' "${SERIAL}" && { sleep 3; break; }
+    # Done when amdgpud stops after the stage, or panicked
+    if grep -qaE "${DONE}|amdgpu.*panicked" "${SERIAL}"; then
+        if [ "${STAGE}" = M1b ]; then
+            say "M1b done: $(grep -aoE 'M1b RESULT: [A-Z]+' "${SERIAL}" | tail -n 1). Look at the monitor; handing back in ${HOLD} s"
+            sleep "${HOLD}"
+        else
+            sleep 3
+        fi
+        break
+    fi
     sleep 1
 done
 if kill -0 "${QEMU_PID}" 2>/dev/null; then
