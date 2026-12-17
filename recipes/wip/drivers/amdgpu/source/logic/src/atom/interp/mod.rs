@@ -207,6 +207,12 @@ impl<'a> Interpreter<'a> {
         &self.scratch
     }
 
+    /// The scratch dwords, writable: tables such as
+    /// ProcessAuxChannelTransaction take their buffers there.
+    pub fn scratch_mut(&mut self) -> &mut [u32] {
+        &mut self.scratch
+    }
+
     /// Run command table `index` with `params` as its parameter space
     /// (`amdgpu_atom_execute_table`).
     pub fn execute_table<H: AtomHost>(

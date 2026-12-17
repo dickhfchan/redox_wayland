@@ -64,6 +64,10 @@ pub mod cmd {
     pub const SET_CRTC_USING_DTD_TIMING: usize = 49;
     /// UNIPHYTransmitterControl (DIG1TransmitterControl).
     pub const UNIPHY_TRANSMITTER_CONTROL: usize = 76;
+    /// ProcessAuxChannelTransaction.
+    pub const PROCESS_AUX_CHANNEL_TRANSACTION: usize = 78;
+    /// DPEncoderService.
+    pub const DP_ENCODER_SERVICE: usize = 79;
 }
 
 /// ATOM_ENCODER_MODE_*.
@@ -105,6 +109,8 @@ pub mod encoder_action {
     pub const DP_VIDEO_OFF: u8 = 0x0C;
     /// DP video on.
     pub const DP_VIDEO_ON: u8 = 0x0D;
+    /// ATOM_ENCODER_CMD_DP_LINK_TRAINING_PATTERN3.
+    pub const DP_LINK_TRAINING_PATTERN3: u8 = 0x13;
     /// Encoder setup.
     pub const SETUP: u8 = 0x0F;
     /// DP panel mode setup.

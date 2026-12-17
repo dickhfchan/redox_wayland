@@ -16,9 +16,11 @@
 //! - [`atom_args`]: SetPixelClock, SetCRTC_Timing, EnableCRTC, BlankCRTC,
 //!   DIG encoder/transmitter control arguments.
 //! - [`hpd`]: hotplug and display interrupt decoding.
+//! - [`dp`]: DisplayPort AUX, DPCD, EDID over AUX, link training.
 pub mod atom_args;
 pub mod bandwidth;
 pub mod crtc;
+pub mod dp;
 pub mod edid;
 mod edid_timing;
 mod fixed;
