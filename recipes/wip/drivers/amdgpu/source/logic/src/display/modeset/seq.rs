@@ -1,5 +1,11 @@
 //! The modeset sequence (see the module docs of [`super`]).
 //!
+//! A TMDS output ([`Output::Tmds`]: an HDMI or DVI monitor, here behind a
+//! DP++ adapter) runs the same sequence in encoder mode DVI on its own
+//! PLL, without the DisplayPort steps (video off/on, sink power, link
+//! training), as `amdgpu_atombios_encoder_setup_dig` does. DVI signalling
+//! needs no HDMI infoframes; single link only.
+//!
 //! Deviations from Linux, all because this drives one monitor once:
 //! spread spectrum stays off (no EnableSpreadSpectrumOnPPLL call), only
 //! the chosen encoder's transmitter gets INIT, audio (AFMT) is left
@@ -21,6 +27,7 @@ use crate::display::bandwidth::{
 use crate::display::dp::dpcd::{addr, LinkConfig, ReceiverCaps, SET_POWER_D3};
 use crate::display::dp::train::{link_train_with, Trained};
 use crate::display::dp::xfer::dpcd_writeb;
+use crate::display::limits::MAX_DVI_SINGLE_LINK_KHZ;
 use crate::display::mode::{flags, Mode};
 use crate::display::pipe::{fmt_write, hide_cursor_write, interleave_write, load_lut_writes};
 use crate::display::pll::{self, flag, PllDividers, PllLimits};
@@ -46,6 +53,43 @@ pub struct Clocks {
     pub mclk: u32,
 }
 
+/// ATOM_PPLL2: the first PLL `dce_v6_0_pick_pll` gives a TMDS output.
+const PPLL2: u8 = 1;
+
+/// The sink and how it is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    /// A DisplayPort sink.
+    Dp {
+        /// The sink's capabilities.
+        caps: ReceiverCaps,
+        /// Lanes and rate.
+        link: LinkConfig,
+    },
+    /// An HDMI or DVI sink, driven with single-link DVI signalling.
+    Tmds,
+}
+
+impl Output {
+    /// ATOM_ENCODER_MODE_* of the output.
+    pub fn encoder_mode(&self) -> u8 {
+        match self {
+            Self::Dp { .. } => encoder_mode::DP,
+            Self::Tmds => encoder_mode::DVI,
+        }
+    }
+
+    fn link(&self) -> LinkConfig {
+        match *self {
+            Self::Dp { link, .. } => link,
+            Self::Tmds => LinkConfig {
+                lanes: 0,
+                rate_khz: 0,
+            },
+        }
+    }
+}
+
 /// Everything the sequence needs to know about the output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModesetConfig {
@@ -59,10 +103,8 @@ pub struct ModesetConfig {
     pub hpd: Option<u8>,
     /// The mode.
     pub mode: Mode,
-    /// The sink's capabilities.
-    pub caps: ReceiverCaps,
-    /// Lanes and rate.
-    pub link: LinkConfig,
+    /// What is on the far end.
+    pub output: Output,
     /// What to scan out.
     pub surface: Surface,
     /// Pixel PLL limits from FirmwareInfo.
@@ -88,8 +130,8 @@ pub struct ModesetReport {
     pub dividers: Option<PllDividers>,
     /// Line buffer pixels allocated.
     pub lb_size: u32,
-    /// The trained link.
-    pub trained: Trained,
+    /// The trained link (`None` for TMDS: nothing to train).
+    pub trained: Option<Trained>,
 }
 
 /// `dce_v6_0_pick_dig_encoder` and the link of the encoder's enum.
@@ -148,11 +190,11 @@ fn dig_setup(c: &ModesetConfig, dig: u8, link_b: bool, pll_id: u8) -> DigSetup {
         link_b,
         coherent: true,
         dfp: true,
-        mode: encoder_mode::DP,
+        mode: c.output.encoder_mode(),
         pixel_clock_khz: c.mode.clock,
         dual_link: false,
-        dp_lanes: c.link.lanes,
-        dp_clock_khz: c.link.rate_khz,
+        dp_lanes: c.output.link().lanes,
+        dp_clock_khz: c.output.link().rate_khz,
         dp_extclk: c.dp_extclk,
         hpd: c.hpd,
         bpc: 8,
@@ -173,9 +215,9 @@ fn fixup<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<AdjustedPll, Mod
     };
     let a = AdjustPll {
         clock_khz: c.mode.clock,
-        dp_clock_khz: c.link.rate_khz,
+        dp_clock_khz: c.output.link().rate_khz,
         encoder_id: c.encoder_object_id.to_le_bytes()[0],
-        encoder_mode: encoder_mode::DP,
+        encoder_mode: c.output.encoder_mode(),
         dfp: true,
         coherent: true,
         dual_link: false,
@@ -211,7 +253,7 @@ fn set_pll<H: DisplayHw>(
         crtc: c.crtc,
         pll_id,
         encoder_id: c.encoder_object_id.to_le_bytes()[0],
-        encoder_mode: encoder_mode::DP,
+        encoder_mode: c.output.encoder_mode(),
         clock_khz: c.mode.clock,
         dividers: d,
         bpc: 8,
@@ -267,6 +309,25 @@ fn bandwidth<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<u32, Modeset
     Ok(lb_size)
 }
 
+/// Train the DP link and turn its video on.
+fn train<H: DisplayHw>(
+    hw: &mut H,
+    revs: DigRevs,
+    s: &DigSetup,
+    caps: &ReceiverCaps,
+    link: LinkConfig,
+) -> Result<Trained, ModesetError> {
+    hw.step("link training");
+    let mut source = Source {
+        hw,
+        revs,
+        setup: *s,
+    };
+    let trained = link_train_with(&mut source, caps, link, false).map_err(ModesetError::Train)?;
+    encoder(hw, revs, s, encoder_action::DP_VIDEO_ON, "DP video on")?;
+    Ok(trained)
+}
+
 /// Light the monitor: see the module docs.
 pub fn modeset<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<ModesetReport, ModesetError> {
     let crtc = usize::from(c.crtc);
@@ -275,7 +336,15 @@ pub fn modeset<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<ModesetRep
         .ok_or(ModesetError::BadOutput("CRTC"))?;
     let (dig, link_b) =
         pick_dig(c.encoder_object_id).ok_or(ModesetError::BadOutput("not a UNIPHY encoder"))?;
-    let pll_id = if c.dp_extclk { PPLL_INVALID } else { PPLL0 };
+    let dp = matches!(c.output, Output::Dp { .. });
+    if !dp && c.mode.clock > MAX_DVI_SINGLE_LINK_KHZ {
+        return Err(ModesetError::BadOutput("TMDS clock over single link"));
+    }
+    let pll_id = match (dp, c.dp_extclk) {
+        (true, true) => PPLL_INVALID,
+        (true, false) => PPLL0,
+        (false, _) => PPLL2,
+    };
     let revs = DigRevs {
         encoder: rev(hw, cmd::DIG_ENCODER_CONTROL, "DIGxEncoderControl")?,
         transmitter: rev(
@@ -300,7 +369,7 @@ pub fn modeset<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<ModesetRep
     let crev = rev(hw, cmd::SELECT_CRTC_SOURCE, "SelectCRTC_Source")?;
     let a = args(
         "SelectCRTC_Source",
-        select_crtc_source(crev, c.crtc, dig, encoder_mode::DP, panel_bpc(8)),
+        select_crtc_source(crev, c.crtc, dig, c.output.encoder_mode(), panel_bpc(8)),
     )?;
     run(hw, cmd::SELECT_CRTC_SOURCE, &a, "SelectCRTC_Source")?;
     if let Some(Some(w)) = fmt_write(crtc, 8) {
@@ -363,9 +432,11 @@ pub fn modeset<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<ModesetRep
     let lb_size = bandwidth(hw, c)?;
 
     // encoder mode_set: encoder DPMS off, interleave.
-    encoder(hw, revs, &s, encoder_action::DP_VIDEO_OFF, "DP video off")?;
-    hw.step("sink D3");
-    let _ = dpcd_writeb(hw, addr::SET_POWER, SET_POWER_D3);
+    if dp {
+        encoder(hw, revs, &s, encoder_action::DP_VIDEO_OFF, "DP video off")?;
+        hw.step("sink D3");
+        let _ = dpcd_writeb(hw, addr::SET_POWER, SET_POWER_D3);
+    }
     transmitter(hw, revs, &s, tx_action::DISABLE, 0, "transmitter off")?;
     let interlaced = c.mode.flags & flags::INTERLACE != 0;
     let w = interleave_write(crtc, interlaced).ok_or(ModesetError::BadOutput("CRTC"))?;
@@ -396,10 +467,10 @@ pub fn modeset<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<ModesetRep
         "DIG panel mode",
     )?;
     transmitter(hw, revs, &s, tx_action::ENABLE, 0, "transmitter enable")?;
-    hw.step("link training");
-    let trained = link_train_with(&mut Source { hw, revs, setup: s }, &c.caps, c.link, false)
-        .map_err(ModesetError::Train)?;
-    encoder(hw, revs, &s, encoder_action::DP_VIDEO_ON, "DP video on")?;
+    let trained = match c.output {
+        Output::Dp { caps, link } => Some(train(hw, revs, &s, &caps, link)?),
+        Output::Tmds => None,
+    };
     Ok(ModesetReport {
         dig,
         pll_id,

@@ -12,7 +12,9 @@ use amdgpu_logic::display::dp::aux::{AuxChannel, AuxError, AuxMsg, AuxReply};
 use amdgpu_logic::display::dp::dpcd::{LinkConfig, ReceiverCaps};
 use amdgpu_logic::display::dp::train::TrainError;
 use amdgpu_logic::display::mode::{flags, Mode};
-use amdgpu_logic::display::modeset::seq::{modeset, pick_dig, Clocks, ModesetConfig, PPLL_INVALID};
+use amdgpu_logic::display::modeset::seq::{
+    modeset, pick_dig, Clocks, ModesetConfig, Output, PPLL_INVALID,
+};
 use amdgpu_logic::display::modeset::{DisplayHw, ModesetError};
 use amdgpu_logic::display::pipe::reg;
 use amdgpu_logic::display::pll::PllLimits;
@@ -171,10 +173,12 @@ fn config(hw: &Hw) -> ModesetConfig {
         connector_object_id: 19,
         hpd: Some(1),
         mode: mode_1080p(),
-        caps: ReceiverCaps::new(raw),
-        link: LinkConfig {
-            lanes: 4,
-            rate_khz: 270_000,
+        output: Output::Dp {
+            caps: ReceiverCaps::new(raw),
+            link: LinkConfig {
+                lanes: 4,
+                rate_khz: 270_000,
+            },
         },
         surface: Surface {
             address: 0xF4_0100_0000,
@@ -219,7 +223,10 @@ fn full_sequence_in_linux_order() {
     assert_eq!((r.dig, r.pll_id), (0, 2));
     assert_eq!(r.adjusted.clock_khz, 270_000);
     assert_eq!(r.lb_size, 8192 * 2);
-    assert_eq!(r.trained.config, c.link);
+    let Output::Dp { link, .. } = c.output else {
+        panic!()
+    };
+    assert_eq!(r.trained.unwrap().config, link);
     assert!(r.dividers.is_some());
     let order = [
         "VGA render off",
@@ -432,4 +439,105 @@ fn failures() {
         modeset(&mut hw, &c),
         Err(ModesetError::Surface(_))
     ));
+}
+
+/// The Mac Pro's monitor: 1920x1080@60 CVT-RB from its EDID, over TMDS.
+fn tmds_config(hw: &Hw) -> ModesetConfig {
+    let mut c = config(hw);
+    c.encoder_object_id = 0x2221;
+    c.hpd = Some(3);
+    c.output = Output::Tmds;
+    c.mode = Mode {
+        clock: 138_500,
+        hdisplay: 1920,
+        hsync_start: 1968,
+        hsync_end: 2000,
+        htotal: 2080,
+        vdisplay: 1080,
+        vsync_start: 1083,
+        vsync_end: 1088,
+        vtotal: 1111,
+        flags: flags::PHSYNC | flags::NVSYNC,
+    };
+    c
+}
+
+fn tmds_hw() -> Hw {
+    let mut hw = Hw::new();
+    // AdjustDisplayPll hands the pixel clock back
+    hw.adjust_out = 13_850u32.to_le_bytes().to_vec();
+    hw.adjust_out.resize(8, 0);
+    hw
+}
+
+#[test]
+fn tmds_sequence_has_no_dp_steps() {
+    let mut hw = tmds_hw();
+    let c = tmds_config(&hw);
+    let r = modeset(&mut hw, &c).unwrap();
+    // UNIPHY2 link B is DIG 5; TMDS takes PPLL2, never the DP clock's PLL
+    assert_eq!((r.dig, r.pll_id), (5, 1));
+    assert_eq!(r.adjusted.clock_khz, 138_500);
+    assert_eq!(r.trained, None);
+    assert!(r.dividers.is_some());
+    for dp_only in ["DP video off", "sink D3", "link training", "DP video on"] {
+        assert!(!hw.steps.contains(&dp_only), "{dp_only}");
+    }
+    let tail = [
+        "unlock",
+        "DIG setup",
+        "DIG panel mode",
+        "transmitter enable",
+    ];
+    assert_eq!(hw.steps[hw.steps.len() - tail.len()..], tail);
+    // only setup and panel mode reach the DIG encoder, and no AUX at all
+    assert_eq!(hw.dig_actions(), [0x0F, 0x10]);
+    assert!(hw.sink.log.is_empty());
+}
+
+#[test]
+fn tmds_table_arguments() {
+    let mut hw = tmds_hw();
+    let c = tmds_config(&hw);
+    modeset(&mut hw, &c).unwrap();
+    let t = hw.tables();
+    let find = |i: usize| t.iter().find(|(x, _)| *x == i).unwrap().1.clone();
+    // AdjustDisplayPll v1.3: pixel clock / 10, UNIPHY2, DVI, coherent
+    assert_eq!(
+        find(cmd::ADJUST_DISPLAY_PLL),
+        [0x1A, 0x36, 0x21, 2, 0x20, 0, 0, 0]
+    );
+    // SelectCRTC_Source: CRTC 0 <- DIG6, DVI
+    assert_eq!(find(cmd::SELECT_CRTC_SOURCE), [0, 0x0D, 2, 0]);
+    // the CRTC's SetPixelClock: 13850, PPLL2, UNIPHY2, DVI
+    let pcs: Vec<_> = t
+        .iter()
+        .filter(|(i, _)| *i == cmd::SET_PIXEL_CLOCK)
+        .collect();
+    assert_eq!(pcs[1].1[..4], 13_850u32.to_le_bytes());
+    assert_eq!(pcs[1].1[8..11], [1, 0x21, 2]);
+    // DIG encoder v4 setup: pixel clock, DIG 5, DVI, 4 lanes, 8 bpc, HPD 4
+    let enc = find(cmd::DIG_ENCODER_CONTROL);
+    assert_eq!(enc, [0x1A, 0x36, 0x50, 0x0F, 2, 4, 2, 4]);
+    // transmitter v1.5: INIT, disable, enable. Enable: pixel clock, PHY 5,
+    // 4 lanes, DP connector, DVI, coherent | PPLL2 << 2 | HPD 4 << 4, DIG 5
+    let tx: Vec<_> = t
+        .iter()
+        .filter(|(i, _)| *i == cmd::UNIPHY_TRANSMITTER_CONTROL)
+        .map(|(_, a)| a.clone())
+        .collect();
+    assert_eq!(tx.iter().map(|a| a[3]).collect::<Vec<_>>(), [7, 0, 1]);
+    assert_eq!(tx[2], [0x1A, 0x36, 5, 1, 4, 19, 2, 0x46, 1 << 5, 0, 0, 0]);
+}
+
+#[test]
+fn tmds_clock_over_single_link_is_refused() {
+    let mut hw = tmds_hw();
+    let mut c = tmds_config(&hw);
+    c.mode.clock = 165_001;
+    assert!(matches!(
+        modeset(&mut hw, &c),
+        Err(ModesetError::BadOutput(_))
+    ));
+    assert!(hw.tables().is_empty());
 }

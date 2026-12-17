@@ -20,7 +20,7 @@ use std::time::Duration;
 use amdgpu_logic::atom::{Interpreter, VbiosImage};
 use amdgpu_logic::display::dp::atom_aux::{status_names, AtomAux, HPD_NONE};
 use amdgpu_logic::display::dp::aux::{request, AuxChannel, AuxMsg};
-use amdgpu_logic::display::dp::dpcd::{link_config, LinkConfig, ReceiverCaps};
+use amdgpu_logic::display::dp::dpcd::link_config;
 use amdgpu_logic::display::dp::probe::{probe_sink, SinkProbe};
 use amdgpu_logic::display::edid::Edid;
 use amdgpu_logic::display::hpd::{hpd_enable_write, hpd_regs, hpd_sense};
@@ -30,7 +30,7 @@ use amdgpu_logic::display::modeset::atom_hw::AtomDisplayHw;
 use amdgpu_logic::display::modeset::init::{
     set_display_clock, transmitter_init, vga_render_off, InitOutput,
 };
-use amdgpu_logic::display::modeset::seq::pick_dig;
+use amdgpu_logic::display::modeset::seq::{pick_dig, Output};
 use amdgpu_logic::display::vbios::{
     display_clocks, display_paths, ConnectorType, DisplayClocks, DisplayPath,
 };
@@ -43,16 +43,15 @@ pub const STOP_AFTER: &str = "/etc/amdgpud/stop-after";
 /// HPD connection timer is 2.5 ms by default: give the pin time to settle.
 const HPD_SETTLE: Duration = Duration::from_millis(20);
 
-/// A DP sink M1a read, with what M1b needs to light it.
+/// A sink M1a read, with what M1b needs to light it.
 pub struct Found {
     /// Its VBIOS display path.
     pub path: DisplayPath,
-    /// Its receiver capabilities.
-    pub caps: ReceiverCaps,
     /// The mode chosen from its EDID.
     pub mode: Mode,
-    /// The link that carries the mode.
-    pub link: LinkConfig,
+    /// DisplayPort (receiver capabilities and the link that carries the
+    /// mode) or TMDS.
+    pub output: Output,
 }
 
 /// What happened on one DP connector.
@@ -62,7 +61,7 @@ enum Outcome {
     /// DPCD and EDID read (and the mode fits a link, if `Some`).
     Read(Option<Box<Found>>),
     /// An HDMI/DVI sink's EDID read over DDC.
-    ReadDdc,
+    ReadDdc(Box<Found>),
     /// A sink is there but the probe failed.
     Failed,
 }
@@ -109,7 +108,10 @@ pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>, init: bool) -> Option<Found
                 read += 1;
                 found = found.or(f);
             }
-            Outcome::ReadDdc => ddc += 1,
+            Outcome::ReadDdc(f) => {
+                ddc += 1;
+                found = found.or(Some(f));
+            }
             Outcome::Failed => failed += 1,
         }
     }
@@ -262,10 +264,13 @@ fn probe_dp(
     }
     match aux.sink_type() {
         Ok(t) if !m1_ddc::is_dp_sink(t) => {
-            return if m1_ddc::probe(mmio, i, &ddc, t, max_clock_10khz) {
-                Outcome::ReadDdc
-            } else {
-                Outcome::Failed
+            return match m1_ddc::probe(mmio, i, &ddc, t, max_clock_10khz) {
+                Some(mode) => Outcome::ReadDdc(Box::new(Found {
+                    path: p.clone(),
+                    mode,
+                    output: Output::Tmds,
+                })),
+                None => Outcome::Failed,
             };
         }
         Ok(t) => log::info!("amdgpud: M1a path {i}: DPEncoderService sink type {t}"),
@@ -358,8 +363,7 @@ fn report(i: usize, path: &DisplayPath, pr: &SinkProbe, max_clock_10khz: u32) ->
     );
     Outcome::Read(Some(Box::new(Found {
         path: path.clone(),
-        caps: *c,
         mode,
-        link,
+        output: Output::Dp { caps: *c, link },
     })))
 }

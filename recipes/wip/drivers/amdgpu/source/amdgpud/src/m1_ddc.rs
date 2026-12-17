@@ -2,10 +2,11 @@
 //! DP++ connector through a passive adapter. The VBIOS names the sink
 //! type; AUX would only answer NON_AUX_MODE, so the EDID is read over the
 //! connector's DDC lines, bit-banged through their GPIO registers.
-use amdgpu_logic::display::cea::hdmi_info;
+use amdgpu_logic::display::cea::{detailed_modes, hdmi_info};
 use amdgpu_logic::display::ddc::{read_edid, GpioLines};
 use amdgpu_logic::display::edid::Edid;
-use amdgpu_logic::display::limits::{ModeLimits, MAX_DVI_SINGLE_LINK_KHZ, MAX_HDMI_KHZ};
+use amdgpu_logic::display::limits::{validate, ModeLimits, MAX_DVI_SINGLE_LINK_KHZ, MAX_HDMI_KHZ};
+use amdgpu_logic::display::mode::{flags, Mode};
 use amdgpu_logic::display::vbios::I2cBus;
 
 use crate::mmio::Mmio;
@@ -31,8 +32,31 @@ fn sink_name(sink_type: u8) -> &'static str {
     }
 }
 
-/// Read and report the sink's EDID over DDC; whether it was read.
-pub fn probe(mmio: &mut Mmio, i: usize, ddc: &I2cBus, sink_type: u8, max_clock_10khz: u32) -> bool {
+/// The largest progressive timing the EDID lists in full (base block and
+/// CEA extensions) that passes `limits`, the faster refresh on a tie;
+/// else `Edid::choose_mode`'s pick from the standard timings.
+fn pick_mode(edid: &Edid, blocks: &[[u8; 128]], limits: &ModeLimits) -> Mode {
+    let listed = edid
+        .preferred
+        .into_iter()
+        .chain(edid.detailed.iter().copied());
+    let extra = blocks.iter().skip(1).flat_map(|b| detailed_modes(b));
+    listed
+        .chain(extra)
+        .filter(|m| m.flags & flags::INTERLACE == 0 && validate(m, limits).is_ok())
+        .max_by_key(|m| (m.hdisplay * m.vdisplay, m.refresh_hz()))
+        .unwrap_or_else(|| edid.choose_mode(limits))
+}
+
+/// Read and report the sink's EDID over DDC; the mode to drive it with,
+/// `None` if the EDID could not be read.
+pub fn probe(
+    mmio: &mut Mmio,
+    i: usize,
+    ddc: &I2cBus,
+    sink_type: u8,
+    max_clock_10khz: u32,
+) -> Option<Mode> {
     log::info!(
         "amdgpud: M1a path {i}: not a DisplayPort sink ({} adapter, type {sink_type}): reading EDID over DDC (clock {:#06x} bit {:#x}, data {:#06x} bit {:#x})",
         sink_name(sink_type),
@@ -49,17 +73,15 @@ pub fn probe(mmio: &mut Mmio, i: usize, ddc: &I2cBus, sink_type: u8, max_clock_1
         Ok(b) => b,
         Err(e) => {
             log::error!("amdgpud: M1a path {i}: EDID over DDC failed: {e}");
-            return false;
+            return None;
         }
     };
-    let Some(base) = blocks.first() else {
-        return false;
-    };
+    let base = blocks.first()?;
     let edid = match Edid::parse(base) {
         Ok(e) => e,
         Err(e) => {
             log::error!("amdgpud: M1a path {i}: EDID does not parse: {e:?}; block {base:02x?}");
-            return false;
+            return None;
         }
     };
     log::info!(
@@ -84,13 +106,16 @@ pub fn probe(mmio: &mut Mmio, i: usize, ddc: &I2cBus, sink_type: u8, max_clock_1
         hdmi.and_then(|h| h.max_tmds_khz)
             .map_or(String::new(), |m| format!(" (its maximum {m} kHz)")),
     );
-    let mode = edid.choose_mode(&ModeLimits::dce6(max_clock_10khz, Some(limit), false));
+    // The modeset drives DVI signalling on one link, whatever the sink takes.
+    let driven = limit.min(MAX_DVI_SINGLE_LINK_KHZ);
+    let limits = ModeLimits::dce6(max_clock_10khz, Some(driven), false);
+    let mode = pick_mode(&edid, &blocks, &limits);
     log::info!(
-        "amdgpud: M1a path {i}: mode {}x{}@{} ({} kHz) over TMDS (no modeset path for it yet)",
+        "amdgpud: M1a path {i}: mode {}x{}@{} ({} kHz) over single-link TMDS (limit {driven} kHz)",
         mode.hdisplay,
         mode.vdisplay,
         mode.refresh_hz(),
         mode.clock
     );
-    true
+    Some(mode)
 }

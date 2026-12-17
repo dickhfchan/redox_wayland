@@ -17,7 +17,7 @@ use amdgpu_logic::display::dp::aux::{AuxChannel, AuxError, AuxMsg, AuxReply};
 use amdgpu_logic::display::dp::dpcd::{addr, LinkStatus, LINK_STATUS_SIZE};
 use amdgpu_logic::display::dp::xfer::dpcd_read;
 use amdgpu_logic::display::modeset::atom_hw::AtomDisplayHw;
-use amdgpu_logic::display::modeset::seq::{modeset, pick_dig, Clocks, ModesetConfig};
+use amdgpu_logic::display::modeset::seq::{modeset, pick_dig, Clocks, ModesetConfig, Output};
 use amdgpu_logic::display::modeset::{DisplayHw, ModesetError};
 use amdgpu_logic::display::regs::CRTC_OFFSETS;
 use amdgpu_logic::display::surface::{PixelFormat, Surface};
@@ -148,7 +148,7 @@ fn light(
     found: Option<&Found>,
     clocks: &info::Clocks,
 ) -> Result<String, String> {
-    let f = found.ok_or("M1a found no DP sink whose mode fits its link")?;
+    let f = found.ok_or("M1a found no sink it can drive")?;
     let encoder = f
         .path
         .encoders
@@ -187,8 +187,7 @@ fn light(
         connector_object_id: f.path.connector_object_id(),
         hpd,
         mode: f.mode,
-        caps: f.caps,
-        link: f.link,
+        output: f.output,
         surface,
         pll: dc.ppll,
         dp_extclk: dc.dp_extclk != 0,
@@ -198,13 +197,15 @@ fn light(
             mclk: clocks.memory,
         }),
     };
+    let how = match c.output {
+        Output::Dp { link, .. } => format!("DP link {} kHz x{}", link.rate_khz, link.lanes),
+        Output::Tmds => "single-link TMDS (DVI signalling)".into(),
+    };
     log::info!(
-        "amdgpud: M1b modeset: CRTC {CRTC}, encoder {encoder:#06x}, {}x{} {} kHz, link {} kHz x{}, dispclk {} x10 kHz, DP ext clock {}",
+        "amdgpud: M1b modeset: CRTC {CRTC}, encoder {encoder:#06x}, {}x{} {} kHz, {how}, dispclk {} x10 kHz, DP ext clock {}",
         c.mode.hdisplay,
         c.mode.vdisplay,
         c.mode.clock,
-        c.link.rate_khz,
-        c.link.lanes,
         dc.default_dispclk,
         dc.dp_extclk
     );
@@ -230,28 +231,37 @@ fn light(
         r.trained
     );
 
-    let mut st = [0u8; LINK_STATUS_SIZE];
-    dpcd_read(&mut hw, addr::LANE0_1_STATUS, &mut st).map_err(|e| format!("link status: {e}"))?;
-    let status = LinkStatus::new(st);
-    let lanes = r.trained.config.lanes;
     let off = CRTC_OFFSETS[usize::from(CRTC)];
     let f0 = mmio.rreg(CRTC_STATUS_FRAME_COUNT + off);
     std::thread::sleep(FRAME_WAIT);
     let f1 = mmio.rreg(CRTC_STATUS_FRAME_COUNT + off);
-    log::info!("amdgpud: M1b link status {st:02x?}; CRTC frame count {f0} -> {f1}");
-    if !(status.cr_ok(lanes) && status.eq_ok(lanes)) {
-        return Err(format!("link lost training after video on: {st:02x?}"));
-    }
+    log::info!("amdgpud: M1b CRTC frame count {f0} -> {f1}");
+    let over = match r.trained {
+        Some(t) => {
+            // Reads the DPCD through `hw`'s AUX channel.
+            let mut interp = Interpreter::new(image);
+            let mut hw = AtomDisplayHw::new(image, &mut interp, mmio, ddc.i2c_id, hpd_id);
+            let mut st = [0u8; LINK_STATUS_SIZE];
+            dpcd_read(&mut hw, addr::LANE0_1_STATUS, &mut st)
+                .map_err(|e| format!("link status: {e}"))?;
+            log::info!("amdgpud: M1b link status {st:02x?}");
+            let status = LinkStatus::new(st);
+            let lanes = t.config.lanes;
+            if !(status.cr_ok(lanes) && status.eq_ok(lanes)) {
+                return Err(format!("link lost training after video on: {st:02x?}"));
+            }
+            format!("{lanes} DP lane(s) at {} kHz", t.config.rate_khz)
+        }
+        None => "single-link TMDS (DVI signalling)".into(),
+    };
     if f1 == f0 {
         return Err(format!("CRTC {CRTC} frame counter stuck at {f0}"));
     }
     Ok(format!(
-        "{}x{}@{} on DIG {} over {} lane(s) at {} kHz, CRTC counting frames; the monitor should show colour bars over a grey ramp inside a white border",
+        "{}x{}@{} on DIG {} over {over}, CRTC counting frames; the monitor should show colour bars over a grey ramp inside a white border",
         c.mode.hdisplay,
         c.mode.vdisplay,
         c.mode.refresh_hz(),
-        r.dig,
-        lanes,
-        r.trained.config.rate_khz
+        r.dig
     ))
 }

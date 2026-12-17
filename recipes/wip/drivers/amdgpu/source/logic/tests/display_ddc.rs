@@ -9,7 +9,7 @@ mod edid_fixture;
 
 use std::collections::HashMap;
 
-use amdgpu_logic::display::cea::hdmi_info;
+use amdgpu_logic::display::cea::{detailed_modes, hdmi_info};
 use amdgpu_logic::display::ddc::{
     read_edid, transfer, DdcError, GpioLines, I2cError, I2cLines, Msg, EDID_TRIES,
 };
@@ -254,4 +254,29 @@ fn gpio_lines_mask_the_pins_while_held() {
     assert!(lines.sda());
     drop(lines);
     assert_eq!(pins.regs[&MASK], 0);
+}
+
+#[test]
+fn cea_detailed_timings() {
+    // 1920x1080@60 CVT-RB, as in the Mac Pro monitor's extension block
+    let dtd = [
+        0x1A, 0x36, 0x80, 0xA0, 0x70, 0x38, 0x1F, 0x40, 0x30, 0x20, 0x35, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x1A,
+    ];
+    let mut b = cea_block();
+    let at = usize::from(b[2]);
+    b[at..at + 18].copy_from_slice(&dtd);
+    let modes = detailed_modes(&b);
+    assert_eq!(modes.len(), 1);
+    let m = modes[0];
+    assert_eq!((m.clock, m.hdisplay, m.vdisplay), (138_500, 1920, 1080));
+    assert_eq!((m.htotal, m.vtotal), (2080, 1111));
+    // no DTDs, not CEA, and an offset past the block
+    assert!(detailed_modes(&cea_block()).is_empty());
+    assert!(detailed_modes(&[0x70; 128]).is_empty());
+    let mut bad = cea_block();
+    bad[2] = 200;
+    assert!(detailed_modes(&bad).is_empty());
+    bad[2] = 2;
+    assert!(detailed_modes(&bad).is_empty());
 }
