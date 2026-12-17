@@ -1,0 +1,78 @@
+diff --git a/src/header/netdb/lookup.rs b/src/header/netdb/lookup.rs
+index 17dbfd86..7643d823 100644
+--- a/src/header/netdb/lookup.rs
++++ b/src/header/netdb/lookup.rs
+@@ -139,31 +139,52 @@ fn lookup_host_uncached(host: &str, dns_addr: u32) -> Result<(LookupHost, u32),
+ 
+     let sock = Sys::socket(AF_INET, SOCK_DGRAM, i32::from(IPPROTO_UDP))?;
+ 
+-    let timeout = sys_select::timeval {
+-        tv_sec: 7, // TODO: hardcoded, make it configurable?
+-        tv_usec: 0,
+-    };
++    // A lost UDP datagram (common on Wi-Fi) must not fail the lookup, nor may a
++    // slow upstream server: ask again after each wait, waiting longer each time
++    // (14 s in all, more than the single 7 s wait this replaces). Every query
++    // carries the same id, so a late answer to an earlier one still counts
++    const DNS_WAIT_SECS: [i64; 3] = [2, 4, 8];
+ 
+     let _ = Sys::connect(sock, &dest)?;
+-    let _ = Sys::setsockopt(
+-        sock,
+-        sys_socket::constants::SOL_SOCKET,
+-        sys_socket::constants::SO_RCVTIMEO,
+-        unsafe {
+-            core::slice::from_raw_parts(
+-                (&raw const timeout).cast::<u8>(),
+-                core::mem::size_of::<sys_select::timeval>(),
+-            )
+-        },
+-    );
+-
+-    Sys::sendto(sock, &packet_data, 0, None)?;
+ 
+     let mut buf = vec![0u8; 65536];
+-
+-    let (count, _srcaddr_len) = Sys::recvfrom(sock, Out::from_mut(&mut buf), 0, None)?;
+-
+-    let response = Dns::parse(&buf[..count]).map_err(|_| Errno(EINVAL))?;
++    let mut response = None;
++    let mut last_err = Errno(EINVAL);
++    'attempts: for wait_secs in DNS_WAIT_SECS {
++        let timeout = sys_select::timeval {
++            tv_sec: wait_secs,
++            tv_usec: 0,
++        };
++        let _ = Sys::setsockopt(
++            sock,
++            sys_socket::constants::SOL_SOCKET,
++            sys_socket::constants::SO_RCVTIMEO,
++            unsafe {
++                core::slice::from_raw_parts(
++                    (&raw const timeout).cast::<u8>(),
++                    core::mem::size_of::<sys_select::timeval>(),
++                )
++            },
++        );
++        Sys::sendto(sock, &packet_data, 0, None)?;
++        // Skip replies to an earlier attempt or query; stop at the timeout
++        loop {
++            match Sys::recvfrom(sock, Out::from_mut(&mut buf), 0, None) {
++                Ok((count, _srcaddr_len)) => match Dns::parse(&buf[..count]) {
++                    Ok(reply) if reply.transaction_id == tid => {
++                        response = Some(reply);
++                        break 'attempts;
++                    }
++                    _ => continue,
++                },
++                Err(err) => {
++                    last_err = err;
++                    continue 'attempts;
++                }
++            }
++        }
++    }
++    let response = response.ok_or(last_err)?;
+     let mut min_ttl = u32::MAX;
+     let addrs: Vec<_> = response
+         .answers

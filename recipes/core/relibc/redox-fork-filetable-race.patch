@@ -1,0 +1,153 @@
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -1022,18 +1022,66 @@
+     }
+ }
+ 
+-/// CoW-duplicate the current address space (the moment the child's memory is
+-/// snapshotted). The file table locks and the allocator are held across the snapshot,
+-/// in the same order the rest of relibc takes them (file table, then allocator), and
+-/// nothing allocates while the allocator is held. The child releases its inherited
+-/// copies of these locks (`child_hook_common` and relibc's `fork`).
+-fn snapshot_addr_space(cur_addr_space_fd: &FdGuardUpper) -> Result<FdGuardUpper> {
++/// Snapshot the file table and CoW-duplicate the current address space, in one section
++/// under the file table locks, so the child's kernel file table and its copy of relibc's
++/// file table (in the snapshotted memory) agree. If another thread could open or close a
++/// file between the two, the child would see a slot as free that its kernel table still
++/// holds (and get EEXIST when it next allocates there), or the reverse.
++///
++/// The allocator is held across the address space snapshot, in the same order the rest
++/// of relibc takes the locks (file table, then allocator), and nothing allocates while it
++/// is held. The child releases its inherited copies of these locks (`child_hook_common`
++/// and relibc's `fork`). `set_new_filetable` gets the new file table's fd, and must store
++/// it where the child will find it before its memory is snapshotted; it must not allocate
++/// or touch the file table.
++fn snapshot_filetable_and_addr_space(
++    cur_filetable_fd: &FdGuardUpper,
++    cur_addr_space_fd: &FdGuardUpper,
++    set_new_filetable: impl FnOnce(usize),
++) -> Result<(FdGuardUpper, FdGuardUpper)> {
+     let _siglock = crate::signal::tmp_disable_signals();
+     let filetable = crate::current_filetable();
+     let mut inner = filetable.inner.lock();
+     let sync_fd = filetable.fd.lock();
++
++    // Like `dup_into_upper`, with the file table locks already held.
++    fn dup_locked(
++        inner: &mut crate::sys::FdTblInner,
++        sync_fd: Option<&FdGuardUpper>,
++        src: usize,
++        name: &[u8],
++    ) -> Result<usize> {
++        let out = inner.insert_upper(0, sync_fd)? | syscall::UPPER_FDTBL_TAG;
++        let res = unsafe {
++            syscall::syscall4(syscall::SYS_DUP_INTO, src, name.as_ptr() as usize, name.len(), out)
++        };
++        if let Err(err) = res {
++            let _ = inner.remove(out);
++            return Err(err);
++        }
++        Ok(out)
++    }
++
++    // The kernel copy of the file table: from here until the address space snapshot
++    // no other thread can change either table.
++    let new_filetable = dup_locked(
++        &mut *inner,
++        sync_fd.as_ref(),
++        cur_filetable_fd.as_raw_fd(),
++        b"copy",
++    )?;
++    set_new_filetable(new_filetable);
++
+     // May grow the table, so do it before taking the allocator.
+-    let out = inner.insert_upper(0, sync_fd.as_ref())? | syscall::UPPER_FDTBL_TAG;
++    let out = match inner.insert_upper(0, sync_fd.as_ref()) {
++        Ok(idx) => idx | syscall::UPPER_FDTBL_TAG,
++        Err(err) => {
++            drop(sync_fd);
++            drop(inner);
++            drop(FdGuard::new(new_filetable).to_upper());
++            return Err(err);
++        }
++    };
+ 
+     let name = b"exclusive";
+     fork_alloc_hook(true);
+@@ -1048,13 +1096,19 @@
+     };
+     fork_alloc_hook(false);
+ 
+-    drop(sync_fd);
+     if let Err(err) = res {
+         let _ = inner.remove(out);
++        drop(sync_fd);
++        drop(inner);
++        drop(FdGuard::new(new_filetable).to_upper());
+         return Err(err);
+     }
++    drop(sync_fd);
+     drop(inner);
+-    FdGuard::new(out).to_upper()
++    Ok((
++        FdGuard::new(new_filetable).to_upper()?,
++        FdGuard::new(out).to_upper()?,
++    ))
+ }
+ 
+ /// Called first thing in a forked child: the parent held the file table spinlocks and
+@@ -1205,17 +1259,16 @@
+ 
+         // Copy existing files into new file table, but do not reuse the same file table (i.e. new
+         // parent FDs will not show up for the child).
+-        let scratchpad = {
++        // The new file table is copied together with the address space (see
++        // `snapshot_filetable_and_addr_space`), which fills in `new_filetable_fd`.
++        let mut scratchpad = {
+             cur_filetable_fd = cur_thr_fd.dup_into_upper(b"filetable-binary")?;
+-            new_filetable_fd = cur_filetable_fd.dup_into_upper(b"copy")?;
+ 
+-            // This must be done before the address space is copied.
+             let proc_fd = new_proc_fd.as_ref().map_or(usize::MAX, |p| p.as_raw_fd());
+-            //let _ = syscall::write(1, alloc::format!("FDTBL{}PROC{}THR{}\n", *cur_filetable_fd, proc_fd, *new_thr_fd).as_bytes());
+ 
+             ForkScratchpad {
+                 cur_filetable_fd: cur_filetable_fd.as_raw_fd(),
+-                new_filetable_fd: new_filetable_fd.as_raw_fd(),
++                new_filetable_fd: usize::MAX,
+                 new_proc_fd: proc_fd,
+                 new_thr_fd: new_thr_fd.as_raw_fd(),
+             }
+@@ -1229,18 +1282,26 @@
+             let scratchpad_ptr: *const ForkScratchpad = &raw const scratchpad;
+             scratchpad_ptr as usize
+         };
+-        #[cfg(target_arch = "x86")]
+-        unsafe {
+-            let scratchpad_ptr = initial_rsp.cast::<ForkScratchpad>();
+-            scratchpad_ptr.write(scratchpad);
+-        }
++        let scratchpad_ptr: *mut ForkScratchpad = &raw mut scratchpad;
+ 
+         // CoW-duplicate address space.
+         {
+             let new_addr_space_sel_fd = new_thr_fd.dup_into_upper(b"current-addrspace")?;
+ 
+             let cur_addr_space_fd = cur_thr_fd.dup_into_upper(b"addrspace")?;
+-            let new_addr_space_fd = snapshot_addr_space(&cur_addr_space_fd)?;
++            let (new_ft, new_addr_space_fd) = snapshot_filetable_and_addr_space(
++                &cur_filetable_fd,
++                &cur_addr_space_fd,
++                |new_ft| unsafe {
++                    // Written before the child's memory is snapshotted, where it reads it.
++                    (&raw mut (*scratchpad_ptr).new_filetable_fd).write_volatile(new_ft);
++                    #[cfg(target_arch = "x86")]
++                    initial_rsp
++                        .cast::<ForkScratchpad>()
++                        .write_volatile(scratchpad_ptr.read());
++                },
++            )?;
++            new_filetable_fd = new_ft;
+ 
+             remap_shared_grants(cur_thr_fd, &cur_addr_space_fd, &new_addr_space_fd)?;
+             #[cfg(any(

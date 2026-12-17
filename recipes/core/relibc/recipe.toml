@@ -30,6 +30,14 @@ patches = [
     # fork: other threads mapping/unmapping while fork lists the parent's shared grants
     # made fork fail with EINVAL/EEXIST/EBADF; skip such grants and re-read until stable
     "redox-fork-grant-race.patch",
+    # DNS: ask again after 2, 4 and 8 s (a lost query or a slow upstream), and skip
+    # replies to other queries
+    "redox-dns-retry.patch",
+    # fork: copy the file table under the same lock as the address space snapshot; a
+    # file closed by another thread in between left the child's kernel table holding a
+    # slot its relibc table thought free, and its next open/dup there failed with EEXIST
+    # (cosmic-panel's dock applets)
+    "redox-fork-filetable-race.patch",
 ]
 
 [build]
