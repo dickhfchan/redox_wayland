@@ -151,6 +151,8 @@ int kpi_wl_connect_open(void *dev, const char *ssid)
 
 int kpi_wl_disconnect(void *dev) { return wl_ioc(dev, WLC_DISASSOC, NULL, 0, 1); }
 
+int kpi_wl_set_power_save(void *dev, int on) { return set_int(dev, WLC_SET_PM, on ? PM_FAST : PM_OFF); }
+
 int kpi_wl_status(void *dev, struct kpi_wl_status *st)
 {
 	u8 bssid[6] = { 0 };

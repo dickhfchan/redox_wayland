@@ -18,6 +18,10 @@ patches = [
     # xhcid: data-endpoint transfers on worker threads, so a quiet USB device
     # (a keyboard's interrupt IN read) can't stall the usb scheme for everyone
     "redox-xhcid-endpoint-workers.patch",
+    # dhcpd: resend until the server answers (the Wi-Fi link comes up after dhcpd
+    # starts), ignore replies to other transactions, and write the DHCP name
+    # server to /etc/net/dns, which relibc's resolver reads
+    "redox-dhcpd.patch",
 ]
 
 [build]

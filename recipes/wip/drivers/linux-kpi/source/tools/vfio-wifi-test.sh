@@ -3,7 +3,7 @@
 # Redox VM (VFIO) for a fixed time, then gives it back to Linux's wl driver
 # and reconnects, whatever happens in between.
 #
-#   sudo tools/vfio-wifi-test.sh [seconds]      (default 300; 0 = hand-back test only)
+#   sudo tools/vfio-wifi-test.sh [seconds]      (default 480; 0 = hand-back test only)
 #
 # The host is offline while the VM has the card. The Wi-Fi network and
 # passphrase come from NetworkManager's active connection, are written to
@@ -12,7 +12,7 @@
 # card back to Linux.
 set -euo pipefail
 
-DURATION="${1:-300}"            # 0: only take the card and give it back (no VM)
+DURATION="${1:-480}"            # 0: only take the card and give it back (no VM); ends early at RESULT
 DEV=0000:0d:00.0                 # BCM4360 on the Mac Pro 2013
 ROOT="$(cd "$(dirname "$0")/../../../../../.." && pwd)"   # redox checkout
 IMG="${ROOT}/build/x86_64/cosmic-dev/harddrive.img"
@@ -110,7 +110,7 @@ echo "${DEV}" > /sys/bus/pci/drivers_probe
 
 if [ "${DURATION}" = 0 ]; then say "hand-back test: no VM"; sleep 3; exit 0; fi
 
-qemu-system-x86_64 -name "redox wifi test" -machine q35 -enable-kvm -cpu host -smp 4 -m 8192 \
+qemu-system-x86_64 -name "redox wifi test" -machine q35 -enable-kvm -cpu host -smp 2 -m 8192 \
     -bios /usr/share/ovmf/OVMF.fd -serial "file:${SERIAL}" -display none -vga std -nic none \
     -device qemu-xhci \
     -drive "file=${IMG},format=raw,if=none,id=drv0" -device nvme,drive=drv0,serial=NVME_SERIAL \

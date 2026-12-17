@@ -7,12 +7,13 @@ use std::os::fd::AsRawFd;
 
 use driver_network::NetworkScheme;
 use event::{user_data, EventQueue};
-use pcid_interface::irq_helpers::pci_allocate_interrupt_vector;
+use pcid_interface::irq_helpers::{pci_try_allocate_interrupt_vector, InterruptMethod};
 use pcid_interface::PciFunctionHandle;
 
 mod adapter;
 mod ffi;
 mod plat;
+mod stats;
 mod supplicant;
 mod wifi;
 
@@ -37,7 +38,16 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     common::setup_logging("net", "pci", &name, common::output_level(), common::file_level());
     log::info!(" + Broadcom wl {}", pcid_handle.config().func.display());
 
-    let vector = pci_allocate_interrupt_vector(&mut pcid_handle, "wl-kpid");
+    // pcid takes MSI-X, then MSI, then the INTx pin (the "IRQ" in the line
+    // above is the pin's line, printed either way): say which one it was
+    let Some((vector, method)) = pci_try_allocate_interrupt_vector(&mut pcid_handle, "wl-kpid") else {
+        log::error!("no interrupt: the device has neither MSI nor an INTx line");
+        std::process::exit(1);
+    };
+    match method {
+        InterruptMethod::Msi => log::info!("interrupts: MSI"),
+        InterruptMethod::Intx => log::info!("interrupts: INTx (no MSI capability); the line may be shared"),
+    }
     let irq = vector.irq_handle().try_clone().expect("wl-kpid: IRQ handle");
     let mut rx_wake = plat::init(pcid_handle, irq);
     let conf = read_wifi_conf();
@@ -63,6 +73,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     if unsafe { ffi::kpi_net_open(netdev) } != 0 {
         log::error!("opening the interface failed");
     }
+    stats::spawn();
     wifi::spawn(wifi::Setup { netdev, mac, conf, eapol, rand });
 
     user_data! {
@@ -86,6 +97,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         if let Source::Rx = event.user_data {
             let mut drain = [0u8; 64];
             let _ = rx_wake.read(&mut drain);
+            stats::bump(&stats::RX_EVENTS);
             plat::rx_woken();
         }
         scheme.tick().expect("wl-kpid: scheme");

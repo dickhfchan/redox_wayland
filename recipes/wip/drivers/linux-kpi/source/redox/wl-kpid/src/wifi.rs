@@ -88,7 +88,7 @@ fn scan(netdev: *mut c_void) {
         log::warn!("scan request failed");
         return;
     }
-    std::thread::sleep(SCAN_WAIT);
+    wl_kpid_logic::pacing::sleep(SCAN_WAIT);
     let mut found = vec![KpiWlBss::default(); MAX_BSS];
     let n = unsafe { ffi::kpi_wl_scan_results(netdev, found.as_mut_ptr(), MAX_BSS as i32) };
     if n < 0 {
@@ -130,6 +130,14 @@ fn join(link: &mut Link, name: &str) -> bool {
         let keyed = link.session.as_ref().is_none_or(Session::is_keyed);
         if st.associated != 0 && keyed {
             log::info!("joined \"{}\" via {} at {} dBm", ffi::ssid_str(&st.ssid), fmt_mac(&st.bssid), st.rssi);
+            // Power save makes the AP hold frames until the radio wakes at a
+            // beacon: ~100 ms round trips and drops. Stay awake, as a desktop on
+            // mains power can
+            // SAFETY: netdev is wl's registered device
+            let pm = unsafe { ffi::kpi_wl_set_power_save(link.netdev, 0) };
+            if pm != 0 {
+                log::warn!("power save still on: WLC_SET_PM error {pm}");
+            }
             return true;
         }
     }

@@ -50,15 +50,33 @@ uint64_t kpi_plat_now_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-void kpi_plat_sleep_ns(uint64_t ns)
+/* Redox wakes a timed sleeper late, by hundreds of ms or not at all, when
+ * its CPU is idle (VFIO run 2026-12-17: wl's scan timers fired late and
+ * joins failed; the main thread never woke from a 250 us sleep). So the
+ * kernel's timer is only trusted for the part of a wait that ends more
+ * than PRECISE_NS before the deadline; the rest yields the CPU until the
+ * deadline. Short waits (wl's are mostly a few ms) never sleep in the
+ * kernel at all. */
+#define PRECISE_NS 20000000ULL
+
+static struct timespec mono_ts(uint64_t ns)
 {
-	struct timespec ts = { .tv_sec = (time_t)(ns / 1000000000ULL),
-			       .tv_nsec = (long)(ns % 1000000000ULL) };
-	while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
-		;
+	return (struct timespec){ .tv_sec = (time_t)(ns / 1000000000ULL), .tv_nsec = (long)(ns % 1000000000ULL) };
 }
 
 void kpi_plat_yield(void) { sched_yield(); }
+
+void kpi_plat_sleep_ns(uint64_t ns)
+{
+	uint64_t deadline = kpi_plat_now_ns() + ns;
+	if (ns > PRECISE_NS) {
+		struct timespec ts = mono_ts(ns - PRECISE_NS);
+		while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+			;
+	}
+	while (kpi_plat_now_ns() < deadline)
+		sched_yield();
+}
 
 struct kpi_plat_thread {
 	pthread_t tid;
@@ -143,25 +161,38 @@ void kpi_plat_sem_down(struct kpi_sem *s)
 	pthread_mutex_unlock(&s->lock);
 }
 
+/* Takes a count if there is one; caller holds s->lock */
+static int sem_take(struct kpi_sem *s)
+{
+	if (s->count <= 0)
+		return -1;
+	s->count--;
+	return 0;
+}
+
 int kpi_plat_sem_down_timeout(struct kpi_sem *s, uint64_t timeout_ns)
 {
-	struct timespec deadline;
-	int ret = 0;
-	clock_gettime(CLOCK_MONOTONIC, &deadline);
-	uint64_t ns = (uint64_t)deadline.tv_nsec + timeout_ns;
-	deadline.tv_sec += (time_t)(ns / 1000000000ULL);
-	deadline.tv_nsec = (long)(ns % 1000000000ULL);
+	uint64_t deadline = kpi_plat_now_ns() + timeout_ns;
+	int ret = 0, got;
 	pthread_mutex_lock(&s->lock);
-	while (s->count <= 0 && ret == 0)
-		ret = pthread_cond_timedwait(&s->cond, &s->lock, &deadline);
-	if (s->count > 0) {
-		s->count--;
-		ret = 0;
-	} else {
-		ret = -1;
+	/* The kernel-timed part (see PRECISE_NS). clockwait names the
+	 * deadline's clock: relibc's timedwait ignores pthread_condattr_setclock
+	 * and reads a monotonic deadline as wall time, long past, so the wait
+	 * returned at once and the softirq and workqueue threads spun
+	 * (tests/relibc_cond.c). A post still wakes the waiter at once. */
+	if (timeout_ns > PRECISE_NS) {
+		struct timespec early = mono_ts(deadline - PRECISE_NS);
+		while (s->count <= 0 && ret == 0)
+			ret = pthread_cond_clockwait(&s->cond, &s->lock, CLOCK_MONOTONIC, &early);
+	}
+	/* The rest: poll, yielding the CPU, until the deadline */
+	while ((got = sem_take(s)) != 0 && kpi_plat_now_ns() < deadline) {
+		pthread_mutex_unlock(&s->lock);
+		sched_yield();
+		pthread_mutex_lock(&s->lock);
 	}
 	pthread_mutex_unlock(&s->lock);
-	return ret;
+	return got;
 }
 
 void kpi_plat_sem_up(struct kpi_sem *s)

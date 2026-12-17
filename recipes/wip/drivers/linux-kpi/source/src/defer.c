@@ -177,9 +177,11 @@ static int tasklets_pending(void)
 	return __atomic_load_n(&tasklets, __ATOMIC_ACQUIRE) != NULL;
 }
 
+/* The wait until the next timer expires; NO_TIMER if none is pending */
+#define NO_TIMER UINT64_MAX
 static uint64_t next_timer_wait(void)
 {
-	uint64_t next_ns = IDLE_WAIT_NS;
+	uint64_t next_ns = NO_TIMER;
 	unsigned long now = jiffies;
 	spin_lock(&defer_lock);
 	for (struct timer_list *t = timers; t; t = t->kpi_next) {
@@ -200,7 +202,12 @@ static void softirq_main(void *arg)
 		run_timers();
 		run_tasklets();
 		uint64_t wait = tasklets_pending() ? 0 : next_timer_wait();
-		if (wait)
+		/* With nothing due, block until mod_timer or tasklet_schedule
+		 * posts: a timed wait finishes its last stretch by polling the
+		 * CPU (posix.c), which an idle driver should not do */
+		if (wait == NO_TIMER)
+			kpi_plat_sem_down(softirq_wake);
+		else if (wait)
 			kpi_plat_sem_down_timeout(softirq_wake, wait);
 	}
 }
@@ -265,7 +272,7 @@ static void work_main(void *arg)
 		}
 		spin_unlock(&defer_lock);
 		if (!w) {
-			kpi_plat_sem_down_timeout(work_wake, IDLE_WAIT_NS);
+			kpi_plat_sem_down(work_wake);   /* schedule_work and stop post */
 			continue;
 		}
 		w->func(w);

@@ -114,7 +114,14 @@ pub fn netdev() -> Option<(*mut c_void, [u8; 6])> {
 
 /// Takes one received frame for the network scheme
 pub fn rx_pop(buf: &mut [u8]) -> Option<usize> {
-    RX.lock().unwrap().as_mut()?.pop_into(buf)
+    let mut rx = RX.lock().unwrap();
+    let q = rx.as_mut()?;
+    let n = q.pop_into(buf)?;
+    crate::stats::bump(&crate::stats::RX_POPPED);
+    if q.is_empty() {
+        crate::stats::queue_drained();
+    }
+    Some(n)
 }
 
 /// The main loop read the wake byte: the next frame may write another
@@ -314,6 +321,7 @@ pub extern "C" fn kpi_plat_pci_irq_wait(_d: *mut c_void) -> c_int {
             let mut token = [0u8; 8];
             match (&p.irq).read(&mut token) {
                 Ok(n) if n == token.len() => {
+                    crate::stats::bump(&crate::stats::IRQS);
                     *p.irq_token.lock().unwrap() = token;
                     return 0;
                 }
@@ -381,6 +389,11 @@ pub extern "C" fn kpi_plat_net_rx(_n: *mut c_void, frame: *const u8, len: usize)
         let mut rx = RX.lock().unwrap();
         let Some(q) = rx.as_mut() else { return };
         let was_empty = q.is_empty();
+        crate::stats::bump(&crate::stats::RX_PUSHED);
+        crate::stats::rx_frame(frame.len());
+        if was_empty {
+            crate::stats::queue_filled();
+        }
         if !q.push(frame) && q.dropped() % 1000 == 1 {
             log::warn!("receive queue full: {} frames dropped so far", q.dropped());
         }
@@ -390,6 +403,7 @@ pub extern "C" fn kpi_plat_net_rx(_n: *mut c_void, frame: *const u8, len: usize)
     if was_empty && !RX_WAKE_PENDING.swap(true, Ordering::AcqRel) {
         if let Some(mut w) = RX_WAKE.get() {
             let _ = w.write(&[1]);
+            crate::stats::bump(&crate::stats::WAKES);
         }
     }
 }

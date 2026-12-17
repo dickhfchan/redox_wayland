@@ -117,7 +117,7 @@ impl Session {
     fn install(&self, ap: &[u8; 6], keys: &Keys) -> bool {
         let mut ok = true;
         if let Some(tk) = &keys.pairwise {
-            std::thread::sleep(MSG4_TX_SETTLE);
+            wl_kpid_logic::pacing::sleep(MSG4_TX_SETTLE);
             // SAFETY: netdev is wl's device; key and address outlive the call
             let ret = unsafe { ffi::kpi_wl_set_key(self.netdev, 0, tk.as_ptr(), tk.len(), ap.as_ptr(), std::ptr::null()) };
             ok &= log_install("pairwise key", ret);

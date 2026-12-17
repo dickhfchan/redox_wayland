@@ -92,14 +92,21 @@ COV_SRCS := $(KPI_SRCS) $(WL_SRCS) platform/arena.c
 COV_OBJS := $(addprefix $(BUILD)/cov/,$(notdir $(COV_SRCS:.c=.o)))
 TEST_OBJS := $(patsubst tests/%.c,$(BUILD)/cov/%.o,$(TEST_SRCS))
 MOCK_OBJS := $(BUILD)/plat/posix.o $(BUILD)/plat/pci_mock.o
+# Timed waits as on Redox: relibc's condvar clock, late wake-ups (tests/relibc_cond.c)
+LIBC_EMU_OBJS := $(BUILD)/cov/relibc_cond.o
+LIBC_EMU_LDFLAGS := -Wl,--wrap=pthread_cond_timedwait,--wrap=pthread_cond_clockwait,--wrap=nanosleep
 test: $(BUILD)/kpi-tests
 	find $(BUILD)/cov -name '*.gcda' -delete
 	$(BUILD)/kpi-tests
 	@cd $(BUILD)/cov && gcov -n $(notdir $(COV_OBJS)) 2>/dev/null | \
 		grep -A1 "^File '\(src\|wl\|platform\)/" | grep -v '^--'
 
-$(BUILD)/kpi-tests: $(COV_OBJS) $(TEST_OBJS) $(MOCK_OBJS)
-	$(CC) --coverage -pthread -o $@ $^
+$(BUILD)/kpi-tests: $(COV_OBJS) $(TEST_OBJS) $(MOCK_OBJS) $(LIBC_EMU_OBJS)
+	$(CC) --coverage -pthread $(LIBC_EMU_LDFLAGS) -o $@ $^
+
+$(BUILD)/cov/relibc_cond.o: tests/relibc_cond.c
+	@mkdir -p $(dir $@)
+	$(CC) -O0 -g -Wall -c $< -o $@
 
 $(BUILD)/cov/%.o: src/%.c
 	@mkdir -p $(dir $@)

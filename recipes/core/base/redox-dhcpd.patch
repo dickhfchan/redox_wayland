@@ -1,0 +1,266 @@
+diff --git a/dhcpd/src/main.rs b/dhcpd/src/main.rs
+index eae55791..058f21ee 100644
+--- a/dhcpd/src/main.rs
++++ b/dhcpd/src/main.rs
+@@ -98,6 +98,15 @@ impl MacAddr {
+     }
+ }
+ 
++mod retry;
++
++/// Each wait for the server; then the message is sent again
++const ANSWER_WAIT: Duration = Duration::from_secs(4);
++/// Discover is resent for up to a minute: on Wi-Fi the link comes up only once
++/// the adapter has joined the network, which can be well after dhcpd starts
++const DISCOVER_ATTEMPTS: usize = 15;
++const REQUEST_ATTEMPTS: usize = 4;
++
+ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
+     let current_mac = MacAddr::from_str(get_iface_cfg_value(iface, "mac")?.trim());
+ 
+@@ -127,7 +136,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
+         "failed to connect udp"
+     );
+     try_fmt!(
+-        socket.set_read_timeout(Some(Duration::new(30, 0))),
++        socket.set_read_timeout(Some(ANSWER_WAIT)),
+         "failed to set read timeout"
+     );
+     try_fmt!(
+@@ -135,6 +144,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
+         "failed to set write timeout"
+     );
+ 
++    let mut offer_data = [0; 65536];
+     {
+         let mut discover = Dhcp {
+             op: 1,
+@@ -187,15 +197,24 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
+             std::slice::from_raw_parts((&discover as *const Dhcp) as *const u8, size_of::<Dhcp>())
+         };
+ 
+-        let _sent = try_fmt!(socket.send(discover_data), "failed to send discover");
+-
+-        if verbose {
+-            println!("DHCP: Sent Discover");
+-        }
++        try_fmt!(
++            retry::exchange(
++                DISCOVER_ATTEMPTS,
++                || {
++                    socket.send(discover_data)?;
++                    if verbose {
++                        println!("DHCP: Sent Discover");
++                    }
++                    Ok(())
++                },
++                || {
++                    let n = socket.recv(&mut offer_data)?;
++                    Ok(retry::is_reply(&offer_data[..n], tid).then_some(n))
++                },
++            ),
++            "failed to receive offer"
++        );
+     }
+-
+-    let mut offer_data = [0; 65536];
+-    try_fmt!(socket.recv(&mut offer_data), "failed to receive offer");
+     let offer = unsafe { &*(offer_data.as_ptr() as *const Dhcp) };
+     if verbose {
+         println!(
+@@ -341,6 +360,13 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
+                 "failed to set name server"
+             );
+ 
++            // relibc's resolver reads /etc/net/dns, not netcfg: without this the
++            // network's own name server goes unused and lookups go to the image's
++            // fixed default, which some networks cannot reach
++            if let Err(err) = std::fs::write("/etc/net/dns", format!("{nameserver}\n")) {
++                println!("DHCP: failed to write /etc/net/dns: {err}");
++            }
++
+             if verbose {
+                 let new_dns = try_fmt!(get_cfg_value("resolv/nameserver"), "failed to get dns");
+                 println!("DHCP: New DNS: {}", new_dns.trim());
+@@ -350,6 +376,7 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
+         }
+     }
+ 
++    let mut ack_data = [0; 65536];
+     {
+         let mut request = Dhcp {
+             op: 1,
+@@ -422,16 +449,26 @@ fn dhcp(iface: &str, verbose: bool) -> Result<(), String> {
+             std::slice::from_raw_parts((&request as *const Dhcp) as *const u8, size_of::<Dhcp>())
+         };
+ 
+-        let _sent = try_fmt!(socket.send(request_data), "failed to send request");
+-
+-        if verbose {
+-            println!("DHCP: Sent Request");
+-        }
++        try_fmt!(
++            retry::exchange(
++                REQUEST_ATTEMPTS,
++                || {
++                    socket.send(request_data)?;
++                    if verbose {
++                        println!("DHCP: Sent Request");
++                    }
++                    Ok(())
++                },
++                || {
++                    let n = socket.recv(&mut ack_data)?;
++                    Ok(retry::is_reply(&ack_data[..n], tid).then_some(n))
++                },
++            ),
++            "failed to receive ack"
++        );
+     }
+ 
+     {
+-        let mut ack_data = [0; 65536];
+-        try_fmt!(socket.recv(&mut ack_data), "failed to receive ack");
+         let ack = unsafe { &*(ack_data.as_ptr() as *const Dhcp) };
+         if verbose {
+             println!(
+diff --git a/dhcpd/src/retry.rs b/dhcpd/src/retry.rs
+new file mode 100644
+index 00000000..2adc710a
+--- /dev/null
++++ b/dhcpd/src/retry.rs
+@@ -0,0 +1,134 @@
++//! Resending a DHCP message until the server answers. One send is not enough:
++//! on Wi-Fi the link may come up only after dhcpd starts, and a datagram can be
++//! lost on the air, so clients resend (RFC 2131 4.1) instead of waiting once.
++use std::io;
++
++/// Sends with `send`, then reads with `recv` until it yields an answer, a read
++/// times out (then sends again), or `attempts` sends went unanswered.
++/// `recv` gives `Ok(None)` for a packet that is not an answer (keep reading).
++pub fn exchange(
++    attempts: usize,
++    mut send: impl FnMut() -> io::Result<()>,
++    mut recv: impl FnMut() -> io::Result<Option<usize>>,
++) -> io::Result<usize> {
++    let mut last = io::Error::new(io::ErrorKind::TimedOut, "no attempts made");
++    for _ in 0..attempts {
++        send()?;
++        loop {
++            match recv() {
++                Ok(Some(n)) => return Ok(n),
++                Ok(None) => continue,
++                Err(err) if is_timeout(&err) => {
++                    last = err;
++                    break;
++                }
++                Err(err) => return Err(err),
++            }
++        }
++    }
++    Err(last)
++}
++
++fn is_timeout(err: &io::Error) -> bool {
++    matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
++}
++
++/// BOOTP header: op (1 = request, 2 = reply) at 0, xid at 4..8; a DHCP
++/// message is at least the 236-byte header plus the 4-byte magic cookie
++const OP_REPLY: u8 = 2;
++const MIN_LEN: usize = 240;
++
++/// Whether `packet` is a server's reply to our transaction `xid`, as it was
++/// written into our request (same byte order)
++pub fn is_reply(packet: &[u8], xid: u32) -> bool {
++    packet.len() >= MIN_LEN && packet[0] == OP_REPLY && packet[4..8] == xid.to_ne_bytes()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cell::Cell;
++    use std::collections::VecDeque;
++
++    fn timeout() -> io::Error {
++        io::Error::new(io::ErrorKind::WouldBlock, "timed out")
++    }
++
++    /// Runs exchange over scripted recv results; returns (result, sends)
++    fn run(attempts: usize, script: Vec<io::Result<Option<usize>>>) -> (io::Result<usize>, usize) {
++        let sends = Cell::new(0);
++        let mut script: VecDeque<_> = script.into();
++        let res = exchange(
++            attempts,
++            || {
++                sends.set(sends.get() + 1);
++                Ok(())
++            },
++            || script.pop_front().unwrap_or_else(|| Err(timeout())),
++        );
++        (res, sends.get())
++    }
++
++    #[test]
++    fn answer_to_first_send() {
++        let (res, sends) = run(5, vec![Ok(Some(300))]);
++        assert_eq!(res.unwrap(), 300);
++        assert_eq!(sends, 1);
++    }
++
++    #[test]
++    fn resends_after_each_timeout() {
++        let (res, sends) = run(5, vec![Err(timeout()), Err(timeout()), Ok(Some(42))]);
++        assert_eq!(res.unwrap(), 42);
++        assert_eq!(sends, 3);
++    }
++
++    #[test]
++    fn gives_up_after_attempts() {
++        let (res, sends) = run(4, vec![]);
++        assert!(is_timeout(&res.unwrap_err()));
++        assert_eq!(sends, 4);
++    }
++
++    #[test]
++    fn other_packets_do_not_trigger_a_resend() {
++        let (res, sends) = run(5, vec![Ok(None), Ok(None), Ok(Some(7))]);
++        assert_eq!(res.unwrap(), 7);
++        assert_eq!(sends, 1);
++    }
++
++    #[test]
++    fn a_real_error_stops_at_once() {
++        let err = io::Error::new(io::ErrorKind::PermissionDenied, "no");
++        let (res, sends) = run(5, vec![Err(err)]);
++        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
++        assert_eq!(sends, 1);
++    }
++
++    #[test]
++    fn timed_out_kind_also_counts_as_timeout() {
++        let late = io::Error::new(io::ErrorKind::TimedOut, "late");
++        let (res, sends) = run(5, vec![Err(late), Ok(Some(1))]);
++        assert_eq!(res.unwrap(), 1);
++        assert_eq!(sends, 2);
++    }
++
++    fn packet(op: u8, xid: u32, len: usize) -> Vec<u8> {
++        let mut p = vec![0u8; len];
++        p[0] = op;
++        p[4..8].copy_from_slice(&xid.to_ne_bytes());
++        p
++    }
++
++    #[test]
++    fn reply_to_our_transaction() {
++        assert!(is_reply(&packet(2, 0xdead_beef, 300), 0xdead_beef));
++    }
++
++    #[test]
++    fn not_a_reply() {
++        assert!(!is_reply(&packet(1, 7, 300), 7)); // a request (our own echo)
++        assert!(!is_reply(&packet(2, 8, 300), 7)); // another transaction
++        assert!(!is_reply(&packet(2, 7, 239), 7)); // too short for DHCP
++    }
++}

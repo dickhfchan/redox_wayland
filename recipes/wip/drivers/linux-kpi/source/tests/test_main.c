@@ -11,6 +11,7 @@ void test_misc(void);
 void test_regress(void);
 void test_arena(void);
 void test_wlctl(void);
+void test_sem(void);
 
 void kt_wait_until(int (*cond)(void), unsigned int max_ms)
 {
@@ -25,6 +26,7 @@ int main(void)
 		return 1;
 	}
 	test_core();
+	test_sem();
 	test_skb();
 	test_defer();
 	test_pci_net();

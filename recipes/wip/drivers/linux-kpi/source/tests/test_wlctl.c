@@ -332,6 +332,16 @@ static void test_up_scan_disconnect(void)
 	free_netdev(d);
 }
 
+static void test_power_save_off(void)
+{
+	struct net_device *d = fake_dev();
+	KT_EQ(kpi_wl_set_power_save(d, 0), 0);
+	const struct logged *pm = find(WLC_SET_PM, NULL);
+	KT_CHECK(pm && pm->set);
+	KT_EQ(pm->ival, PM_OFF);
+	free_netdev(d);
+}
+
 static void test_scan_results_parse_variable_length_entries(void)
 {
 	struct net_device *d = fake_dev();
@@ -384,6 +394,7 @@ void test_wlctl(void)
 	KT_RUN(test_ccmp_key_leaves_wsec_alone);
 	KT_RUN(test_set_key_validates_input);
 	KT_RUN(test_up_scan_disconnect);
+	KT_RUN(test_power_save_off);
 	KT_RUN(test_scan_results_parse_variable_length_entries);
 	KT_RUN(test_status);
 }

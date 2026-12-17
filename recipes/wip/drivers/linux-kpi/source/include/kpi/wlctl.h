@@ -29,6 +29,10 @@ int kpi_wl_scan_results(void *netdev, struct kpi_wl_bss *out, int max);
 int kpi_wl_connect_wpa2_psk(void *netdev, const char *ssid);
 int kpi_wl_connect_open(void *netdev, const char *ssid);
 int kpi_wl_disconnect(void *netdev);
+/* 802.11 power save: on (PM_FAST) lets the radio doze between beacons, so
+ * the AP holds frames for it and round trips grow to ~100 ms; off keeps it
+ * awake. 0 or a negative errno. */
+int kpi_wl_set_power_save(void *netdev, int on);
 int kpi_wl_status(void *netdev, struct kpi_wl_status *st);
 /* The IEs of the last association request (the RSN element the handshake
  * must repeat): returns their length, -EMSGSIZE if they do not fit in max */
