@@ -1,0 +1,16 @@
+diff --git a/src/wrappers.rs b/src/wrappers.rs
+index e8e2d7f..b355eba 100644
+--- a/src/wrappers.rs
++++ b/src/wrappers.rs
+@@ -17,6 +17,11 @@ impl RawEventQueue {
+             inner: Error::demux(unsafe { raw::redox_event_queue_create_v1(0) })?,
+         })
+     }
++    /// The queue's file descriptor, to poll it from another event loop
++    /// (calloop, mio). It stays owned by the queue.
++    pub fn fd(&self) -> usize {
++        self.inner
++    }
+     /// Subscribe to events produced by `fd`
+     pub fn subscribe(&self, fd: usize, user_data: usize, flags: EventFlags) -> Result<()> {
+         let _ = Error::demux(unsafe {

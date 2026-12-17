@@ -1,0 +1,14 @@
+diff --git a/src/dialog.rs b/src/dialog.rs
+index b66b128..1ed4cfb 100644
+--- a/src/dialog.rs
++++ b/src/dialog.rs
+@@ -268,7 +268,8 @@ impl<M: Send + 'static> Dialog<M> {
+             ..Default::default()
+         };
+ 
+-        #[cfg(target_os = "linux")]
++        // Redox too: the Wayland app_id (docks match windows to desktop entries by it)
++        #[cfg(any(target_os = "linux", target_os = "redox"))]
+         {
+             settings.platform_specific.application_id = dialog_settings.app_id;
+         }

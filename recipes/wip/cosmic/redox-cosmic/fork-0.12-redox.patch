@@ -1,0 +1,86 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 4b896e1..3adc6f0 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -263,13 +263,19 @@
+ //! such as NetBSD and OpenBSD may compile but are untested and unclaimed.
+ //! Android is not supported, and neither is Windows, which lacks `fork()`.
+ 
++// Redox (relibc) has no posix_spawn, setgroups or MSG_NOSIGNAL: the command
++// builder and process-group guard are left out there, so their helpers go unused
++#![cfg_attr(target_os = "redox", allow(dead_code))]
++
+ use std::io;
+ 
+ mod child_signal;
++#[cfg(not(target_os = "redox"))]
+ mod command;
+ mod daemon;
+ mod descriptor;
+ mod fd;
++#[cfg(not(target_os = "redox"))]
+ mod group_guard;
+ mod identity;
+ mod raw;
+@@ -278,6 +284,7 @@ mod subreaper;
+ mod wait;
+ 
+ pub use child_signal::{ChildSignalState, children_are_waitable, ensure_waitable_children};
++#[cfg(not(target_os = "redox"))]
+ pub use command::{
+     PreparedCommand, ProcessCredentials, ProcessGroup, SpawnError, SpawnStage, SpawnedChild,
+     SupplementaryGroups,
+@@ -287,6 +294,7 @@ pub use daemon::{
+     DaemonStage, checked_daemon,
+ };
+ pub use fd::{Pipe, SocketPair, pipe_cloexec, socket_pair_cloexec};
++#[cfg(not(target_os = "redox"))]
+ pub use group_guard::ProcessGroupGuard;
+ pub use identity::{
+     InvalidProcessGroupId, InvalidProcessId, ProcessGroupId, ProcessId,
+diff --git a/src/raw.rs b/src/raw.rs
+index 2c8535b..58c0f52 100644
+--- a/src/raw.rs
++++ b/src/raw.rs
+@@ -35,6 +35,12 @@ pub(crate) fn write_all(descriptor: RawFd, bytes: &[u8]) -> Result<(), libc::c_i
+ /// exactly as before this function existed: that write reports the real
+ /// error, and raises `SIGPIPE` if the reader is gone. Once a byte was sent,
+ /// nothing is written again.
++/// Redox has no MSG_NOSIGNAL (Rust programs ignore SIGPIPE anyway).
++#[cfg(not(target_os = "redox"))]
++const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
++#[cfg(target_os = "redox")]
++const SEND_FLAGS: libc::c_int = 0;
++
+ pub(crate) fn send_all_nosignal(descriptor: RawFd, bytes: &[u8]) -> Result<(), libc::c_int> {
+     send_all_or_fall_back(
+         bytes,
+@@ -45,7 +51,7 @@ pub(crate) fn send_all_nosignal(descriptor: RawFd, bytes: &[u8]) -> Result<(), l
+                     descriptor,
+                     remaining.as_ptr().cast(),
+                     remaining.len(),
+-                    libc::MSG_NOSIGNAL,
++                    SEND_FLAGS,
+                 )
+             };
+             match result {
+diff --git a/src/wait.rs b/src/wait.rs
+index c3c0b50..dfc14b8 100644
+--- a/src/wait.rs
++++ b/src/wait.rs
+@@ -164,7 +164,15 @@ fn waitid_unavailable(error: &io::Error) -> bool {
+     error.raw_os_error().is_some()
+ }
+ 
++/// Redox (relibc) has no `waitid`: report it unavailable, which falls back to
++/// the exact-child `waitpid` of `observe_exit_nohang`.
++#[cfg(target_os = "redox")]
++fn peek_exit_nohang(_process: ProcessId) -> io::Result<Option<ChildEvent>> {
++    Err(io::Error::from_raw_os_error(libc::ENOSYS))
++}
++
+ /// Observe without consuming; only `observe_exit_nohang` may handle unavailability.
++#[cfg(not(target_os = "redox"))]
+ fn peek_exit_nohang(process: ProcessId) -> io::Result<Option<ChildEvent>> {
+     let id = libc::id_t::try_from(i128::from(process.get()))
+         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;

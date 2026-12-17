@@ -1,0 +1,48 @@
+diff --git a/src/util.rs b/src/util.rs
+index 5a72c5a..3bb543b 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -37,9 +37,19 @@ pub fn send_with_fds(
+     let mut cmsg_space = vec![MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))];
+     let mut cmsg_buffer = net::SendAncillaryBuffer::new(&mut cmsg_space);
+     cmsg_buffer.push(net::SendAncillaryMessage::ScmRights(fds));
+-    retry_on_intr(|| net::sendmsg(socket, buf, &mut cmsg_buffer, net::SendFlags::NOSIGNAL))
++    // Redox has no MSG_NOSIGNAL (Rust programs ignore SIGPIPE anyway)
++    #[cfg(not(target_os = "redox"))]
++    let flags = net::SendFlags::NOSIGNAL;
++    #[cfg(target_os = "redox")]
++    let flags = net::SendFlags::empty();
++    retry_on_intr(|| net::sendmsg(socket, buf, &mut cmsg_buffer, flags))
+ }
+ 
++#[cfg(not(target_os = "redox"))]
++const RECV_FLAGS: net::RecvFlags = net::RecvFlags::CMSG_CLOEXEC;
++#[cfg(target_os = "redox")]
++const RECV_FLAGS: net::RecvFlags = net::RecvFlags::empty();
++
+ pub fn recv_with_fds(
+     socket: &UnixStream,
+     buf: &mut [u8],
+@@ -55,7 +65,7 @@ pub fn recv_with_fds(
+             socket,
+             &mut [IoSliceMut::new(buf)],
+             &mut cmsg_buffer,
+-            net::RecvFlags::CMSG_CLOEXEC,
++            RECV_FLAGS,
+         )
+     })?;
+     if response.bytes != 0 {
+@@ -66,7 +76,12 @@ pub fn recv_with_fds(
+                     net::RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+                     _ => None,
+                 })
+-                .flatten(),
++                .flatten()
++                // Redox has no MSG_CMSG_CLOEXEC: set close-on-exec on each received fd
++                .inspect(|_fd| {
++                    #[cfg(target_os = "redox")]
++                    let _ = rustix::io::fcntl_setfd(_fd, rustix::io::FdFlags::CLOEXEC);
++                }),
+         );
+     }
+     Ok(response.bytes)

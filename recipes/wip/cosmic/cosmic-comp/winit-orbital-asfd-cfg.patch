@@ -1,0 +1,31 @@
+diff --git a/src/event_loop.rs b/src/event_loop.rs
+index ff9ee6c..f3ad6d4 100644
+--- a/src/event_loop.rs
++++ b/src/event_loop.rs
+@@ -9,7 +9,7 @@
+ //! See the root-level documentation for information on how to create and use an event loop to
+ //! handle events.
+ use std::marker::PhantomData;
+-#[cfg(any(x11_platform, wayland_platform))]
++#[cfg(any(x11_platform, wayland_platform, orbital_platform))]
+ use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, RawFd};
+ 
+ use rwh_06::{DisplayHandle, HandleError, HasDisplayHandle};
+@@ -247,7 +247,7 @@ impl HasDisplayHandle for EventLoop {
+     }
+ }
+ 
+-#[cfg(any(x11_platform, wayland_platform))]
++#[cfg(any(x11_platform, wayland_platform, orbital_platform))]
+ impl AsFd for EventLoop {
+     /// Get the underlying [EventLoop]'s `fd` which you can register
+     /// into other event loop, like [`calloop`] or [`mio`]. When doing so, the
+@@ -261,7 +261,7 @@ impl AsFd for EventLoop {
+     }
+ }
+ 
+-#[cfg(any(x11_platform, wayland_platform))]
++#[cfg(any(x11_platform, wayland_platform, orbital_platform))]
+ impl AsRawFd for EventLoop {
+     /// Get the underlying [EventLoop]'s raw `fd` which you can register
+     /// into other event loop, like [`calloop`] or [`mio`]. When doing so, the

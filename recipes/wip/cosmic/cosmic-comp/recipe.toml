@@ -1,8 +1,11 @@
 #TODO: performance issues
 # COSMIC_BACKEND=redox runs it directly on the display (no Orbital); winit nests it in Orbital
+# COSMIC 1.12 (epoch-1.12.0). The Redox changes of jackpot51/cosmic-comp's
+# `redox` branch are carried here as redox-fork.patch (rebased onto 1.12), and
+# its smithay fork as redox-smithay.patch.
 [source]
-git = "https://github.com/jackpot51/cosmic-comp"
-branch = "redox"
+git = "https://github.com/pop-os/cosmic-comp"
+rev = "0681eaf68324d2afd8cac175d1e10a22b7d34cdf"
 shallow_clone = true
 [build]
 template = "custom"
@@ -17,10 +20,35 @@ dependencies = [
 ]
 script = """
 DYNAMIC_INIT
-# Native Redox backend (inputd + DRM display, no Orbital): see redox-backend.patch
 rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+# Optional libinput/udev/libdisplay-info, KMS without udev, no O_NOCTTY, ...
+# (jackpot51/cosmic-comp `redox`, rebased onto 1.12)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-fork.patch"
+# Native Redox backend (inputd + DRM display, no Orbital)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-backend.patch"
-cargo update --manifest-path ./src/Cargo.toml --workspace
+# smithay at the locked revision, with Redox patches (Orbital EGL surface for
+# the winit backend, no dma-buf sync ioctl / eventfd, siginfo layout)
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+cargo fetch --manifest-path ./src/Cargo.toml
+SMITHAY_REV="$(sed -n 's|^smithay = { git = "https://github.com/smithay/smithay.git", rev = "\\([0-9a-f]*\\)" }$|\\1|p' ./src/Cargo.toml)"
+[ -n "${SMITHAY_REV}" ]
+rm -rf ./redox-smithay
+cp -r "$(ls -d "${CARGO_HOME_DIR}"/git/checkouts/smithay-*/"${SMITHAY_REV}" | head -n 1)" ./redox-smithay
+patch -d ./redox-smithay -p1 < "${COOKBOOK_RECIPE}/redox-smithay.patch"
+# Keyboard input of the winit (Orbital) backend: evdev codes from winit's key codes
+patch -d ./redox-smithay -p1 < "${COOKBOOK_RECIPE}/redox-smithay-winit.patch"
+sed -i "s|^smithay = { git = \\"https://github.com/smithay/smithay.git\\", rev = \\"${SMITHAY_REV}\\" }$|smithay = { path = '${PWD}/redox-smithay' }|" ./src/Cargo.toml
+grep -q "^smithay = { path = '${PWD}/redox-smithay' }" ./src/Cargo.toml
+# libcosmic (cosmic-config etc.) with the shared Redox patches
+. "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
+# Comp's older libcosmic (dd108aa) renders with tiny-skia only (no wgpu
+# feature): the wgpu/popup patch doesn't fit it and isn't needed
+# smithay's winit backend polls winit's event loop fd from calloop; give the
+# Orbital event loop one (its event queue), as jackpot51's winit redox-0.30 did
+REDOX_COSMIC_EXTRA="redox_event:0\\.4\\.8$:${COOKBOOK_RECIPE}/redox-event-fd.patch \\
+winit-orbital:0\\.31\\.0-beta\\.3$:${COOKBOOK_RECIPE}/winit-orbital-asfd.patch \\
+winit:0\\.31\\.0-beta\\.3$:${COOKBOOK_RECIPE}/winit-orbital-asfd-cfg.patch" \\
+REDOX_COSMIC_SKIP="libcosmic-redox-gpu.patch" redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
 cookbook_cargo --no-default-features --config 'profile.release.lto = "thin"'
 # Default keyboard shortcuts (Super opens the launcher, Super+A the App Library, ...)

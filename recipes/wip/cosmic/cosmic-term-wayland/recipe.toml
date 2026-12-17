@@ -1,10 +1,11 @@
 # COSMIC Terminal as a native Wayland client (for cosmic-comp on Redox).
-# Pinned to the revision whose libcosmic/winit match the Redox Wayland forks the
-# panel and app library build against (libcosmic 8c5f2d3 / winit redox-wayland-pop).
+# COSMIC 1.12 (epoch-1.12.0), with upstream's Cargo.lock and the shared Redox
+# crate patches (../redox-cosmic/redox-cosmic.sh, which also patches the
+# cosmic-files it locks).
 # Installs /usr/bin/cosmic-term, so it replaces the Orbital cosmic-term package.
 [source]
 git = "https://github.com/pop-os/cosmic-term.git"
-rev = "daed262"
+rev = "92b3fb5451e28d27059c2adc5379b6aee420b8c9"
 
 [build]
 template = "custom"
@@ -18,53 +19,9 @@ DYNAMIC_INIT
 export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
 
 rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
-# cosmic-files, patched: jackpot51/trash-rs no longer exists (later cosmic-files
-# uses the crates.io release), and the Redox libcosmic fork's iced Text has an
-# ellipsize field added just after this revision
-if [ ! -d cosmic-files ]; then
-    git clone https://github.com/pop-os/cosmic-files.git cosmic-files
-fi
-git -C cosmic-files checkout -f f1a8e4ea192ce82b848f947e776935081b460379
-patch -d cosmic-files -p1 < "${COOKBOOK_RECIPE}/cosmic-files-redox.patch"
-cat >> ./src/Cargo.toml <<'PATCH'
-
-[patch.'https://github.com/pop-os/libcosmic']
-libcosmic = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
-cosmic-config = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
-
-[patch.'https://github.com/pop-os/dbus-settings-bindings']
-cosmic-settings-daemon = { git = "https://github.com/pop-os/dbus-settings-bindings//", rev = "87c3c35666b926a24a1e8045fd70be2db1145e34" }
-
-# cosmic-files at the revision this cosmic-term was released with (newer ones
-# need a newer libcosmic), using the patched copy
-[patch.'https://github.com/pop-os/cosmic-files.git']
-cosmic-files = { path = "../cosmic-files" }
-
-[patch.'https://github.com/pop-os/winit']
-winit = { git = "https://github.com/jackpot51/winit", branch = "redox-wayland-pop" }
-
-[patch.crates-io]
-rustix = { git = "https://github.com/bytecodealliance/rustix.git" }
-zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
-wayland-backend = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-client = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-cursor = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-egl = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-protocols = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-protocols-misc = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-protocols-wlr = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-server = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-PATCH
-# Seed the lockfile from cosmic-app-library, a known-good set of crates for the
-# Redox libcosmic fork; cargo adds the terminal's own crates
-cp -v "${COOKBOOK_RECIPE}/redox-Cargo.lock" ./src/Cargo.lock
-# Render on the GPU with wgpu (see ../redox-wgpu/redox-wgpu.sh)
-. "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
-redox_wgpu ./src/Cargo.toml 8c5f2d3
-# Let cargo add only what's missing from the seeded lock, then build with it
-# (cargo install ignores Cargo.lock without --locked)
-cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+# libcosmic, its iced/winit/softbuffer and cosmic-files with the shared Redox patches
+. "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
+redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
 cookbook_cargo --no-default-features --features wayland,wgpu
 

@@ -1,0 +1,60 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index a5d4706..c2ffcbe 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -266,13 +266,19 @@
+ //!
+ //! Windows is **not supported** as it lacks `fork()` system call.
+ 
++// Redox (relibc) has no posix_spawn, setgroups or MSG_NOSIGNAL: the command
++// builder and process-group guard are left out there, so their helpers go unused
++#![cfg_attr(target_os = "redox", allow(dead_code))]
++
+ use std::io;
+ 
+ mod child_signal;
++#[cfg(not(target_os = "redox"))]
+ mod command;
+ mod daemon;
+ mod descriptor;
+ mod fd;
++#[cfg(not(target_os = "redox"))]
+ mod group_guard;
+ mod identity;
+ mod raw;
+@@ -281,6 +287,7 @@ mod subreaper;
+ mod wait;
+ 
+ pub use child_signal::{ChildSignalState, children_are_waitable, ensure_waitable_children};
++#[cfg(not(target_os = "redox"))]
+ pub use command::{
+     PreparedCommand, ProcessCredentials, ProcessGroup, SpawnError, SpawnStage, SpawnedChild,
+     SupplementaryGroups,
+@@ -290,6 +297,7 @@ pub use daemon::{
+     DaemonStage, checked_daemon,
+ };
+ pub use fd::{Pipe, SocketPair, pipe_cloexec, socket_pair_cloexec};
++#[cfg(not(target_os = "redox"))]
+ pub use group_guard::ProcessGroupGuard;
+ pub use identity::{
+     InvalidProcessGroupId, InvalidProcessId, ProcessGroupId, ProcessId,
+diff --git a/src/wait.rs b/src/wait.rs
+index c3c0b50..dfc14b8 100644
+--- a/src/wait.rs
++++ b/src/wait.rs
+@@ -164,7 +164,15 @@ fn waitid_unavailable(error: &io::Error) -> bool {
+     error.raw_os_error().is_some()
+ }
+ 
++/// Redox (relibc) has no `waitid`: report it unavailable, which falls back to
++/// the exact-child `waitpid` of `observe_exit_nohang`.
++#[cfg(target_os = "redox")]
++fn peek_exit_nohang(_process: ProcessId) -> io::Result<Option<ChildEvent>> {
++    Err(io::Error::from_raw_os_error(libc::ENOSYS))
++}
++
+ /// Observe without consuming; only `observe_exit_nohang` may handle unavailability.
++#[cfg(not(target_os = "redox"))]
+ fn peek_exit_nohang(process: ProcessId) -> io::Result<Option<ChildEvent>> {
+     let id = libc::id_t::try_from(i128::from(process.get()))
+         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;

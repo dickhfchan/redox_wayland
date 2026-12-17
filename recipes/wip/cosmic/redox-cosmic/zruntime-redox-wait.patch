@@ -1,0 +1,44 @@
+diff --git a/src/process/exit/pool.rs b/src/process/exit/pool.rs
+index a981849..397f628 100644
+--- a/src/process/exit/pool.rs
++++ b/src/process/exit/pool.rs
+@@ -16,7 +16,7 @@ use std::{io, marker::PhantomData};
+ 
+ #[cfg(target_os = "linux")]
+ use rustix::process::{PidfdFlags, pidfd_open};
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "redox")))]
+ use rustix::{
+     io::Errno,
+     process::{Pid, WaitId, WaitIdOptions, waitid},
+@@ -29,7 +29,9 @@ use windows_sys::Win32::{
+ 
+ #[cfg(target_os = "linux")]
+ use crate::AsyncIo;
+-use crate::{BlockingWork, Mode, Runtime, process::WAITS, unblock::unblock_on};
++use crate::{BlockingWork, Mode, Runtime};
++#[cfg(not(target_os = "redox"))]
++use crate::{process::WAITS, unblock::unblock_on};
+ 
+ /// What tells a [`Child`](crate::process::Child) that its process has exited: see the
+ /// [module documentation](super) of what every platform's does.
+@@ -148,7 +150,18 @@ where
+ /// `waitid` with `WNOWAIT` leaves the child waitable for the `try_wait` of std's `Child`, which
+ /// collects it: the work never reaps, so the process ID is not free to be reused for as long as
+ /// the child's owner holds the `Child`.
+-#[cfg(unix)]
++/// Redox has no `waitid`, and its `waitpid` has no `WNOWAIT`: there is no wait for a child that
++/// leaves it unreaped for std's `Child` to collect, so the wait is unsupported. (zbus spawns and
++/// waits for processes only for the `unixexec:` and `launchd:` transports, not used on Redox.)
++#[cfg(target_os = "redox")]
++fn start(_child: &std::process::Child) -> io::Result<BlockingWork<io::Result<()>>> {
++    Err(io::Error::new(
++        io::ErrorKind::Unsupported,
++        "waiting for a child without reaping it is not supported on Redox",
++    ))
++}
++
++#[cfg(all(unix, not(target_os = "redox")))]
+ fn start(child: &std::process::Child) -> io::Result<BlockingWork<io::Result<()>>> {
+     let pid = Pid::from_child(child);
+ 

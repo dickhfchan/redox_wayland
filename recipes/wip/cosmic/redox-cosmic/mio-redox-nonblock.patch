@@ -1,0 +1,32 @@
+--- a/src/sys/unix/net.rs
++++ b/src/sys/unix/net.rs
+@@ -26,6 +26,9 @@
+         target_os = "solaris",
+         target_os = "hermit",
+         target_os = "cygwin",
++        // Redox (relibc) takes both flags too. It is in neither list upstream, so its
++        // sockets were left blocking and a read with nothing to read stopped the thread.
++        target_os = "redox",
+     ))]
+     let socket_type = socket_type | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+     // WASI doesn't have the concept of `fork`ing or `exec`ing processes, so
+--- a/src/sys/unix/uds/stream.rs
++++ b/src/sys/unix/uds/stream.rs
+@@ -11,7 +11,16 @@
+ 
+     let (unix_address, addrlen) = unix_addr(address);
+     let sockaddr = &unix_address as *const libc::sockaddr_un as *const libc::sockaddr;
+-    match syscall!(connect(fd, sockaddr, addrlen)) {
++    // Redox's unix sockets (udsd) answer a non-blocking connect with EAGAIN until the
++    // listener accepts, never EINPROGRESS, and report the socket writable before that, so
++    // the connect would fail here. A blocking connect returns once the listener has the
++    // connection; the socket is non-blocking again from then on.
++    #[cfg(target_os = "redox")]
++    socket.set_nonblocking(false)?;
++    let res = syscall!(connect(fd, sockaddr, addrlen));
++    #[cfg(target_os = "redox")]
++    socket.set_nonblocking(true)?;
++    match res {
+         Ok(_) => {}
+         Err(ref err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {}
+         Err(e) => return Err(e),

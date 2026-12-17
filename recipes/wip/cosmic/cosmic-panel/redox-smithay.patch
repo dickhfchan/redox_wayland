@@ -1,0 +1,195 @@
+diff --git a/build.rs b/build.rs
+index 2c6a6423..5766ca0b 100644
+--- a/build.rs
++++ b/build.rs
+@@ -31,6 +31,8 @@ fn gl_generate() {
+                 "EGL_EXT_platform_x11",
+                 "EGL_KHR_platform_wayland",
+                 "EGL_EXT_platform_wayland",
++                "EGL_KHR_platform_redox",
++                "EGL_EXT_platform_redox",
+                 "EGL_KHR_platform_gbm",
+                 "EGL_MESA_platform_gbm",
+                 "EGL_MESA_platform_surfaceless",
+diff --git a/src/backend/allocator/dmabuf.rs b/src/backend/allocator/dmabuf.rs
+index 405e544b..ffaa85ce 100644
+--- a/src/backend/allocator/dmabuf.rs
++++ b/src/backend/allocator/dmabuf.rs
+@@ -321,6 +321,7 @@ impl Dmabuf {
+             .planes
+             .get(idx)
+             .ok_or(DmabufSyncFailed::PlaneIndexOutOfBound)?;
++        #[cfg(not(target_os = "redox"))]
+         unsafe { rustix::ioctl::ioctl(&plane.fd, Setter::<DMA_BUF_SYNC, _>::new(dma_buf_sync { flags })) }
+             .map_err(std::io::Error::from)?;
+         Ok(())
+@@ -399,6 +400,7 @@ struct dma_buf_sync {
+     flags: DmabufSyncFlags,
+ }
+ 
++#[cfg(not(target_os = "redox"))]
+ const DMA_BUF_SYNC: rustix::ioctl::Opcode = rustix::ioctl::opcode::write::<dma_buf_sync>(b'b', 0);
+ 
+ /// A mapping into a [`Dmabuf`]
+diff --git a/src/backend/egl/native.rs b/src/backend/egl/native.rs
+index b98b94f7..389b8577 100644
+--- a/src/backend/egl/native.rs
++++ b/src/backend/egl/native.rs
+@@ -214,7 +214,41 @@ impl EGLNativeDisplay for Arc<dyn WinitWindow> {
+                     ),
+                 ]
+             }
+-            _ => unreachable!("No backends for winit other then Wayland and X11 are supported"),
++            Ok(raw_window_handle::RawDisplayHandle::Orbital(handle)) => {
++                let display = &raw const handle;
++                //TODO: submit to EGL registry when ready
++                const PLATFORM_REDOX_KHR: ffi::egl::types::EGLenum = 0x31D9;
++                const PLATFORM_REDOX_EXT: ffi::egl::types::EGLenum = 0x31D9;
++                vec![
++                    EGLPlatform::new(
++                        PLATFORM_REDOX_KHR,
++                        stringify!(PLATFORM_REDOX_KHR),
++                        display as *mut _,
++                        vec![ffi::egl::NONE as ffi::EGLint],
++                        &["EGL_KHR_platform_redox"],
++                    ),
++                    EGLPlatform::new(
++                        PLATFORM_REDOX_EXT,
++                        stringify!(PLATFORM_REDOX_EXT),
++                        display as *mut _,
++                        vec![ffi::egl::NONE as ffi::EGLint],
++                        &["EGL_EXT_platform_redox"],
++                    ),
++                    egl_platform!(
++                        PLATFORM_ANGLE_ANGLE,
++                        display,
++                        &["EGL_ANGLE_platform_angle", "EGL_ANGLE_platform_angle_vulkan"],
++                        vec![
++                            ffi::egl::PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE,
++                            PLATFORM_REDOX_EXT as _,
++                            ffi::egl::PLATFORM_ANGLE_TYPE_ANGLE,
++                            ffi::egl::PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,
++                            ffi::egl::NONE as ffi::EGLint
++                        ]
++                    ),
++                ]
++            }
++            _ => unreachable!("No backends for winit other then Wayland, X11, and Orbital are supported"),
+         }
+     }
+ }
+@@ -423,3 +457,29 @@ unsafe impl EGLNativeSurface for wegl::WlEglSurface {
+         Some("Winit/Wayland".into())
+     }
+ }
++
++#[cfg(feature = "backend_winit")]
++#[derive(Debug)]
++pub struct OrbitalWindow(pub usize);
++
++#[cfg(feature = "backend_winit")]
++unsafe impl EGLNativeSurface for OrbitalWindow {
++    unsafe fn create(
++        &self,
++        display: &Arc<EGLDisplayHandle>,
++        config_id: ffi::egl::types::EGLConfig,
++    ) -> Result<*const c_void, super::EGLError> {
++        wrap_egl_call_ptr(|| unsafe {
++            ffi::egl::CreatePlatformWindowSurfaceEXT(
++                display.handle,
++                config_id,
++                self.0 as *mut _,
++                WINIT_SURFACE_ATTRIBUTES.as_ptr(),
++            )
++        })
++    }
++
++    fn identifier(&self) -> Option<String> {
++        Some("Winit/Orbital".into())
++    }
++}
+\ No newline at end of file
+diff --git a/src/backend/winit/mod.rs b/src/backend/winit/mod.rs
+index 45dd05af..fdae789c 100644
+--- a/src/backend/winit/mod.rs
++++ b/src/backend/winit/mod.rs
+@@ -267,7 +267,19 @@ where
+                         .map_err(EGLError::CreationFailed)?
+                     }
+                 }
+-                _ => panic!("only running on Wayland or with Xlib is supported"),
++                Ok(RawWindowHandle::Orbital(handle)) => {
++                    debug!("Winit backend: Orbital");
++                    unsafe {
++                        EGLSurface::new(
++                            &display,
++                            context.pixel_format().unwrap(),
++                            context.config_id(),
++                            native::OrbitalWindow(handle.window.as_ptr() as usize),
++                        )
++                        .map_err(EGLError::CreationFailed)?
++                    }
++                }
++                _ => panic!("only running on Wayland, Orbital, or with Xlib is supported"),
+             };
+ 
+             let _ = context.unbind();
+diff --git a/src/wayland/drm_syncobj/sync_point.rs b/src/wayland/drm_syncobj/sync_point.rs
+index 52d6cf3b..5e6e004e 100644
+--- a/src/wayland/drm_syncobj/sync_point.rs
++++ b/src/wayland/drm_syncobj/sync_point.rs
+@@ -124,6 +124,7 @@ impl DrmSyncPoint {
+     }
+ 
+     /// Create an eventfd that will be signaled by the syncpoint
++    #[cfg(not(target_os = "redox"))]
+     pub fn eventfd(&self) -> io::Result<Arc<OwnedFd>> {
+         let fd = rustix::event::eventfd(
+             0,
+@@ -141,6 +142,11 @@ impl DrmSyncPoint {
+         Ok(fd)
+     }
+ 
++    #[cfg(target_os = "redox")]
++    pub fn eventfd(&self) -> io::Result<Arc<OwnedFd>> {
++        Err(io::Error::new(io::ErrorKind::Other, "eventfd not implemented on Redox"))
++    }
++
+     /// Signal the sync point.
+     pub fn signal(&self) -> io::Result<()> {
+         let ctx = self.timeline.0.dev_ctx.lock().unwrap();
+diff --git a/src/wayland/shm/pool.rs b/src/wayland/shm/pool.rs
+index b52e731b..30b62d86 100644
+--- a/src/wayland/shm/pool.rs
++++ b/src/wayland/shm/pool.rs
+@@ -350,7 +350,7 @@ extern "C" fn sigbus_handler(_signum: libc::c_int, info: *mut libc::siginfo_t, _
+ /// SAFETY:
+ /// The returned pointer points to a struct. Make sure that you use it
+ /// appropriately.
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
+ unsafe fn siginfo_si_addr(info: *mut libc::siginfo_t) -> *mut libc::c_void {
+     #[repr(C)]
+     #[allow(non_camel_case_types)]
+@@ -362,7 +362,7 @@ unsafe fn siginfo_si_addr(info: *mut libc::siginfo_t) -> *mut libc::c_void {
+     unsafe { (*(info as *const siginfo_t)).si_addr }
+ }
+ 
+-#[cfg(not(any(target_os = "linux", target_os = "android")))]
++#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "redox")))]
+ unsafe fn siginfo_si_addr(info: *mut libc::siginfo_t) -> *mut libc::c_void {
+     unsafe { (*info).si_addr as _ }
+ }
+diff --git a/src/utils/sealed_file.rs b/src/utils/sealed_file.rs
+--- a/src/utils/sealed_file.rs
++++ b/src/utils/sealed_file.rs
+@@ -53,7 +53,8 @@
+     /// Create a `[SealedFile]` with the given binary data.
+     #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "android")))]
+     pub fn with_data(name: &CStr, data: &[u8]) -> Result<Self, std::io::Error> {
+-        use rand::{Rng, distr::Alphanumeric};
++        // rand 0.10: sample() is on RngExt (only this non-memfd path, so Redox, uses it)
++        use rand::{RngExt, distr::Alphanumeric};
+         use rustix::{
+             io::Errno,
+             shm::{self, Mode},

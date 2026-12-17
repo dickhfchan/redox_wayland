@@ -1,7 +1,9 @@
 #TODO fix bad wayland performance
+# COSMIC 1.12 (epoch-1.12.0). jackpot51/cosmic-app-library's `redox` branch
+# only redirected dependencies to forks: now ../redox-cosmic/redox-cosmic.sh.
 [source]
-git = "https://github.com/jackpot51/cosmic-app-library"
-branch = "redox"
+git = "https://github.com/pop-os/cosmic-app-library"
+rev = "d95cb7a285e699f69857ef0b7fa8921610cd96f9"
 shallow_clone = true
 [build]
 template = "custom"
@@ -16,10 +18,9 @@ export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
 # No D-Bus on Redox: run standalone (open at once, exit on close)
 rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-standalone.patch"
-# Render on the GPU with wgpu (see ../redox-wgpu/redox-wgpu.sh)
-. "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
-redox_wgpu ./src/Cargo.toml 8c5f2d3
-cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+# libcosmic and its iced/winit/softbuffer with the shared Redox patches
+. "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
+redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
 cookbook_cargo --no-default-features --features wgpu
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications"

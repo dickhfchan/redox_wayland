@@ -1,0 +1,26 @@
+diff --git a/src/event_loop.rs b/src/event_loop.rs
+index 952a877..66f389f 100644
+--- a/src/event_loop.rs
++++ b/src/event_loop.rs
+@@ -318,6 +318,21 @@ pub struct EventLoop {
+     user_events_receiver: mpsc::Receiver<()>,
+ }
+ 
++// The event queue's fd, so the loop can be polled by another event loop
++// (calloop, mio) and pumped with pump_app_events, as on Wayland and X11
++impl std::os::fd::AsFd for EventLoop {
++    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
++        use std::os::fd::AsRawFd;
++        // SAFETY: the queue is open while the event loop (which owns it) lives
++        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.as_raw_fd()) }
++    }
++}
++impl std::os::fd::AsRawFd for EventLoop {
++    fn as_raw_fd(&self) -> std::os::fd::RawFd {
++        self.window_target.event_socket.raw().fd() as std::os::fd::RawFd
++    }
++}
++
+ impl EventLoop {
+     pub fn new(_: &PlatformSpecificEventLoopAttributes) -> Result<Self, EventLoopError> {
+         static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);

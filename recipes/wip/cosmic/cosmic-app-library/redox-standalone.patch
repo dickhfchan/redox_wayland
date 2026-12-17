@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 00c6125..b2e291d 100644
+index b838303..6382f81 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -175,14 +175,22 @@ pub fn run() -> cosmic::iced::Result {
+@@ -185,14 +185,22 @@ pub fn run() -> cosmic::iced::Result {
          .no_main_window(true)
          .exit_on_close(false);
  
@@ -27,17 +27,16 @@ index 00c6125..b2e291d 100644
  pub struct AppSource(PathSource);
  
  impl AppSource {
-@@ -565,13 +573,18 @@ impl CosmicAppLibrary {
+@@ -652,12 +660,17 @@ impl CosmicAppLibrary {
          self.surface_state = SurfaceState::Hidden;
          self.hand_over.clear();
  
 -        iced::Task::batch(vec![
 +        let mut tasks = vec![
-             text_input::focus(SEARCH_ID.clone()),
              destroy_popup(*MENU_ID),
              destroy_layer_surface(*NEW_GROUP_WINDOW_ID),
              destroy_layer_surface(*DELETE_GROUP_WINDOW_ID),
-             destroy_layer_surface(*WINDOW_ID),
+             destroy_layer_surface(SurfaceId::RESERVED),
 -        ])
 +        ];
 +        if STANDALONE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -48,7 +47,7 @@ index 00c6125..b2e291d 100644
      }
  
      fn activate_app(
-@@ -1771,7 +1784,8 @@ impl cosmic::Application for CosmicAppLibrary {
+@@ -1911,7 +1924,8 @@ impl cosmic::Application for CosmicAppLibrary {
          };
  
          // Auto-activate when running in standalone mode

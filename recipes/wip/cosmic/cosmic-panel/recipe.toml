@@ -1,7 +1,9 @@
 #TODO fix bad wayland performance
+# COSMIC 1.12 (epoch-1.12.0). jackpot51/cosmic-panel's `redox` branch only
+# redirected dependencies to forks; the smithay one is redox-smithay.patch.
 [source]
-git = "https://github.com/jackpot51/cosmic-panel"
-branch = "redox"
+git = "https://github.com/pop-os/cosmic-panel"
+rev = "7e3dc12e50d80181b8f935a33e5896e3a76ec096"
 shallow_clone = true
 [build]
 template = "custom"
@@ -19,24 +21,29 @@ script = """
 DYNAMIC_INIT
 export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
 DATA="${COOKBOOK_SOURCE}/data/default_schema"
-# Build from a copy with zbus redirected to the Redox fork (upstream zbus needs
-# Unix socket ancillary data APIs that Redox's nix does not provide)
 rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
-# smithay-fork API compat + no abstract sockets on Redox
+# No abstract sockets on Redox (wp_security_context)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-build.patch"
 # Log applet process starts (failures were silently ignored)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-spawn-log.patch"
 # Applets render on the GPU: dmabuf feedback with the render node as main device
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-applet-gpu.patch"
-python3 - ./src/Cargo.toml <<'PY'
-import sys
-p = sys.argv[1]; s = open(p).read()
-s = s.replace("[patch.crates-io]", '[patch.crates-io]' + chr(10) + 'zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }', 1)
-open(p, 'w').write(s)
-PY
-# Re-resolve only zbus; cargo install ignores the lockfile without --locked,
-# which would pull an incompatible upstream libcosmic
-cargo update --manifest-path ./src/Cargo.toml -p zbus@5.12.0
+# smithay at the locked revision, with Redox patches (see ../cosmic-comp)
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+cargo fetch --manifest-path ./src/Cargo.toml
+SMITHAY_REV="$(sed -n 's|^.*git+https://github.com/smithay/smithay?rev=[0-9a-f]*#\\([0-9a-f]\\{7\\}\\).*$|\\1|p' ./src/Cargo.lock | head -n 1)"
+[ -n "${SMITHAY_REV}" ]
+rm -rf ./redox-smithay
+cp -r "$(ls -d "${CARGO_HOME_DIR}"/git/checkouts/smithay-*/"${SMITHAY_REV}" | head -n 1)" ./redox-smithay
+patch -d ./redox-smithay -p1 < "${COOKBOOK_RECIPE}/redox-smithay.patch"
+cat >> ./src/Cargo.toml <<PATCH
+
+[patch.'https://github.com/smithay/smithay']
+smithay = { path = '${PWD}/redox-smithay' }
+PATCH
+# libcosmic and its iced/winit/softbuffer with the shared Redox patches
+. "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
+redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src/cosmic-panel-bin"
 cookbook_cargo --no-default-features
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/cosmic"

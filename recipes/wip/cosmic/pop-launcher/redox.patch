@@ -11,7 +11,7 @@ index 1d786d8..9711145 100644
              "recent" => plugins::recent::main().await,
              "scripts" => plugins::scripts::main().await,
 diff --git a/plugins/Cargo.toml b/plugins/Cargo.toml
-index a9b9d1a..bdf974c 100644
+index fc5844a..494eac9 100644
 --- a/plugins/Cargo.toml
 +++ b/plugins/Cargo.toml
 @@ -7,7 +7,6 @@ edition.workspace = true
@@ -19,18 +19,18 @@ index a9b9d1a..bdf974c 100644
  
  [dependencies]
 -async-pidfd = "0.1.5"
- fork = "0.2.0"
- freedesktop-desktop-entry = "0.7.19"
- human_format = "1.1.0"
-@@ -41,6 +40,9 @@ sctk = { package = "smithay-client-toolkit", version = "0.20.0", features = [
+ fork = "0.11"
+ freedesktop-desktop-entry = "0.8.4"
+ human_format = "1.2.1"
+@@ -40,6 +39,9 @@ sctk = { package = "smithay-client-toolkit", version = "0.20.0", features = [
  # dependencies desktop entries
- switcheroo-control = { git = "https://github.com/pop-os/dbus-settings-bindings" }
+ switcheroo-control-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings" }
  
 +[target.'cfg(not(target_os = "redox"))'.dependencies]
 +async-pidfd = "0.1.5"
 +
  [dependencies.reqwest]
- version = "0.12.23"
+ version = "0.13.5"
  default-features = false
 diff --git a/plugins/src/lib.rs b/plugins/src/lib.rs
 index dd26932..611242c 100644

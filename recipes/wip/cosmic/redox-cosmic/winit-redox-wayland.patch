@@ -1,0 +1,41 @@
+diff --git a/winit/Cargo.toml b/winit/Cargo.toml
+index 5fb82c02..c7223b91 100644
+--- a/winit/Cargo.toml
++++ b/winit/Cargo.toml
+@@ -95,7 +95,7 @@ winit-uikit.workspace = true
+ winit-win32.workspace = true
+ 
+ # Linux
+-[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
++[target.'cfg(all(unix, not(any(target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
+ libc.workspace = true
+ rustix = { workspace = true, features = ["std", "thread"] }
+ winit-common = { workspace = true, features = ["xkb"] }
+diff --git a/winit/build.rs b/winit/build.rs
+index 1105d584..25e39b22 100644
+--- a/winit/build.rs
++++ b/winit/build.rs
+@@ -17,8 +17,8 @@ fn main() {
+ 
+         // Native displays.
+         x11_platform: { all(feature = "x11", free_unix, not(redox)) },
+-        wayland_platform: { all(feature = "wayland", free_unix, not(redox)) },
+-        orbital_platform: { redox },
++        wayland_platform: { all(feature = "wayland", free_unix) },
++        orbital_platform: { all(redox, not(feature = "wayland")) },
+     }
+ 
+     // Winit defined cfgs.
+diff --git a/winit/src/platform_impl/linux/mod.rs b/winit/src/platform_impl/linux/mod.rs
+index 877e0dc6..33d0ac07 100644
+--- a/winit/src/platform_impl/linux/mod.rs
++++ b/winit/src/platform_impl/linux/mod.rs
+@@ -191,7 +191,7 @@ fn is_main_thread() -> bool {
+     unsafe { pthread_main_np() == 1 }
+ }
+ 
+-#[cfg(target_os = "netbsd")]
++#[cfg(any(target_os = "netbsd", target_os = "redox"))]
+ fn is_main_thread() -> bool {
+     std::thread::current().name() == Some("main")
+ }

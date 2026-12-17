@@ -1,0 +1,822 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 84d7a83..14d5f38 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -13,8 +13,7 @@ members = ["cosmic-comp-config", "cosmic-comp-ipc"]
+ anyhow = { version = "1.0.102", features = ["backtrace"] }
+ bitflags = "2.11.0"
+ calloop = { version = "0.14.4", features = ["executor", "stream"] }
+-cosmic-comp-config = { path = "cosmic-comp-config", features = [
+-    "libdisplay-info",
++cosmic-comp-config = { path = "cosmic-comp-config", default-features = false, features = [
+     "output",
+ ] }
+ cosmic-comp-ipc = { path = "cosmic-comp-ipc" }
+@@ -30,7 +29,7 @@ cosmic-settings-daemon-config = { git = "https://github.com/pop-os/cosmic-settin
+     "greeter",
+ ] }
+ cosmic-text = { version = "0.19", features = ["shape-run-cache"] }
+-libdisplay-info = "0.3.0"
++libdisplay-info = { version = "0.3.0", optional = true }
+ egui = { version = "0.31.1", optional = true }
+ egui_plot = { version = "0.31.0", optional = true }
+ i18n-embed = { version = "0.16", features = [
+@@ -97,14 +96,12 @@ version = "0.7.0"
+ default-features = false
+ features = [
+     "backend_drm",
+-    "backend_gbm",
+     "backend_egl",
++    "backend_gbm",
+     "backend_libei",
+-    "backend_libinput",
+     "backend_session_libseat",
+-    "backend_udev",
+-    "backend_winit",
+     "backend_vulkan",
++    "backend_winit",
+     "backend_x11",
+     "desktop",
+     "renderer_glow",
+@@ -121,9 +118,12 @@ optional = true
+ 
+ [features]
+ debug = ["egui", "egui_plot", "smithay-egui", "anyhow/backtrace"]
+-default = ["systemd"]
++default = ["libdisplay-info", "libinput", "systemd", "udev"]
++libdisplay-info = ["dep:libdisplay-info", "cosmic-comp-config/libdisplay-info"]
++libinput = ["cosmic-comp-config/input", "smithay/backend_libinput", "udev"]
+ logind = ["cosmic-login1-zbus"]
+ systemd = ["libsystemd", "logind", "tracing-journald"]
++udev = ["smithay/backend_udev"]
+ profile-with-tracy = ["profiling/profile-with-tracy", "tracy-client/default"]
+ profile-with-tracy-gpu = ["profile-with-tracy", "smithay/tracy_gpu_profiling"]
+ 
+diff --git a/cosmic-comp-config/Cargo.toml b/cosmic-comp-config/Cargo.toml
+index f01a4bb..5b71b7c 100644
+--- a/cosmic-comp-config/Cargo.toml
++++ b/cosmic-comp-config/Cargo.toml
+@@ -6,7 +6,7 @@ edition = "2024"
+ [dependencies]
+ cosmic-config = { git = "https://github.com/pop-os/libcosmic/" }
+ cosmic-randr-shell = { git = "https://github.com/pop-os/cosmic-randr/", optional = true }
+-input = "0.10.0"
++input = { version = "0.10.0", default-features = false, optional = true }
+ libdisplay-info = { version = "0.3.0", optional = true }
+ serde = { version = "1", features = ["derive"] }
+ ron = { version = "0.12", optional = true }
+@@ -16,6 +16,6 @@ tracing = { version = "0.1.44", features = [
+ ], optional = true }
+ 
+ [features]
+-default = []
++default = ["input"]
+ output = ["ron", "tracing"]
+ randr = ["cosmic-randr-shell", "output"]
+diff --git a/cosmic-comp-config/src/lib.rs b/cosmic-comp-config/src/lib.rs
+index e020edc..95494d0 100644
+--- a/cosmic-comp-config/src/lib.rs
++++ b/cosmic-comp-config/src/lib.rs
+@@ -2,11 +2,14 @@
+ 
+ use cosmic_config::{CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry};
+ use serde::{Deserialize, Serialize};
++#[cfg(feature = "input")]
+ use std::collections::HashMap;
+ use std::time::Duration;
+ 
++#[cfg(feature = "input")]
+ use crate::input::TouchpadOverride;
+ 
++#[cfg(feature = "input")]
+ pub mod input;
+ #[cfg(feature = "output")]
+ pub mod output;
+@@ -79,9 +82,13 @@ pub enum DecorationPreference {
+ pub struct CosmicCompConfig {
+     pub workspaces: workspace::WorkspaceConfig,
+     pub pinned_workspaces: Vec<workspace::PinnedWorkspace>,
++    #[cfg(feature = "input")]
+     pub input_default: input::InputConfig,
++    #[cfg(feature = "input")]
+     pub input_touchpad: input::InputConfig,
++    #[cfg(feature = "input")]
+     pub input_touchpad_override: TouchpadOverride,
++    #[cfg(feature = "input")]
+     pub input_devices: HashMap<String, input::InputConfig>,
+     pub xkb_config: XkbConfig,
+     pub keyboard_config: KeyboardConfig,
+@@ -122,8 +129,10 @@ impl Default for CosmicCompConfig {
+         Self {
+             workspaces: Default::default(),
+             pinned_workspaces: Vec::new(),
++            #[cfg(feature = "input")]
+             input_default: Default::default(),
+             // By default, enable tap-to-click and disable-while-typing.
++            #[cfg(feature = "input")]
+             input_touchpad: input::InputConfig {
+                 state: input::DeviceState::Enabled,
+                 click_method: Some(input::ClickMethod::Clickfinger),
+@@ -136,7 +145,9 @@ impl Default for CosmicCompConfig {
+                 }),
+                 ..Default::default()
+             },
++            #[cfg(feature = "input")]
+             input_touchpad_override: Default::default(),
++            #[cfg(feature = "input")]
+             input_devices: Default::default(),
+             xkb_config: Default::default(),
+             keyboard_config: Default::default(),
+diff --git a/src/backend/kms/device.rs b/src/backend/kms/device.rs
+index 2eb14d1..fba1da1 100644
+--- a/src/backend/kms/device.rs
++++ b/src/backend/kms/device.rs
+@@ -690,11 +690,13 @@ impl Device {
+         reuse: Option<ReusableDevice>,
+     ) -> Result<Self, DeviceError> {
+         let path = path.as_ref();
++        // Redox has no controlling terminals (no O_NOCTTY)
++        #[cfg(not(target_os = "redox"))]
++        let oflags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK;
++        #[cfg(target_os = "redox")]
++        let oflags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK;
+         let fd = session
+-            .open(
+-                path,
+-                OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+-            )
++            .open(path, oflags)
+             .map(DeviceFd::from)
+             .map(DrmDeviceFd::new)
+             .map_err(|err| match err {
+@@ -1198,9 +1200,6 @@ fn create_output_for_conn(drm: &mut DrmDevice, conn: connector::Handle) -> Resul
+         .get_connector(conn, false)
+         .with_context(|| "Failed to query connector info")?;
+     let interface = drm_helpers::interface_name(drm, conn)?;
+-    let edid_info = drm_helpers::edid_info(drm, conn)
+-        .inspect_err(|err| warn!(?err, "failed to get EDID for {}", interface))
+-        .ok();
+     let (phys_w, phys_h) = conn_info.size().unwrap_or((0, 0));
+ 
+     let output = Output::new(
+@@ -1215,25 +1214,34 @@ fn create_output_for_conn(drm: &mut DrmDevice, conn: connector::Handle) -> Resul
+                 connector::SubPixel::None => Subpixel::None,
+                 _ => Subpixel::Unknown,
+             },
+-            make: edid_info
+-                .as_ref()
+-                .and_then(|info| info.make())
+-                .unwrap_or_else(|| String::from("Unknown")),
+-            model: edid_info
+-                .as_ref()
+-                .and_then(|info| info.model())
+-                .unwrap_or_else(|| String::from("Unknown")),
+-            serial_number: edid_info
+-                .as_ref()
+-                .and_then(|info| info.serial())
+-                .unwrap_or_else(|| String::from("Unknown")),
++            make: String::from("Unknown"),
++            model: String::from("Unknown"),
++            serial_number: String::from("Unknown"),
+         },
+     );
+-    if let Some(edid) = edid_info.as_ref().and_then(|x| x.edid()) {
+-        output
+-            .user_data()
+-            .insert_if_missing(|| EdidProduct::from(edid.vendor_product()));
++
++    #[cfg(feature = "libdisplay-info")]
++    {
++        if let Ok(info) = drm_helpers::edid_info(drm, conn)
++            .inspect_err(|err| warn!(?err, "failed to get EDID for {}", interface))
++        {
++            if let Some(make) = info.make() {
++                output.make = make;
++            }
++            if let Some(model) = info.model() {
++                output.model = model;
++            }
++            if let Some(serial) = info.serial() {
++                output.serial_number = serial;
++            }
++            if let Some(edid) = info.edid() {
++                output
++                    .user_data()
++                    .insert_if_missing(|| EdidProduct::from(edid.vendor_product()));
++            }
++        }
+     }
++
+     Ok(output)
+ }
+ 
+diff --git a/src/backend/kms/drm_helpers.rs b/src/backend/kms/drm_helpers.rs
+index 4e2b2a7..620e13c 100644
+--- a/src/backend/kms/drm_helpers.rs
++++ b/src/backend/kms/drm_helpers.rs
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+ use anyhow::{Context, Result, anyhow};
++#[cfg(feature = "libdisplay-info")]
+ use libdisplay_info::{edid::DisplayDescriptorTag, info::Info};
+ use smithay::{
+     backend::drm::DrmDevice,
+@@ -203,6 +204,7 @@ pub fn interface_name(device: &impl ControlDevice, connector: connector::Handle)
+     ))
+ }
+ 
++#[cfg(feature = "libdisplay-info")]
+ pub fn edid_info(device: &impl ControlDevice, connector: connector::Handle) -> Result<Info> {
+     let edid_prop = get_prop(device, connector, "EDID")?;
+     let edid_info = device.get_property(edid_prop)?;
+@@ -250,7 +252,7 @@ pub fn get_property_val(
+         let info = device.get_property(prop)?;
+         if Some(name) == info.name().to_str().ok() {
+             let val_type = info.value_type();
+-            return Ok((val_type, val));
++            return Ok((val_type.clone(), val));
+         }
+     }
+     anyhow::bail!("No prop found for {}", name)
+@@ -280,16 +282,19 @@ pub fn get_minimum_refresh_rate(
+     device: &impl ControlDevice,
+     connector: connector::Handle,
+ ) -> Result<Option<u32>> {
+-    let info = edid_info(device, connector)?;
+-    let edid = info.edid().context("EDID lacking into")?;
+-    for descriptor in edid.display_descriptors() {
+-        if descriptor.tag() == DisplayDescriptorTag::RangeLimits {
+-            return Ok(Some(
+-                descriptor
+-                    .range_limits()
+-                    .context("Invalid range limits descriptor")?
+-                    .min_vert_rate_hz as u32,
+-            ));
++    #[cfg(feature = "libdisplay-info")]
++    {
++        let info = edid_info(device, connector)?;
++        let edid = info.edid().context("EDID lacking into")?;
++        for descriptor in edid.display_descriptors() {
++            if descriptor.tag() == DisplayDescriptorTag::RangeLimits {
++                return Ok(Some(
++                    descriptor
++                        .range_limits()
++                        .context("Invalid range limits descriptor")?
++                        .min_vert_rate_hz as u32,
++                ));
++            }
+         }
+     }
+ 
+@@ -306,7 +311,7 @@ pub fn get_max_bpc(
+ 
+     let info = dev.get_property(handle)?;
+     let range = match info.value_type() {
+-        property::ValueType::UnsignedRange(x, y) => (x as u32)..(y as u32),
++        property::ValueType::UnsignedRange(x, y) => (*x as u32)..(*y as u32),
+         _ => return Err(anyhow!("max bpc has wrong value type")),
+     };
+ 
+diff --git a/src/backend/kms/mod.rs b/src/backend/kms/mod.rs
+index df06dd6..533b569 100644
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -16,16 +16,21 @@ use calloop::{
+ use cosmic_comp_config::output::comp::{AdaptiveSync, OutputState};
+ use indexmap::IndexMap;
+ use render::gles::GbmGlowBackend;
++#[cfg(feature = "udev")]
++use smithay::backend::udev::{UdevBackend, UdevEvent, primary_gpu};
++#[cfg(feature = "libinput")]
++use smithay::{
++    backend::libinput::{LibinputInputBackend, LibinputSessionInterface},
++    reexports::input::{self, Libinput},
++};
+ use smithay::{
+     backend::{
+         allocator::{Buffer, dmabuf::Dmabuf, format::FormatSet},
+         drm::{DrmDeviceFd, DrmNode, NodeType, VrrSupport, output::DrmOutputRenderElements},
+         egl::{EGLContext, EGLDevice, EGLDisplay},
+         input::InputEvent,
+-        libinput::{LibinputInputBackend, LibinputSessionInterface},
+         renderer::{glow::GlowRenderer, multigpu::GpuManager},
+         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
+-        udev::{UdevBackend, UdevEvent, primary_gpu},
+     },
+     output::Output,
+     reexports::{
+@@ -38,7 +43,6 @@ use smithay::{
+                 crtc,
+             },
+         },
+-        input::{self, Libinput},
+         wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
+         wayland_server::{Client, DisplayHandle},
+     },
+@@ -72,6 +76,7 @@ use super::render::{CLEAR_COLOR, CursorMode, output_elements};
+ #[derive(Debug)]
+ pub struct KmsState {
+     pub drm_devices: IndexMap<DrmNode, Device>,
++    #[cfg(feature = "libinput")]
+     pub input_devices: HashMap<String, input::Device>,
+     pub primary_node: Arc<RwLock<Option<DrmNode>>>,
+     // Mesa llvmpipe renderer, if supported and there are no render nodes
+@@ -79,6 +84,7 @@ pub struct KmsState {
+     pub api: GpuManager<GbmGlowBackend<DrmDeviceFd>>,
+ 
+     pub session: LibSeatSession,
++    #[cfg(feature = "libinput")]
+     libinput: Libinput,
+ 
+     pub syncobj_state: Option<DrmSyncobjState>,
+@@ -101,42 +107,49 @@ pub fn init_backend(
+     let (session, notifier) = LibSeatSession::new().context("Failed to acquire session")?;
+ 
+     // setup input
++    #[cfg(feature = "libinput")]
+     let libinput_context = init_libinput(dh, &session, &event_loop.handle())
+         .context("Failed to initialize libinput backend")?;
+ 
+     // watch for gpu events
++    #[cfg(feature = "udev")]
+     let udev_dispatcher = init_udev(session.seat(), &event_loop.handle())
+         .context("Failed to initialize udev connection")?;
+ 
+     // handle session events
+-    let loop_signal = event_loop.get_signal();
+-    let dispatcher = udev_dispatcher.clone();
+-    event_loop
+-        .handle()
+-        .insert_source(notifier, move |event, &mut (), state| match event {
+-            SessionEvent::ActivateSession => {
+-                state.resume_session(
+-                    dispatcher.clone(),
+-                    state.common.event_loop_handle.clone(),
+-                    loop_signal.clone(),
+-                );
+-            }
+-            SessionEvent::PauseSession => {
+-                state.pause_session();
+-            }
+-        })
+-        .map_err(|err| err.error)
+-        .context("Failed to initialize session event source")?;
++    #[cfg(feature = "udev")]
++    {
++        let loop_signal = event_loop.get_signal();
++        let dispatcher = udev_dispatcher.clone();
++        event_loop
++            .handle()
++            .insert_source(notifier, move |event, &mut (), state| match event {
++                SessionEvent::ActivateSession => {
++                    state.resume_session(
++                        dispatcher.clone(),
++                        state.common.event_loop_handle.clone(),
++                        loop_signal.clone(),
++                    );
++                }
++                SessionEvent::PauseSession => {
++                    state.pause_session();
++                }
++            })
++            .map_err(|err| err.error)
++            .context("Failed to initialize session event source")?;
++    }
+ 
+     // finish backend initialization
+     state.backend = BackendData::Kms(KmsState {
+         drm_devices: IndexMap::new(),
++        #[cfg(feature = "libinput")]
+         input_devices: HashMap::new(),
+         primary_node: Arc::new(RwLock::new(None)),
+         software_renderer: None,
+         api: GpuManager::new(GbmGlowBackend::new()).context("Failed to initialize gpu backend")?,
+ 
+         session,
++        #[cfg(feature = "libinput")]
+         libinput: libinput_context,
+ 
+         syncobj_state: None,
+@@ -144,8 +157,9 @@ pub fn init_backend(
+     });
+ 
+     // manually add already present gpus
+-    let mut failed_gpus = Vec::new();
+-    let mut outputs = Vec::new();
++    let mut failed_gpus = Vec::<(smithay::reexports::rustix::fs::Dev, std::path::PathBuf)>::new();
++    let mut outputs = Vec::<Output>::new();
++    #[cfg(feature = "udev")]
+     for (dev, path) in udev_dispatcher.as_source_ref().device_list() {
+         match state.device_added(dev, path, dh) {
+             Ok(added) => outputs.extend(added),
+@@ -250,6 +264,7 @@ pub fn init_backend(
+     Ok(())
+ }
+ 
++#[cfg(feature = "libinput")]
+ fn init_libinput(
+     dh: &DisplayHandle,
+     session: &LibSeatSession,
+@@ -290,11 +305,16 @@ fn init_libinput(
+ }
+ 
+ fn determine_boot_gpu(seat: String) -> Option<DrmNode> {
+-    let primary_node = primary_gpu(&seat)
+-        .ok()
+-        .flatten()
+-        .and_then(|x| DrmNode::from_path(x).ok());
+-    primary_node.and_then(|x| x.node_with_type(NodeType::Render).and_then(Result::ok))
++    #[cfg(feature = "udev")]
++    {
++        let primary_node = primary_gpu(&seat)
++            .ok()
++            .flatten()
++            .and_then(|x| DrmNode::from_path(x).ok());
++        return primary_node.and_then(|x| x.node_with_type(NodeType::Render).and_then(Result::ok));
++    }
++
++    None
+ }
+ 
+ fn determine_primary_gpu(
+@@ -364,6 +384,7 @@ fn software_renderer() -> anyhow::Result<GlowRenderer> {
+     unsafe { Ok(GlowRenderer::new(context)?) }
+ }
+ 
++#[cfg(feature = "udev")]
+ fn init_udev(
+     seat: String,
+     evlh: &LoopHandle<'static, State>,
+@@ -408,6 +429,7 @@ fn init_udev(
+ }
+ 
+ impl State {
++    #[cfg(feature = "libinput")]
+     fn resume_session(
+         &mut self,
+         dispatcher: Dispatcher<'static, UdevBackend, Self>,
+@@ -510,6 +532,7 @@ impl State {
+         loop_signal.wakeup();
+     }
+ 
++    #[cfg(feature = "libinput")]
+     fn pause_session(&mut self) {
+         let backend = self.backend.kms();
+         backend.libinput.suspend();
+diff --git a/src/backend/winit.rs b/src/backend/winit.rs
+index 8f3d14c..3e9d2de 100644
+--- a/src/backend/winit.rs
++++ b/src/backend/winit.rs
+@@ -213,6 +213,22 @@ pub fn init_backend(
+             };
+         })
+         .map_err(|_| anyhow::anyhow!("Failed to init eventloop timer for winit"))?;
++
++    //TODO: why does Redox OS needs a special frame timer?
++    #[cfg(target_os = "redox")]
++    {
++        use calloop::timer::{TimeoutAction, Timer};
++        let event_ping_handle = event_ping.clone();
++        let duration = Duration::from_secs_f64(1000.0 / (mode.refresh as f64));
++        event_loop
++            .handle()
++            .insert_source(Timer::from_duration(duration), move |_, _, _| {
++                event_ping_handle.ping();
++                TimeoutAction::ToDuration(duration)
++            })
++            .map_err(|_| anyhow::anyhow!("Failed to init Redox frame timer for winit"))?;
++    }
++
+     event_ping.ping();
+ 
+     state.backend = BackendData::Winit(WinitState {
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 4d47576..4f96e20 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -14,6 +14,10 @@ use cosmic_config::{ConfigGet, ConfigSet, CosmicConfigEntry};
+ use cosmic_settings_config::window_rules::ApplicationException;
+ use cosmic_settings_config::{Shortcuts, shortcuts, window_rules};
+ use serde::{Deserialize, Serialize};
++#[cfg(feature = "libinput")]
++pub use smithay::reexports::input::{
++    AccelProfile, ClickMethod, Device as InputDevice, ScrollMethod, SendEventsMode, TapButtonMap,
++};
+ use smithay::wayland::xdg_activation::XdgActivationState;
+ use smithay::{
+     backend::input::InputTime,
+@@ -23,13 +27,7 @@ pub use smithay::{
+     backend::input::{self as smithay_input, KeyState},
+     input::keyboard::{Keysym, ModifiersState, keysyms as KeySyms},
+     output::{Mode, Output},
+-    reexports::{
+-        calloop::LoopHandle,
+-        input::{
+-            AccelProfile, ClickMethod, Device as InputDevice, ScrollMethod, SendEventsMode,
+-            TapButtonMap,
+-        },
+-    },
++    reexports::calloop::LoopHandle,
+     utils::{Logical, Physical, Point, SERIAL_COUNTER, Size, Transform},
+ };
+ use std::{
+@@ -42,16 +40,18 @@ use std::{
+ };
+ use tracing::{error, warn};
+ 
++#[cfg(feature = "libinput")]
+ mod input_config;
+ pub mod key_bindings;
+ mod types;
+ 
+ use cosmic::config::CosmicTk;
+ pub use cosmic_comp_config::EdidProduct;
++#[cfg(feature = "libinput")]
++use cosmic_comp_config::input::{DeviceState as InputDeviceState, InputConfig, TouchpadOverride};
+ use cosmic_comp_config::{
+     ActivationPolicy, AppearanceConfig, CosmicCompConfig, CursorHideConfig, DecorationPreference,
+     KeyboardConfig, TileBehavior, XkbConfig, XwaylandDescaling, XwaylandEavesdropping, ZoomConfig,
+-    input::{DeviceState as InputDeviceState, InputConfig, TouchpadOverride},
+     output::comp::{
+         OutputConfig, OutputInfo, OutputState, OutputsConfig, TransformDef, load_outputs,
+     },
+@@ -634,11 +634,13 @@ impl Config {
+         self.cosmic_conf.xkb_config.clone()
+     }
+ 
++    #[cfg(feature = "libinput")]
+     pub fn read_device(&self, device: &mut InputDevice) {
+         let (device_config, default_config) = self.get_device_config(device);
+         input_config::update_device(device, device_config.as_ref(), default_config);
+     }
+ 
++    #[cfg(feature = "libinput")]
+     pub fn scroll_factor(&self, device: &InputDevice) -> f64 {
+         let (device_config, default_config) = self.get_device_config(device);
+         input_config::get_config(device_config.as_ref(), default_config, |x| {
+@@ -647,6 +649,7 @@ impl Config {
+         .map_or(1.0, |x| x.0)
+     }
+ 
++    #[cfg(feature = "libinput")]
+     pub fn map_to_output(&self, device: &InputDevice) -> Option<String> {
+         let (device_config, default_config) = self.get_device_config(device);
+         Some(
+@@ -657,6 +660,7 @@ impl Config {
+         )
+     }
+ 
++    #[cfg(feature = "libinput")]
+     fn get_device_config(&self, device: &InputDevice) -> (Option<InputConfig>, &InputConfig) {
+         let is_touchpad = device.config_tap_finger_count() > 0;
+ 
+@@ -779,6 +783,7 @@ fn get_config<T: Default + serde::de::DeserializeOwned>(
+ 
+ fn update_input(state: &mut State) {
+     if let BackendData::Kms(kms_state) = &mut state.backend {
++        #[cfg(feature = "libinput")]
+         for device in kms_state.input_devices.values_mut() {
+             state.common.config.read_device(device);
+         }
+@@ -878,21 +883,25 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut
+                 state.common.config.dynamic_conf.numlock_mut().last_state =
+                     seat.get_keyboard().unwrap().modifier_state().num_lock;
+             }
++            #[cfg(feature = "libinput")]
+             "input_default" => {
+                 let value = get_config::<InputConfig>(&config, "input_default");
+                 state.common.config.cosmic_conf.input_default = value;
+                 update_input(state);
+             }
++            #[cfg(feature = "libinput")]
+             "input_touchpad" => {
+                 let value = get_config::<InputConfig>(&config, "input_touchpad");
+                 state.common.config.cosmic_conf.input_touchpad = value;
+                 update_input(state);
+             }
++            #[cfg(feature = "libinput")]
+             "input_touchpad_override" => {
+                 let value = get_config::<TouchpadOverride>(&config, "input_touchpad_override");
+                 state.common.config.cosmic_conf.input_touchpad_override = value;
+                 update_input(state)
+             }
++            #[cfg(feature = "libinput")]
+             "input_devices" => {
+                 let value = get_config::<HashMap<String, InputConfig>>(&config, "input_devices");
+                 state.common.config.cosmic_conf.input_devices = value;
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index 496fa07..f124d2c 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -44,6 +44,8 @@ use cosmic_settings_config::shortcuts;
+ use cosmic_settings_config::shortcuts::action::{Direction, ResizeDirection};
+ #[cfg(feature = "logind")]
+ use smithay::backend::input::{Switch, SwitchState, SwitchToggleEvent};
++#[cfg(feature = "libinput")]
++use smithay::reexports::input::Device as InputDevice;
+ use smithay::{
+     backend::input::{
+         AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, Device, DeviceCapability,
+@@ -69,7 +71,6 @@ use smithay::{
+     },
+     output::Output,
+     reexports::{
+-        input::Device as InputDevice,
+         wayland_server::{Resource as _, protocol::wl_surface::WlSurface},
+     },
+     utils::{Clock, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER, Serial, Size},
+@@ -1095,12 +1096,15 @@ impl State {
+                 }
+             }
+             InputEvent::PointerAxis { event, .. } => {
++                #[cfg(feature = "libinput")]
+                 let scroll_factor =
+                     if let Some(device) = <dyn Any>::downcast_ref::<InputDevice>(&event.device()) {
+                         self.common.config.scroll_factor(device)
+                     } else {
+                         1.0
+                     };
++                #[cfg(not(feature = "libinput"))]
++                let scroll_factor = 1.0;
+ 
+                 let maybe_seat = self
+                     .common
+@@ -1236,6 +1240,7 @@ impl State {
+                         );
+                         // Decide on action if first update
+                         if first_update {
++                            #[cfg(feature = "libinput")]
+                             let natural_scroll = if let Some(scroll_config) =
+                                 &self.common.config.cosmic_conf.input_touchpad.scroll_config
+                                 && let Some(natural) = scroll_config.natural_scroll
+@@ -1244,6 +1249,8 @@ impl State {
+                             } else {
+                                 true
+                             };
++                            #[cfg(not(feature = "libinput"))]
++                            let natural_scroll = true;
+                             activate_action = match gesture_state.fingers {
+                                 3 => None, // TODO: 3 finger gestures
+                                 4 => {
+@@ -3247,6 +3254,7 @@ fn mapped_output_for_device<'a, D: Device + 'static>(
+     shell: &'a Shell,
+     device: &D,
+ ) -> Option<&'a Output> {
++    #[cfg(feature = "libinput")]
+     let map_to_output = if let Some(device) = <dyn Any>::downcast_ref::<InputDevice>(device) {
+         config
+             .map_to_output(device)
+@@ -3254,6 +3262,8 @@ fn mapped_output_for_device<'a, D: Device + 'static>(
+     } else {
+         None
+     };
++    #[cfg(not(feature = "libinput"))]
++    let map_to_output = None;
+     map_to_output.or_else(|| shell.builtin_output())
+ }
+ 
+diff --git a/src/main.rs b/src/main.rs
+index 7ae0599..ffa4be9 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -2,7 +2,7 @@
+ 
+ fn main() {
+     if let Err(err) = cosmic_comp::run(Default::default()) {
+-        tracing::error!("Error occured in main(): {}", err);
++        tracing::error!("Error occured in main(): {:?}", err);
+         std::process::exit(1);
+     }
+ }
+diff --git a/src/shell/seats.rs b/src/shell/seats.rs
+index 99ba829..6ce8adb 100644
+--- a/src/shell/seats.rs
++++ b/src/shell/seats.rs
+@@ -8,6 +8,8 @@ use crate::{
+     input::{InputBackendId, ModifiersShortcutQueue, SupressedButtons, SupressedKeys},
+     state::State,
+ };
++#[cfg(feature = "libinput")]
++use smithay::reexports::input::Device as InputDevice;
+ use smithay::{
+     backend::input::{Device, DeviceCapability},
+     desktop::utils::bbox_from_surface_tree,
+@@ -18,7 +20,6 @@ use smithay::{
+     },
+     output::Output,
+     reexports::{
+-        input::Device as InputDevice,
+         wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
+     },
+     utils::{Buffer, IsAlive, Logical, Monotonic, Point, Rectangle, Serial, Time, Transform},
+@@ -129,12 +130,13 @@ impl Devices {
+             .collect::<Vec<_>>();
+         map.insert((backend_id.clone(), id), caps);
+ 
+-        if device.has_capability(DeviceCapability::Keyboard)
+-            && let Some(device) = <dyn Any>::downcast_ref::<InputDevice>(device)
+-        {
+-            let mut device = device.clone();
+-            device.led_update(led_state.into());
+-            self.keyboards.borrow_mut().push(device);
++        if device.has_capability(DeviceCapability::Keyboard) {
++            #[cfg(feature = "libinput")]
++            if let Some(device) = <dyn Any>::downcast_ref::<InputDevice>(device) {
++                let mut device = device.clone();
++                device.led_update(led_state.into());
++                self.keyboards.borrow_mut().push(device);
++            }
+         }
+ 
+         new_caps
+@@ -154,9 +156,12 @@ impl Devices {
+     ) -> Vec<DeviceCapability> {
+         let id = device.id();
+ 
+-        let mut keyboards = self.keyboards.borrow_mut();
+-        if let Some(idx) = keyboards.iter().position(|x| x.id() == id) {
+-            keyboards.remove(idx);
++        #[cfg(feature = "libinput")]
++        {
++            let mut keyboards = self.keyboards.borrow_mut();
++            if let Some(idx) = keyboards.iter().position(|x| x.id() == id) {
++                keyboards.remove(idx);
++            }
+         }
+ 
+         let mut map = self.capabilities.borrow_mut();
+@@ -168,6 +173,7 @@ impl Devices {
+     }
+ 
+     pub fn update_led_state(&self, led_state: LedState) {
++        #[cfg(feature = "libinput")]
+         for keyboard in self.keyboards.borrow_mut().iter_mut() {
+             keyboard.led_update(led_state.into());
+         }
+@@ -179,6 +185,7 @@ pub struct Devices {
+     // Keyed by `(backend, device_id)`
+     capabilities: RefCell<HashMap<(InputBackendId, String), Vec<DeviceCapability>>>,
+     // Used for updating keyboard leds on kms backend
++    #[cfg(feature = "libinput")]
+     keyboards: RefCell<Vec<InputDevice>>,
+ }
+ 
+diff --git a/src/utils/rlimit.rs b/src/utils/rlimit.rs
+index 31f75e0..15d4c91 100644
+--- a/src/utils/rlimit.rs
++++ b/src/utils/rlimit.rs
+@@ -1,3 +1,4 @@
++#[cfg(not(target_os = "redox"))]
+ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+@@ -5,27 +6,33 @@ static OLD_LIMIT: AtomicU64 = AtomicU64::new(0);
+ static MAX_LIMIT: AtomicU64 = AtomicU64::new(0);
+ 
+ pub fn increase_nofile_limit() {
+-    let mut limits = getrlimit(Resource::Nofile);
++    #[cfg(not(target_os = "redox"))]
++    {
++        let mut limits = getrlimit(Resource::Nofile);
+ 
+-    OLD_LIMIT.store(limits.current.unwrap_or(0), Ordering::SeqCst);
+-    MAX_LIMIT.store(limits.maximum.unwrap_or(0), Ordering::SeqCst);
+-    limits.current = limits.maximum;
++        OLD_LIMIT.store(limits.current.unwrap_or(0), Ordering::SeqCst);
++        MAX_LIMIT.store(limits.maximum.unwrap_or(0), Ordering::SeqCst);
++        limits.current = limits.maximum;
+ 
+-    if let Err(err) = setrlimit(Resource::Nofile, limits) {
+-        tracing::warn!("Failed to raise nofile soft limit: {:?}", err);
++        if let Err(err) = setrlimit(Resource::Nofile, limits) {
++            tracing::warn!("Failed to raise nofile soft limit: {:?}", err);
++        }
+     }
+ }
+ 
+ pub fn restore_nofile_limit() {
+-    let current = OLD_LIMIT.load(Ordering::SeqCst);
+-    let maximum = MAX_LIMIT.load(Ordering::SeqCst);
+-    let limits = Rlimit {
+-        current: (current > 0).then_some(current),
+-        maximum: (maximum > 0).then_some(maximum),
+-    };
++    #[cfg(not(target_os = "redox"))]
++    {
++        let current = OLD_LIMIT.load(Ordering::SeqCst);
++        let maximum = MAX_LIMIT.load(Ordering::SeqCst);
++        let limits = Rlimit {
++            current: (current > 0).then_some(current),
++            maximum: (maximum > 0).then_some(maximum),
++        };
+ 
+-    if let Err(err) = setrlimit(Resource::Nofile, limits) {
+-        // Use `eprintln!` instead of `tracing` since this is used in `pre_exec`.
+-        eprintln!("Failed to restore nofile soft limit: {:?}", err);
++        if let Err(err) = setrlimit(Resource::Nofile, limits) {
++            // Use `eprintln!` instead of `tracing` since this is used in `pre_exec`.
++            eprintln!("Failed to restore nofile soft limit: {:?}", err);
++        }
+     }
+ }

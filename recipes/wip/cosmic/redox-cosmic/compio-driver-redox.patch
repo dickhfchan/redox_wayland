@@ -1,0 +1,221 @@
+diff --git a/build.rs b/build.rs
+index 9f5a148..9536f21 100644
+--- a/build.rs
++++ b/build.rs
+@@ -4,7 +4,7 @@ fn main() {
+     cfg_aliases! {
+         // Feature
+         aio: { any(freebsd, solarish) },
+-        datasync: { all(unix, not(apple)) },
++        datasync: { all(unix, not(apple), not(target_os = "redox")) },
+ 
+         // Platform
+         apple : { any(
+diff --git a/src/lib.rs b/src/lib.rs
+index 4dfca37..85bdb51 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -25,6 +25,9 @@ use compio_buf::BufResult;
+ use compio_log::instrument;
+ 
+ mod control;
++#[cfg(target_os = "redox")]
++#[allow(missing_docs)]
++mod redox_at;
+ mod macros;
+ mod panic;
+ 
+diff --git a/src/redox_at.rs b/src/redox_at.rs
+new file mode 100644
+index 0000000..cfc2617
+--- /dev/null
++++ b/src/redox_at.rs
+@@ -0,0 +1,126 @@
++//! Redox: the `*at` file functions, `preadv`/`pwritev` and `AtFlags` that
++//! rustix doesn't provide there, with rustix's signatures, on libc (relibc has
++//! them all).
++
++use std::{
++    ffi::CStr,
++    io::{IoSlice, IoSliceMut},
++    mem::MaybeUninit,
++    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
++};
++
++use rustix::{
++    fs::{Mode, OFlags, Stat},
++    io::{Errno, Result},
++};
++
++bitflags::bitflags! {
++    /// `AT_*` flags (relibc gives `AT_REMOVEDIR` and `AT_SYMLINK_NOFOLLOW` the
++    /// same value; each call takes only the one it knows).
++    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++    pub struct AtFlags: libc::c_int {
++        const REMOVEDIR = libc::AT_REMOVEDIR;
++        const SYMLINK_NOFOLLOW = libc::AT_SYMLINK_NOFOLLOW;
++    }
++}
++
++fn check(ret: libc::c_int) -> Result<libc::c_int> {
++    if ret == -1 {
++        Err(Errno::from_raw_os_error(
++            std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO),
++        ))
++    } else {
++        Ok(ret)
++    }
++}
++
++fn check_size(ret: libc::ssize_t) -> Result<usize> {
++    check(if ret < 0 { -1 } else { 0 }).map(|_| ret as usize)
++}
++
++pub fn openat<Fd: AsFd>(dirfd: Fd, path: &CStr, flags: OFlags, mode: Mode) -> Result<OwnedFd> {
++    let fd = check(unsafe {
++        libc::openat(
++            dirfd.as_fd().as_raw_fd(),
++            path.as_ptr(),
++            flags.bits() as libc::c_int,
++            mode.bits() as libc::c_uint,
++        )
++    })?;
++    // SAFETY: openat succeeded, so fd is a new descriptor that nothing else owns
++    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
++}
++
++pub fn unlinkat<Fd: AsFd>(dirfd: Fd, path: &CStr, flags: AtFlags) -> Result<()> {
++    check(unsafe { libc::unlinkat(dirfd.as_fd().as_raw_fd(), path.as_ptr(), flags.bits()) })
++        .map(drop)
++}
++
++pub fn mkdirat<Fd: AsFd>(dirfd: Fd, path: &CStr, mode: Mode) -> Result<()> {
++    check(unsafe {
++        libc::mkdirat(dirfd.as_fd().as_raw_fd(), path.as_ptr(), mode.bits() as libc::mode_t)
++    })
++    .map(drop)
++}
++
++pub fn symlinkat<Fd: AsFd>(source: &CStr, dirfd: Fd, target: &CStr) -> Result<()> {
++    check(unsafe { libc::symlinkat(source.as_ptr(), dirfd.as_fd().as_raw_fd(), target.as_ptr()) })
++        .map(drop)
++}
++
++pub fn linkat<Fd1: AsFd, Fd2: AsFd>(
++    old_dirfd: Fd1,
++    old_path: &CStr,
++    new_dirfd: Fd2,
++    new_path: &CStr,
++    flags: AtFlags,
++) -> Result<()> {
++    check(unsafe {
++        libc::linkat(
++            old_dirfd.as_fd().as_raw_fd(),
++            old_path.as_ptr(),
++            new_dirfd.as_fd().as_raw_fd(),
++            new_path.as_ptr(),
++            flags.bits(),
++        )
++    })
++    .map(drop)
++}
++
++pub fn statat<Fd: AsFd>(dirfd: Fd, path: &CStr, flags: AtFlags) -> Result<Stat> {
++    let mut stat = MaybeUninit::<Stat>::uninit();
++    check(unsafe {
++        libc::fstatat(
++            dirfd.as_fd().as_raw_fd(),
++            path.as_ptr(),
++            stat.as_mut_ptr().cast(),
++            flags.bits(),
++        )
++    })?;
++    // SAFETY: fstatat succeeded and filled in the stat
++    Ok(unsafe { stat.assume_init() })
++}
++
++pub fn preadv<Fd: AsFd>(fd: Fd, bufs: &mut [IoSliceMut<'_>], offset: u64) -> Result<usize> {
++    // IoSliceMut is an iovec on unix
++    check_size(unsafe {
++        libc::preadv(
++            fd.as_fd().as_raw_fd(),
++            bufs.as_mut_ptr().cast(),
++            bufs.len().min(libc::c_int::MAX as usize) as libc::c_int,
++            offset as libc::off_t,
++        )
++    })
++}
++
++pub fn pwritev<Fd: AsFd>(fd: Fd, bufs: &[IoSlice<'_>], offset: u64) -> Result<usize> {
++    // IoSlice is an iovec on unix
++    check_size(unsafe {
++        libc::pwritev(
++            fd.as_fd().as_raw_fd(),
++            bufs.as_ptr().cast(),
++            bufs.len().min(libc::c_int::MAX as usize) as libc::c_int,
++            offset as libc::off_t,
++        )
++    })
++}
+diff --git a/src/sys/op/general/poll.rs b/src/sys/op/general/poll.rs
+index 9a5ed77..faa294e 100644
+--- a/src/sys/op/general/poll.rs
++++ b/src/sys/op/general/poll.rs
+@@ -1,4 +1,8 @@
+-use rustix::io::{pread, preadv, pwrite, pwritev, read, readv, write, writev};
++#[cfg(target_os = "redox")]
++use crate::redox_at::{preadv, pwritev};
++#[cfg(not(target_os = "redox"))]
++use rustix::io::{preadv, pwritev};
++use rustix::io::{pread, pwrite, read, readv, write, writev};
+ 
+ use crate::{Decision, OpType, PollOpCode as OpCode, sys::op::*};
+ 
+diff --git a/src/sys/op/unix.rs b/src/sys/op/unix.rs
+index d306f9f..4c4df1b 100644
+--- a/src/sys/op/unix.rs
++++ b/src/sys/op/unix.rs
+@@ -1,6 +1,8 @@
+ //! OpCodes shared by both iour & polling driver
+ 
+ use rustix::fs::*;
++#[cfg(target_os = "redox")]
++use crate::redox_at::*;
+ 
+ use crate::op::*;
+ 
+diff --git a/src/sys/pal/unix/mod.rs b/src/sys/pal/unix/mod.rs
+index 625fe9f..130ecf8 100644
+--- a/src/sys/pal/unix/mod.rs
++++ b/src/sys/pal/unix/mod.rs
+@@ -2,8 +2,12 @@ use std::io;
+ pub use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+ 
+ pub use libc::cmsghdr as CmsgHeader;
++#[cfg(target_os = "redox")]
++use crate::redox_at::AtFlags;
++#[cfg(not(target_os = "redox"))]
++use rustix::fs::AtFlags;
+ use rustix::{
+-    fs::{AtFlags, CWD, Stat},
++    fs::{CWD, Stat},
+     io::Errno,
+ };
+ use smallvec::SmallVec;
+diff --git a/src/sys/pal/unix/stat/mod.rs b/src/sys/pal/unix/stat/mod.rs
+index 79e4b6b..ee14ef2 100644
+--- a/src/sys/pal/unix/stat/mod.rs
++++ b/src/sys/pal/unix/stat/mod.rs
+@@ -6,7 +6,11 @@ cfg_select! {
+     }
+     _ => {
+         pub fn stat<Fd: AsFd>(dirfd: Fd, path: &CStr, follow_symlink: bool) -> io::Result<Stat> {
+-            use rustix::fs::{fstat, statat};
++            #[cfg(target_os = "redox")]
++            use crate::redox_at::statat;
++            use rustix::fs::fstat;
++            #[cfg(not(target_os = "redox"))]
++            use rustix::fs::statat;
+ 
+             if path.is_empty() {
+                 Ok(fstat(dirfd)?)

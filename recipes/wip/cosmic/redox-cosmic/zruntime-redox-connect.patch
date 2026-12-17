@@ -1,0 +1,30 @@
+--- a/src/net/connect.rs
++++ b/src/net/connect.rs
+@@ -72,12 +72,25 @@
+     M: Mode,
+ {
+     let socket = Socket::new(domain, Type::STREAM, None)?;
+-    socket.set_nonblocking(true)?;
++    // Redox's unix sockets (udsd) answer a non-blocking connect with EAGAIN, never
++    // EINPROGRESS: `connect_unix` would take that for a full backlog and start over with a
++    // new socket for ever. A blocking connect there returns once the listener has the
++    // connection (as libdbus does it), and the socket is non-blocking from then on.
++    #[cfg(target_os = "redox")]
++    let blocking_connect = domain == Domain::UNIX;
++    #[cfg(not(target_os = "redox"))]
++    let blocking_connect = false;
++    if !blocking_connect {
++        socket.set_nonblocking(true)?;
++    }
+     let under_way = match socket.connect(address) {
+         Ok(()) => false,
+-        Err(e) if is_in_progress(&e) => true,
++        Err(e) if !blocking_connect && is_in_progress(&e) => true,
+         Err(e) => return Err(e),
+     };
++    if blocking_connect {
++        socket.set_nonblocking(true)?;
++    }
+ 
+     let io = AsyncIo::from_nonblocking(runtime, S::from(Owned::from(socket)))?;
+     if under_way {

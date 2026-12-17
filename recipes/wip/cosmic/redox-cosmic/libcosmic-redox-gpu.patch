@@ -1,0 +1,40 @@
+diff --git a/iced/renderer/src/fallback.rs b/iced/renderer/src/fallback.rs
+index 0504fa18..408f1fff 100644
+--- a/iced/renderer/src/fallback.rs
++++ b/iced/renderer/src/fallback.rs
+@@ -312,6 +312,7 @@ where
+             {
+                 Ok(compositor) => return Ok(Self::Primary(compositor)),
+                 Err(error) => {
++                    log::warn!("primary renderer failed, falling back: {error:?}");
+                     errors.push(error);
+                 }
+             }
+diff --git a/iced/wgpu/src/window/compositor.rs b/iced/wgpu/src/window/compositor.rs
+index 9cfe814d..f4804a2b 100644
+--- a/iced/wgpu/src/window/compositor.rs
++++ b/iced/wgpu/src/window/compositor.rs
+@@ -265,6 +265,9 @@ impl Compositor {
+             wgpu::Limits::default().using_resolution(adapter.limits()),
+             wgpu::Limits::downlevel_defaults()
+                 .using_resolution(adapter.limits()),
++            // GLES 3.0 (e.g. virgl) has no storage buffers or compute
++            // shaders, so it meets neither preset: use what the adapter has
++            adapter.limits(),
+         ];
+ 
+         let limits = limits.into_iter().map(|limits| wgpu::Limits {
+diff --git a/iced/winit/src/platform_specific/wayland/event_loop/state.rs b/iced/winit/src/platform_specific/wayland/event_loop/state.rs
+index 7b1f65c0..64b551cd 100644
+--- a/iced/winit/src/platform_specific/wayland/event_loop/state.rs
++++ b/iced/winit/src/platform_specific/wayland/event_loop/state.rs
+@@ -1442,7 +1442,8 @@ impl SctkState {
+                                         match state.get_popup(settings) {
+                                             Ok((id, parent_id, toplevel_id, surface, common)) => {
+                                                 let wl_surface = surface.wl_surface().clone();
+-                                                receive_frame(&mut state.frame_status, &wl_surface);
++                                                // No frame yet: drawing before the first configure is acked is a
++                                                // protocol error; the configure handler (xdg_popup.rs) allows it
+                                                 send_event(&state.events_sender, &state.proxy,
+                                                     SctkEvent::PopupEvent {
+                                                         variant: crate::platform_specific::wayland::sctk_event::PopupEventVariant::Created(queue_handle.clone(), surface, id, common, state.connection.display()),

@@ -1,9 +1,9 @@
 #TODO more applets (audio, network, ... need Linux services)
-# Pinned to the revision cosmic-app-library's Redox fork builds against,
-# since the Redox libcosmic fork predates cosmic-launch.
+# COSMIC 1.12 (epoch-1.12.0), with upstream's Cargo.lock and the shared Redox
+# crate patches (../redox-cosmic/redox-cosmic.sh).
 [source]
 git = "https://github.com/pop-os/cosmic-applets"
-rev = "6e74e90ea27955e9f2292827fe36a9b0fda9e1e7"
+rev = "c0fca14c85d3f0f2c32065dbc5b3c6382afe89d8"
 
 [build]
 template = "custom"
@@ -29,40 +29,17 @@ i = s.index("default-members = ["); j = s.index("]", i)
 s = s[:i] + s[j + 1:]
 i = s.index("members = ["); j = s.index("]", i)
 s = s[:i] + "members = [" + keep + s[j:]
-# Render on the GPU with wgpu (see ../redox-wgpu/redox-wgpu.sh)
+# Render on the GPU with wgpu. "desktop": cosmic-panel-button uses
+# cosmic::desktop but leaves the feature to other members (built one by one
+# here, features aren't unified across them)
 a = 'libcosmic = { git = "https://github.com/pop-os/libcosmic", default-features = false, features = ['
 assert s.count(a) == 1
-s = s.replace(a, a + ' "wgpu",')
+s = s.replace(a, a + ' "wgpu", "desktop",')
 open(p, 'w').write(s)
 PY
-cat >> ./src/Cargo.toml <<'PATCH'
-
-[patch.'https://github.com/pop-os/libcosmic']
-libcosmic = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
-cosmic-config = { git = "https://github.com/jackpot51/libcosmic", rev = "8c5f2d3a7405fb66e20479db04a5b4ee2a72561c" }
-
-[patch.'https://github.com/pop-os/winit']
-winit = { git = "https://github.com/jackpot51/winit", branch = "redox-wayland-pop" }
-
-[patch.crates-io]
-rustix = { git = "https://github.com/bytecodealliance/rustix.git" }
-zbus = { git = "https://github.com/jackpot51/zbus.git", branch = "redox" }
-wayland-backend = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-client = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-cursor = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-egl = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-protocols = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-protocols-misc = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-protocols-wlr = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-server = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-wayland-sys = { git = "https://github.com/jackpot51/wayland-rs.git", branch = "redox" }
-PATCH
-# Seed the lockfile from cosmic-app-library, a known-good set of crates for the
-# Redox libcosmic fork (otherwise cargo picks a cosmic-text that iced can't use)
-cp -v "${COOKBOOK_RECIPE}/redox-Cargo.lock" ./src/Cargo.lock
-. "${COOKBOOK_RECIPE}/../redox-wgpu/redox-wgpu.sh"
-redox_wgpu ./src/Cargo.toml 8c5f2d3
-cargo metadata --manifest-path ./src/Cargo.toml --format-version 1 > /dev/null
+# libcosmic and its iced/winit/softbuffer with the shared Redox patches
+. "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
+redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
 COOKBOOK_CARGO_FLAGS=()
 cookbook_cargo_packages cosmic-app-list cosmic-applet-time cosmic-applet-workspaces cosmic-panel-button

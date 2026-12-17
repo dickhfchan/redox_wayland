@@ -68,7 +68,7 @@ new file mode 100644
 index 0000000..2b910da
 --- /dev/null
 +++ b/src/backend/redox.rs
-@@ -0,0 +1,1346 @@
+@@ -0,0 +1,1467 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +//! Native Redox OS backend.
@@ -255,6 +255,15 @@ index 0000000..2b910da
 +// Display output: one connector, scanned out from a CPU-mapped dumb buffer
 +// ---------------------------------------------------------------------------
 +
++/// The screen buffer size for a display mode: the width rounded down to a
++/// multiple of 64 pixels. At other widths (a resized QEMU window gives 641,
++/// 1150 or 1311) the frame shows up sheared and striped; the cause is still
++/// open. The columns left over stay black, and QEMU then shrinks its window to
++/// the buffer, so the size settles.
++fn buffer_size((w, h): (u16, u16)) -> (u16, u16) {
++    ((w / 64 * 64).max(64), h)
++}
++
 +struct Scanout {
 +    drm: RedoxDrm,
 +    connector: connector::Handle,
@@ -285,7 +294,7 @@ index 0000000..2b910da
 +            .find(|(_, info)| info.state() == connector::State::Connected && !info.modes().is_empty())
 +            .ok_or_else(|| anyhow!("No connected display found"))?;
 +        let mode = info.modes()[0];
-+        let (w, h) = mode.size();
++        let (w, h) = buffer_size(mode.size());
 +        let encoder = drm
 +            .get_encoder(
 +                *info
@@ -336,6 +345,63 @@ index 0000000..2b910da
 +            refresh_mhz,
 +            mode,
 +        })
++    }
++
++    /// The connector's preferred mode, if its size differs from the one on
++    /// screen: the display changed size (a resized QEMU window, a new monitor).
++    fn mode_change(&self) -> Option<drm::control::Mode> {
++        let info = self.drm.get_connector(self.connector, false).ok()?;
++        if info.state() != connector::State::Connected {
++            return None;
++        }
++        let mode = *info.modes().first()?;
++        (mode.size() != self.mode.size()).then_some(mode)
++    }
++
++    /// Show `mode`: a dumb buffer of its size goes on screen, then the old
++    /// buffer is freed. On failure the old buffer stays on screen.
++    fn set_mode(&mut self, mode: drm::control::Mode) -> Result<()> {
++        let (w, h) = buffer_size(mode.size());
++        let mut buffer = self
++            .drm
++            .create_dumb_buffer((w.into(), h.into()), DrmFourcc::Argb8888, 32)
++            .context("Failed to create dumb buffer")?;
++        let map = self
++            .drm
++            .map_dumb_buffer(&mut buffer)
++            .context("Failed to map dumb buffer")?;
++        // As in `new`: the mapping is a separate mmap.
++        let map = unsafe { std::mem::transmute::<DumbMapping<'_>, DumbMapping<'static>>(map) };
++        let fb = match self.drm.add_framebuffer(&buffer, 32, 32) {
++            Ok(fb) => fb,
++            Err(err) => {
++                drop(map);
++                let _ = self.drm.destroy_dumb_buffer(buffer);
++                return Err(err).context("Failed to add framebuffer");
++            }
++        };
++        if let Err(err) = self
++            .drm
++            .set_crtc(self.crtc, Some(fb), (0, 0), &[self.connector], Some(mode))
++        {
++            drop(map);
++            let _ = self.drm.destroy_framebuffer(fb);
++            let _ = self.drm.destroy_dumb_buffer(buffer);
++            return Err(err).context("Failed to set CRTC");
++        }
++        let old_fb = std::mem::replace(&mut self.fb, fb);
++        drop(std::mem::replace(&mut self.map, map));
++        let old_buffer = std::mem::replace(&mut self.buffer, buffer);
++        let _ = self.drm.destroy_framebuffer(old_fb);
++        let _ = self.drm.destroy_dumb_buffer(old_buffer);
++        self.size = (w.into(), h.into());
++        self.mode = mode;
++        self.refresh_mhz = match mode.vrefresh() {
++            0 => 60_000,
++            r => r * 1000,
++        };
++        info!("Redox display: now {}x{}@{}Hz", w, h, self.refresh_mhz / 1000);
++        Ok(())
 +    }
 +
 +    /// Write the scanout buffer to `path` as a binary PPM, downscaled by
@@ -810,6 +876,50 @@ index 0000000..2b910da
 +        vec![self.output.clone()]
 +    }
 +
++    /// Follow a display size change: rebuild the screen buffers and update
++    /// the output's mode. Returns true if the output changed size; the caller
++    /// then re-lays out the shell.
++    pub fn follow_mode_change(&mut self) -> bool {
++        let Some(drm_mode) = self.scanout.mode_change() else {
++            return false;
++        };
++        if let Err(err) = self.scanout.set_mode(drm_mode) {
++            warn!(?err, "redox: display mode change failed");
++            return false;
++        }
++        let (w, h) = (self.scanout.size.0 as i32, self.scanout.size.1 as i32);
++        match Offscreen::<GlesTexture>::create_buffer(&mut self.renderer, Fourcc::Abgr8888, Size::from((w, h))) {
++            Ok(texture) => self.offscreen = texture,
++            Err(err) => error!(?err, "redox: no offscreen texture for the new size"),
++        }
++        if let Some(old) = self.gpu.take() {
++            match self.scanout.gpu_scanout(&mut self.renderer) {
++                Ok(gpu) => self.gpu = Some(gpu),
++                Err(err) => warn!("Redox: direct GPU scanout unavailable after resize ({err:#}), copying frames"),
++            }
++            let _ = self.scanout.drm.destroy_framebuffer(old.fb);
++        }
++        let mode = Mode {
++            size: (w, h).into(),
++            refresh: self.scanout.refresh_mhz as i32,
++        };
++        self.output
++            .user_data()
++            .get::<RefCell<OutputConfig>>()
++            .unwrap()
++            .borrow_mut()
++            .mode = ((w, h), None);
++        if let Some(old) = self.output.current_mode() {
++            self.output.delete_mode(old);
++        }
++        self.output.add_mode(mode);
++        self.output.set_preferred(mode);
++        self.output.change_current_state(Some(mode), None, None, None);
++        self.damage_tracker = OutputDamageTracker::from_output(&self.output);
++        self.rendered_once = false;
++        true
++    }
++
 +    pub fn apply_config_for_outputs(&mut self, test_only: bool) -> Result<(), anyhow::Error> {
 +        let (w, h) = (self.scanout.size.0 as i32, self.scanout.size.1 as i32);
 +        let mut config = self
@@ -879,10 +989,10 @@ index 0000000..2b910da
 +        .common
 +        .dmabuf_state
 +        .create_global_with_default_feedback::<State>(dh, &feedback);
-+    state
-+        .common
-+        .wl_drm_state
-+        .create_global::<State>(dh, node.clone(), formats, &dmabuf_global);
++    state.common.wl_drm_state = Some(
++        crate::wayland::protocols::drm::WlDrmState::new::<State>(
++            dh, node.clone(), formats, &dmabuf_global,
++        ));
 +    info!("Redox: clients can render on {} (dev {:#x})", node.display(), dev);
 +    Ok(())
 +}
@@ -983,12 +1093,23 @@ index 0000000..2b910da
 +
 +    // Render loop: the damage tracker makes idle frames cheap.
 +    let frame = Duration::from_secs_f64(1000.0 / mode.refresh as f64);
++    // Display size changes are polled: hotplug events don't reach us yet.
++    let mut mode_checked = Instant::now();
 +    event_loop
 +        .handle()
 +        .insert_source(Timer::from_duration(frame), move |_, _, state| {
 +            // Pace from the start of this frame, not its end: a slow render
 +            // must not add a whole refresh interval on top of itself.
 +            let started = Instant::now();
++            if started.duration_since(mode_checked) >= Duration::from_secs(1) {
++                mode_checked = started;
++                if state.backend.redox().follow_mode_change() {
++                    let output = state.backend.redox().output.clone();
++                    smithay::desktop::layer_map_for_output(&output).arrange();
++                    state.common.shell.write().workspaces.recalculate();
++                    state.common.output_configuration_state.update();
++                }
++            }
 +            if let Err(err) = state.backend.redox().render_output(&mut state.common) {
 +                error!(?err, "Failed to render frame.");
 +            }
@@ -1015,7 +1136,7 @@ index 0000000..2b910da
 +                        Ok(Some(0)) => break,
 +                        Ok(Some(n)) => {
 +                            for ev in &buf[..n] {
-+                                translator.translate(*ev, |event| state.process_input_event(event));
++                                translator.translate(*ev, |event| state.process_input_event(event, crate::input::InputBackendId::Normal));
 +                            }
 +                            // Move the hardware cursor now, not at the next frame
 +                            state.backend.redox().update_hw_cursor(&state.common);
@@ -1040,7 +1161,7 @@ index 0000000..2b910da
 +    event_loop.handle().insert_idle(|state| {
 +        state.process_input_event::<RedoxInput>(InputEvent::DeviceAdded {
 +            device: RedoxVirtualDevice,
-+        });
++        }, crate::input::InputBackendId::Normal);
 +    });
 +
 +    // Hardware cursor plane; COSMIC_COMP_SW_CURSOR=1 draws it in frames instead
@@ -1142,8 +1263,8 @@ index 0000000..2b910da
 +macro_rules! redox_event {
 +    ($t:ident) => {
 +        impl Event<RedoxInput> for $t {
-+            fn time(&self) -> u64 {
-+                self.time
++            fn time(&self) -> smithay::backend::input::InputTime {
++                smithay::backend::input::InputTime::from_micros(self.time)
 +            }
 +            fn device(&self) -> RedoxVirtualDevice {
 +                RedoxVirtualDevice
@@ -1469,8 +1590,8 @@ index 17354b7..4185e12 100644
 +        #[cfg(target_os = "redox")]
 +        if std::path::Path::new("/tmp/redox-keylog").exists() {
 +            tracing::info!(
-+                code = ?event.key_code(),
-+                state = ?event.state(),
++                code = ?keycode,
++                state = ?key_state,
 +                ?raw_syms,
 +                ?latin_sym,
 +                ctrl = modifiers.ctrl,

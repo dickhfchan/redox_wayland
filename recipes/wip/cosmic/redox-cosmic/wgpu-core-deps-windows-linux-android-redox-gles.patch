@@ -1,0 +1,10 @@
+diff -ru a/wgpu-core-deps-windows-linux-android-28.0.0/Cargo.toml b/wgpu-core-deps-windows-linux-android-28.0.0/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -38,5 +38,5 @@
+ name = "wgpu_core_deps_windows_linux_android"
+ path = "src/lib.rs"
+ 
+-[target.'cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies.wgpu-hal]
++[target.'cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "redox"))'.dependencies.wgpu-hal]
+ version = "28.0.0"

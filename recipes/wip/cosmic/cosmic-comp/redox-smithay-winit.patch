@@ -1,0 +1,44 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -65,6 +65,9 @@
+ wayland-sys = { version = "0.31.11", optional = true }
+ wayland-backend = { version = "0.3.15", optional = true }
+ winit = { version = "=0.31.0-beta.3", default-features = false, features = ["wayland", "wayland-dlopen", "x11"], optional = true }
++# Redox (Orbital): winit has no scancode extension there; winit-common's xkb
++# table maps its key codes to the evdev codes smithay's keyboard wants
++winit-common = { version = "=0.31.0-beta.3", features = ["xkb"], optional = true }
+ x11rb = { version = "0.13.0", optional = true, features = ["res", "sync"]}
+ xkbcommon = { version = "0.9.0", features = ["wayland"]}
+ encoding_rs = { version = "0.8.33", optional = true }
+@@ -90,7 +93,7 @@
+ 
+ [features]
+ default = ["backend_drm", "backend_gbm", "backend_libinput", "backend_udev", "backend_session_libseat", "backend_x11", "backend_winit", "desktop", "renderer_gl", "renderer_pixman", "renderer_multi", "xwayland", "wayland_frontend", "backend_vulkan", "backend_libei"]
+-backend_winit = ["winit", "backend_egl", "wayland-client", "wayland-cursor", "wayland-egl", "renderer_gl"]
++backend_winit = ["winit", "dep:winit-common", "backend_egl", "wayland-client", "wayland-cursor", "wayland-egl", "renderer_gl"]
+ backend_x11 = ["x11rb", "x11rb/dri3", "x11rb/xfixes", "x11rb/xinput", "x11rb/present", "x11rb_event_source", "backend_gbm", "backend_drm", "backend_egl"]
+ backend_drm = ["drm", "drm-ffi", "drm-sys"]
+ backend_gbm = ["gbm", "cc", "pkg-config", "backend_drm"]
+diff --git a/src/backend/winit/mod.rs b/src/backend/winit/mod.rs
+--- a/src/backend/winit/mod.rs
++++ b/src/backend/winit/mod.rs
+@@ -29,6 +29,7 @@
+ use wayland_egl as wegl;
+ use winit::dpi::LogicalPosition;
+ use winit::event::TouchPhase;
++#[cfg(not(target_os = "redox"))]
+ use winit::platform::scancode::PhysicalKeyExtScancode;
+ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+ use winit::{
+@@ -578,7 +579,10 @@
+                     }
+                 };
+ 
++                #[cfg(not(target_os = "redox"))]
+                 let scancode = event.physical_key.to_scancode().unwrap_or(0);
++                #[cfg(target_os = "redox")]
++                let scancode = winit_common::xkb::physicalkey_to_scancode(event.physical_key).unwrap_or(0);
+                 let event = InputEvent::Keyboard {
+                     event: WinitKeyboardInputEvent {
+                         time: self.timestamp(),

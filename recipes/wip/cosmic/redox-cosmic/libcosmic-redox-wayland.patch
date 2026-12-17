@@ -1,0 +1,177 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 6df4cd0..f5f8621 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -172 +172 @@ roxmltree = "0.21"
+-[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
++[target.'cfg(all(unix, not(any(target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
+diff --git a/src/app/mod.rs b/src/app/mod.rs
+index 127b87e..bc98f0d 100644
+--- a/src/app/mod.rs
++++ b/src/app/mod.rs
+@@ -66,7 +66,8 @@ pub(crate) fn iced_settings<App: Application>(
+         ..Default::default()
+     };
+     iced.id = Some(App::APP_ID.to_owned());
+-    #[cfg(target_os = "linux")]
++    // Redox too: the Wayland app_id (docks match windows to desktop entries by it)
++    #[cfg(any(target_os = "linux", target_os = "redox"))]
+     {
+         window_settings.platform_specific.application_id = App::APP_ID.to_string();
+     }
+diff --git a/iced/build_helpers/src/lib.rs b/iced/build_helpers/src/lib.rs
+index a0f567d8..b00ae975 100644
+--- a/iced/build_helpers/src/lib.rs
++++ b/iced/build_helpers/src/lib.rs
+@@ -17,7 +17,7 @@ pub fn cfg_aliases_setup() {
+         redox: { target_os = "redox" },
+ 
+         // Native displays.
+-        wayland_platform: { all(feature = "wayland", free_unix, not(wasm), not(redox)) },
++        wayland_platform: { all(feature = "wayland", free_unix, not(wasm)) },
+         x11_platform: { all(feature = "x11", free_unix, not(wasm), not(redox)) },
+         xdg_portal: { all(feature = "xdg-portal", free_unix, not(wasm), not(redox)) },
+         orbital_platform: { redox },
+diff --git a/iced/core/Cargo.toml b/iced/core/Cargo.toml
+index f3136a87..4f924e52 100644
+--- a/iced/core/Cargo.toml
++++ b/iced/core/Cargo.toml
+@@ -56,7 +56,7 @@ raw-window-handle.workspace = true
+ [dev-dependencies]
+ approx = "0.5"
+ 
+-[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
++[target.'cfg(all(unix, not(any(target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
+ cctk.workspace = true
+ cctk.optional = true
+ 
+diff --git a/iced/runtime/Cargo.toml b/iced/runtime/Cargo.toml
+index 1cb23e23..804c037d 100644
+--- a/iced/runtime/Cargo.toml
++++ b/iced/runtime/Cargo.toml
+@@ -38,7 +38,7 @@ iced_accessibility.optional = true
+ window_clipboard.workspace = true
+ dnd.workspace = true
+ 
+-[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
++[target.'cfg(all(unix, not(any(target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
+ cctk.workspace = true
+ cctk.optional = true
+ 
+diff --git a/iced/wgpu/Cargo.toml b/iced/wgpu/Cargo.toml
+index 1d8ece88..52afde75 100644
+--- a/iced/wgpu/Cargo.toml
++++ b/iced/wgpu/Cargo.toml
+@@ -67,5 +67,15 @@ x11rb = { version = "0.13.1", features = [
+     "randr",
+ ] }
+ 
++# Redox: Wayland only (no X11, no /sys)
++[target.'cfg(target_os = "redox")'.dependencies]
++raw-window-handle.workspace = true
++cctk.workspace = true
++cctk.optional = true
++wayland-protocols.workspace = true
++wayland-backend = { version = "0.3.3", features = ["client_system"] }
++wayland-client = { version = "0.31.2" }
++wayland-sys = { version = "0.31.1", features = ["dlopen"] }
++
+ [build-dependencies]
+ build_helpers = { path = "../build_helpers" }
+diff --git a/iced/wgpu/src/window.rs b/iced/wgpu/src/window.rs
+index af90dd78..b702d38c 100644
+--- a/iced/wgpu/src/window.rs
++++ b/iced/wgpu/src/window.rs
+@@ -13,6 +13,13 @@ use rustix::fs::{major, minor};
+ #[cfg(all(unix, not(target_os = "macos"), not(target_os = "redox")))]
+ use std::{fs::File, io::Read, path::PathBuf};
+ 
++// Redox has no /sys: no PCI ids for the DRM device, so adapters are not
++// matched to it
++#[cfg(target_os = "redox")]
++fn ids_from_dev(_dev: u64) -> Option<(u16, u16)> {
++    None
++}
++
+ #[cfg(all(unix, not(target_os = "macos"), not(target_os = "redox")))]
+ fn ids_from_dev(dev: u64) -> Option<(u16, u16)> {
+     let path = PathBuf::from(format!(
+diff --git a/iced/widget/Cargo.toml b/iced/widget/Cargo.toml
+index 0726ae40..768883e6 100644
+--- a/iced/widget/Cargo.toml
++++ b/iced/widget/Cargo.toml
+@@ -56,7 +56,7 @@ pulldown-cmark.optional = true
+ iced_highlighter.workspace = true
+ iced_highlighter.optional = true
+ 
+-[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
++[target.'cfg(all(unix, not(any(target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
+ cctk.workspace = true
+ cctk.optional = true
+ 
+diff --git a/iced/winit/Cargo.toml b/iced/winit/Cargo.toml
+index 741528b5..f2326bfc 100644
+--- a/iced/winit/Cargo.toml
++++ b/iced/winit/Cargo.toml
+@@ -64,7 +64,7 @@ iced_debug.workspace = true
+ iced_program.workspace = true
+ 
+ 
+-[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
++[target.'cfg(all(unix, not(any(target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
+ 
+ mundy.workspace = true
+ mundy.optional = true
+diff --git a/iced/wgpu/src/window/compositor.rs b/iced/wgpu/src/window/compositor.rs
+--- a/iced/wgpu/src/window/compositor.rs
++++ b/iced/wgpu/src/window/compositor.rs
+@@ -11,8 +11,13 @@
+ 
+ #[cfg(wayland_platform)]
+ use super::wayland::get_wayland_device_ids;
+-#[cfg(wayland_platform)]
++#[cfg(all(wayland_platform, not(target_os = "redox")))]
+ use super::x11::get_x11_device_ids;
++// Redox has Wayland but no X11
++#[cfg(all(wayland_platform, target_os = "redox"))]
++fn get_x11_device_ids<W>(_window: &W) -> Option<(u16, u16)> {
++    None
++}
+ 
+ /// A window graphics backend for iced powered by `wgpu`.
+ pub struct Compositor {
+diff --git a/iced/core/src/window/settings.rs b/iced/core/src/window/settings.rs
+--- a/iced/core/src/window/settings.rs
++++ b/iced/core/src/window/settings.rs
+@@ -7,7 +7,8 @@
+ #[path = "settings/macos.rs"]
+ mod platform;
+ 
+-#[cfg(all(free_unix, not(target_os = "redox")))]
++// Redox too: its windows are Wayland ones, which have an app_id
++#[cfg(free_unix)]
+ #[path = "settings/unix.rs"]
+ mod platform;
+ 
+@@ -15,15 +16,12 @@
+ #[path = "settings/wasm.rs"]
+ mod platform;
+ 
+-#[cfg(any(
+-    target_os = "redox",
+-    not(any(
+-        free_unix,
+-        target_os = "windows",
+-        target_os = "macos",
+-        target_arch = "wasm32"
+-    ))
+-))]
++#[cfg(not(any(
++    free_unix,
++    target_os = "windows",
++    target_os = "macos",
++    target_arch = "wasm32"
++)))]
+ #[path = "settings/other.rs"]
+ mod platform;
+ 
