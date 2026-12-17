@@ -141,6 +141,14 @@ pub fn run(
     }
 }
 
+fn tmds_name(hdmi: bool) -> &'static str {
+    if hdmi {
+        "single-link TMDS (HDMI mode, AVI infoframe)"
+    } else {
+        "single-link TMDS (DVI signalling)"
+    }
+}
+
 fn light(
     mmio: &mut Mmio,
     pcid: &mut PciFunctionHandle,
@@ -199,7 +207,7 @@ fn light(
     };
     let how = match c.output {
         Output::Dp { link, .. } => format!("DP link {} kHz x{}", link.rate_khz, link.lanes),
-        Output::Tmds => "single-link TMDS (DVI signalling)".into(),
+        Output::Tmds { hdmi } => tmds_name(hdmi).into(),
     };
     log::info!(
         "amdgpud: M1b modeset: CRTC {CRTC}, encoder {encoder:#06x}, {}x{} {} kHz, {how}, dispclk {} x10 kHz, DP ext clock {}",
@@ -252,7 +260,7 @@ fn light(
             }
             format!("{lanes} DP lane(s) at {} kHz", t.config.rate_khz)
         }
-        None => "single-link TMDS (DVI signalling)".into(),
+        None => tmds_name(c.output == Output::Tmds { hdmi: true }).into(),
     };
     if f1 == f0 {
         return Err(format!("CRTC {CRTC} frame counter stuck at {f0}"));

@@ -1,15 +1,17 @@
 //! The modeset sequence (see the module docs of [`super`]).
 //!
 //! A TMDS output ([`Output::Tmds`]: an HDMI or DVI monitor, here behind a
-//! DP++ adapter) runs the same sequence in encoder mode DVI on its own
-//! PLL, without the DisplayPort steps (video off/on, sink power, link
-//! training), as `amdgpu_atombios_encoder_setup_dig` does. DVI signalling
-//! needs no HDMI infoframes; single link only.
+//! DP++ adapter) runs the same sequence in encoder mode DVI or HDMI on
+//! its own PLL, without the DisplayPort steps (video off/on, sink power,
+//! link training), as `amdgpu_atombios_encoder_setup_dig` does. One link
+//! only: DVI signalling to 165 MHz, HDMI to 297 MHz. HDMI mode also
+//! sets the DIG's packets up ([`crate::display::hdmi`]) where Linux's
+//! encoder `mode_set` calls `dce_v6_0_afmt_setmode`.
 //!
 //! Deviations from Linux, all because this drives one monitor once:
 //! spread spectrum stays off (no EnableSpreadSpectrumOnPPLL call), only
-//! the chosen encoder's transmitter gets INIT, audio (AFMT) is left
-//! alone, the CRTC is blanked in `prepare` only if CRTC_CONTROL shows it
+//! the chosen encoder's transmitter gets INIT, no audio
+//! packets, the CRTC is blanked in `prepare` only if CRTC_CONTROL shows it
 //! running, and the paired CRTC counts as idle for the line buffer split.
 use alloc::vec::Vec;
 
@@ -27,7 +29,8 @@ use crate::display::bandwidth::{
 use crate::display::dp::dpcd::{addr, LinkConfig, ReceiverCaps, SET_POWER_D3};
 use crate::display::dp::train::{link_train_with, Trained};
 use crate::display::dp::xfer::dpcd_writeb;
-use crate::display::limits::MAX_DVI_SINGLE_LINK_KHZ;
+use crate::display::hdmi::{self, afmt_writes, AfmtReads};
+use crate::display::limits::{MAX_DVI_SINGLE_LINK_KHZ, MAX_HDMI_KHZ};
 use crate::display::mode::{flags, Mode};
 use crate::display::pipe::{fmt_write, hide_cursor_write, interleave_write, load_lut_writes};
 use crate::display::pll::{self, flag, PllDividers, PllLimits};
@@ -66,8 +69,12 @@ pub enum Output {
         /// Lanes and rate.
         link: LinkConfig,
     },
-    /// An HDMI or DVI sink, driven with single-link DVI signalling.
-    Tmds,
+    /// An HDMI or DVI sink on one TMDS link.
+    Tmds {
+        /// HDMI mode with its packets (to 297 MHz); else DVI signalling
+        /// (to 165 MHz), which an HDMI sink takes as well.
+        hdmi: bool,
+    },
 }
 
 impl Output {
@@ -75,14 +82,24 @@ impl Output {
     pub fn encoder_mode(&self) -> u8 {
         match self {
             Self::Dp { .. } => encoder_mode::DP,
-            Self::Tmds => encoder_mode::DVI,
+            Self::Tmds { hdmi: true } => encoder_mode::HDMI,
+            Self::Tmds { hdmi: false } => encoder_mode::DVI,
+        }
+    }
+
+    /// The highest pixel clock (kHz) the modeset takes for the output.
+    pub fn max_clock_khz(&self) -> u32 {
+        match self {
+            Self::Dp { .. } => u32::MAX,
+            Self::Tmds { hdmi: true } => MAX_HDMI_KHZ,
+            Self::Tmds { hdmi: false } => MAX_DVI_SINGLE_LINK_KHZ,
         }
     }
 
     fn link(&self) -> LinkConfig {
         match *self {
             Self::Dp { link, .. } => link,
-            Self::Tmds => LinkConfig {
+            Self::Tmds { .. } => LinkConfig {
                 lanes: 0,
                 rate_khz: 0,
             },
@@ -309,6 +326,23 @@ fn bandwidth<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<u32, Modeset
     Ok(lb_size)
 }
 
+/// `dce_v6_0_afmt_setmode` without audio: the DIG's HDMI packets.
+fn hdmi_packets<H: DisplayHw>(hw: &mut H, dig: u8) -> Result<(), ModesetError> {
+    hw.step("HDMI packets");
+    let off = hdmi::afmt_offset(dig).ok_or(ModesetError::BadOutput("DIG"))?;
+    let reads = AfmtReads {
+        gc: hw.rreg(hdmi::reg::HDMI_GC + off),
+        vbi: hw.rreg(hdmi::reg::HDMI_VBI_PACKET_CONTROL + off),
+        infoframe0: hw.rreg(hdmi::reg::HDMI_INFOFRAME_CONTROL0 + off),
+        infoframe1: hw.rreg(hdmi::reg::HDMI_INFOFRAME_CONTROL1 + off),
+    };
+    write_all(
+        hw,
+        &afmt_writes(dig, reads).ok_or(ModesetError::BadOutput("DIG"))?,
+    );
+    Ok(())
+}
+
 /// Train the DP link and turn its video on.
 fn train<H: DisplayHw>(
     hw: &mut H,
@@ -337,7 +371,7 @@ pub fn modeset<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<ModesetRep
     let (dig, link_b) =
         pick_dig(c.encoder_object_id).ok_or(ModesetError::BadOutput("not a UNIPHY encoder"))?;
     let dp = matches!(c.output, Output::Dp { .. });
-    if !dp && c.mode.clock > MAX_DVI_SINGLE_LINK_KHZ {
+    if c.mode.clock > c.output.max_clock_khz() {
         return Err(ModesetError::BadOutput("TMDS clock over single link"));
     }
     let pll_id = match (dp, c.dp_extclk) {
@@ -441,6 +475,9 @@ pub fn modeset<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<ModesetRep
     let interlaced = c.mode.flags & flags::INTERLACE != 0;
     let w = interleave_write(crtc, interlaced).ok_or(ModesetError::BadOutput("CRTC"))?;
     hw.wreg(w.reg, w.value);
+    if c.output == (Output::Tmds { hdmi: true }) {
+        hdmi_packets(hw, dig)?;
+    }
 
     // crtc commit: enable, unblank, LUT, unlock.
     run(hw, cmd::ENABLE_CRTC, &enable_crtc(c.crtc, true), "CRTC on")?;
@@ -469,7 +506,7 @@ pub fn modeset<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<ModesetRep
     transmitter(hw, revs, &s, tx_action::ENABLE, 0, "transmitter enable")?;
     let trained = match c.output {
         Output::Dp { caps, link } => Some(train(hw, revs, &s, &caps, link)?),
-        Output::Tmds => None,
+        Output::Tmds { .. } => None,
     };
     Ok(ModesetReport {
         dig,

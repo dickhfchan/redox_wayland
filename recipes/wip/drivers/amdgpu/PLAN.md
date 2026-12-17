@@ -231,7 +231,15 @@ There are 67 tests, including seeded fuzzing. Not supported yet: spread spectrum
 - `seq::Output` is `Dp { caps, link }` or `Tmds`. TMDS runs the same sequence in encoder mode DVI on PPLL2 (`dce_v6_0_pick_pll`), without DP video off/on, the sink power write and link training, as `amdgpu_atombios_encoder_setup_dig` does. DVI signalling needs no infoframes; a clock over 165 MHz is refused.
 - M1a hands M1b the sink it read over DDC. Its mode is the largest progressive detailed timing in the base block or the CEA extension (`cea::detailed_modes`) under 165 MHz: 1920x1080@60 CVT-RB (138.5 MHz) on this monitor.
 - Replayed on the Mac Pro's VBIOS with fake registers: every table revision is supported (transmitter 1.5, DIG encoder 1.4, SetPixelClock 1.6, AdjustDisplayPll 1.3, SelectCRTC_Source 1.2) and the sequence completes once PPLL0 (0x1707) and PPLL2 (0x1727) report lock.
-- Not done: HDMI mode (AVI infoframe, audio), needed for 3840x2160@30 (297 MHz); CEA short video descriptors (VICs).
+- Not done: CEA short video descriptors (VICs); HDMI audio.
+
+**HDMI mode for 3840x2160@30 (2026-12-17): PASS on hardware, first run.** The monitor showed the colour bars at 4K (user, 2026-12-17); 24 steps ran, PPLL2 locked at 297 MHz, the CRTC counted 3 frames in 0.1 s.
+- `Output::Tmds { hdmi }`: an HDMI sink (HDMI vendor block in its EDID) gets encoder mode HDMI and clocks to 297 MHz (`amdgpu_max_hdmi_pixel_clock` before Tonga), still one link of 4 lanes; a DVI sink keeps DVI signalling to 165 MHz.
+- `display::hdmi` + the "HDMI packets" step (after the encoder's DPMS off, where Linux calls `dce_v6_0_afmt_setmode`): AV mute, null and general control packets, the AVI infoframe, send and repeat on line 2. The DIG's AFMT block sits at the CRTC offsets (DIG 5: +0x2F00).
+- AVI infoframe: RGB, VIC 0, as Linux sends for 4K@30 on this hardware (it keeps the HDMI 1.4 4K code for a vendor infoframe that dce_v6_0.c never sends). VIC 0 also means full-range RGB to the sink, which is what the CRTC outputs.
+- No audio: no ACR, DTO, audio infoframe or sample packets.
+- M1a now picks 3840x2160@30 (297 MHz, from the CEA block) on the Mac Pro's monitor.
+- Replayed on the Mac Pro's VBIOS: all tables take mode HDMI at 29700 x10 kHz; PLL dividers fb 88, ref 2, post 4.
 - Hardware: `tools/vfio-gpu-display-test.sh --take-host-display --stage M1b`, started with systemd-run (a terminal dies with the desktop).
 
 Next:

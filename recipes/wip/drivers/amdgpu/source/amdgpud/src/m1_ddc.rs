@@ -48,15 +48,15 @@ fn pick_mode(edid: &Edid, blocks: &[[u8; 128]], limits: &ModeLimits) -> Mode {
         .unwrap_or_else(|| edid.choose_mode(limits))
 }
 
-/// Read and report the sink's EDID over DDC; the mode to drive it with,
-/// `None` if the EDID could not be read.
+/// Read and report the sink's EDID over DDC; the mode to drive it with
+/// and whether in HDMI mode, `None` if the EDID could not be read.
 pub fn probe(
     mmio: &mut Mmio,
     i: usize,
     ddc: &I2cBus,
     sink_type: u8,
     max_clock_10khz: u32,
-) -> Option<Mode> {
+) -> Option<(Mode, bool)> {
     log::info!(
         "amdgpud: M1a path {i}: not a DisplayPort sink ({} adapter, type {sink_type}): reading EDID over DDC (clock {:#06x} bit {:#x}, data {:#06x} bit {:#x})",
         sink_name(sink_type),
@@ -106,16 +106,16 @@ pub fn probe(
         hdmi.and_then(|h| h.max_tmds_khz)
             .map_or(String::new(), |m| format!(" (its maximum {m} kHz)")),
     );
-    // The modeset drives DVI signalling on one link, whatever the sink takes.
-    let driven = limit.min(MAX_DVI_SINGLE_LINK_KHZ);
-    let limits = ModeLimits::dce6(max_clock_10khz, Some(driven), false);
+    // An HDMI sink is driven in HDMI mode, a DVI sink with DVI signalling.
+    let limits = ModeLimits::dce6(max_clock_10khz, Some(limit), false);
     let mode = pick_mode(&edid, &blocks, &limits);
     log::info!(
-        "amdgpud: M1a path {i}: mode {}x{}@{} ({} kHz) over single-link TMDS (limit {driven} kHz)",
+        "amdgpud: M1a path {i}: mode {}x{}@{} ({} kHz) over single-link TMDS, {} mode",
         mode.hdisplay,
         mode.vdisplay,
         mode.refresh_hz(),
-        mode.clock
+        mode.clock,
+        if hdmi.is_some() { "HDMI" } else { "DVI" }
     );
-    Some(mode)
+    Some((mode, hdmi.is_some()))
 }

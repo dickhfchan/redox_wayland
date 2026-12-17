@@ -446,7 +446,7 @@ fn tmds_config(hw: &Hw) -> ModesetConfig {
     let mut c = config(hw);
     c.encoder_object_id = 0x2221;
     c.hpd = Some(3);
-    c.output = Output::Tmds;
+    c.output = Output::Tmds { hdmi: false };
     c.mode = Mode {
         clock: 138_500,
         hdisplay: 1920,
@@ -535,6 +535,113 @@ fn tmds_clock_over_single_link_is_refused() {
     let mut hw = tmds_hw();
     let mut c = tmds_config(&hw);
     c.mode.clock = 165_001;
+    assert!(matches!(
+        modeset(&mut hw, &c),
+        Err(ModesetError::BadOutput(_))
+    ));
+    assert!(hw.tables().is_empty());
+}
+
+/// The same monitor at 3840x2160@30 (297 MHz), which needs HDMI mode.
+fn hdmi_config(hw: &Hw) -> ModesetConfig {
+    let mut c = tmds_config(hw);
+    c.output = Output::Tmds { hdmi: true };
+    c.mode = Mode {
+        clock: 297_000,
+        hdisplay: 3840,
+        hsync_start: 4016,
+        hsync_end: 4104,
+        htotal: 4400,
+        vdisplay: 2160,
+        vsync_start: 2168,
+        vsync_end: 2178,
+        vtotal: 2250,
+        flags: flags::PHSYNC | flags::PVSYNC,
+    };
+    c.surface.width = 3840;
+    c.surface.height = 2160;
+    c.surface.pitch = 3840 * 4;
+    c
+}
+
+fn hdmi_hw() -> Hw {
+    let mut hw = Hw::new();
+    hw.adjust_out = 29_700u32.to_le_bytes().to_vec();
+    hw.adjust_out.resize(8, 0);
+    hw
+}
+
+#[test]
+fn hdmi_4k30_sends_packets_before_the_crtc_starts() {
+    let mut hw = hdmi_hw();
+    let c = hdmi_config(&hw);
+    let r = modeset(&mut hw, &c).unwrap();
+    assert_eq!((r.dig, r.pll_id, r.trained), (5, 1, None));
+    assert_eq!(r.adjusted.clock_khz, 297_000);
+    let at = |n: &str| hw.steps.iter().position(|s| *s == n).unwrap();
+    assert!(at("transmitter off") < at("HDMI packets"));
+    assert!(at("HDMI packets") < at("CRTC on"));
+    // DIG 5's AFMT block: the AVI infoframe, then sent on every frame
+    let w = hw.writes();
+    let off = 0x2F00;
+    assert!(w.contains(&(0x1C21 + off, 0x0008_1057)));
+    assert!(w.contains(&(0x1C24 + off, 0x0200_0000)));
+    assert!(w.contains(&(0x1C10 + off, 0x31)));
+    assert!(w.contains(&(0x1C11 + off, 0x3)));
+    assert_eq!(
+        w.iter().rfind(|x| x.0 == 0x1C16 + off),
+        Some(&(0x1C16 + off, 0))
+    );
+    assert!(hw.sink.log.is_empty());
+}
+
+#[test]
+fn hdmi_table_arguments() {
+    let mut hw = hdmi_hw();
+    let c = hdmi_config(&hw);
+    modeset(&mut hw, &c).unwrap();
+    let t = hw.tables();
+    let find = |i: usize| t.iter().find(|(x, _)| *x == i).unwrap().1.clone();
+    // 29700 = 0x7404; encoder mode HDMI (3) everywhere DVI (2) was
+    assert_eq!(
+        find(cmd::ADJUST_DISPLAY_PLL),
+        [0x04, 0x74, 0x21, 3, 0x20, 0, 0, 0]
+    );
+    assert_eq!(find(cmd::SELECT_CRTC_SOURCE), [0, 0x0D, 3, 0]);
+    let pcs: Vec<_> = t
+        .iter()
+        .filter(|(i, _)| *i == cmd::SET_PIXEL_CLOCK)
+        .collect();
+    assert_eq!(pcs[1].1[..4], 29_700u32.to_le_bytes());
+    // PPLL2, UNIPHY2, HDMI, no deep colour
+    assert_eq!(pcs[1].1[8..12], [1, 0x21, 3, 0]);
+    assert_eq!(
+        find(cmd::DIG_ENCODER_CONTROL),
+        [0x04, 0x74, 0x50, 0x0F, 3, 4, 2, 4]
+    );
+    let tx: Vec<_> = t
+        .iter()
+        .filter(|(i, _)| *i == cmd::UNIPHY_TRANSMITTER_CONTROL)
+        .map(|(_, a)| a.clone())
+        .collect();
+    // still one link of 4 lanes: HDMI is single link up to 340 MHz
+    assert_eq!(tx[2], [0x04, 0x74, 5, 1, 4, 19, 3, 0x46, 1 << 5, 0, 0, 0]);
+}
+
+#[test]
+fn dvi_signalling_sends_no_hdmi_packets() {
+    let mut hw = tmds_hw();
+    let c = tmds_config(&hw);
+    modeset(&mut hw, &c).unwrap();
+    assert!(!hw.steps.contains(&"HDMI packets"));
+    assert!(hw.writes().iter().all(|w| !(0x4B00..0x4B50).contains(&w.0)));
+}
+
+#[test]
+fn hdmi_clock_limit() {
+    let mut hw = hdmi_hw();
+    let mut c = hdmi_config(&hw);
+    c.mode.clock = 297_001;
     assert!(matches!(
         modeset(&mut hw, &c),
         Err(ModesetError::BadOutput(_))

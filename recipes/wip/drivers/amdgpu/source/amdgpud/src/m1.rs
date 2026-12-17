@@ -265,10 +265,10 @@ fn probe_dp(
     match aux.sink_type() {
         Ok(t) if !m1_ddc::is_dp_sink(t) => {
             return match m1_ddc::probe(mmio, i, &ddc, t, max_clock_10khz) {
-                Some(mode) => Outcome::ReadDdc(Box::new(Found {
+                Some((mode, hdmi)) => Outcome::ReadDdc(Box::new(Found {
                     path: p.clone(),
                     mode,
-                    output: Output::Tmds,
+                    output: Output::Tmds { hdmi },
                 })),
                 None => Outcome::Failed,
             };
