@@ -28,6 +28,8 @@
 //! names both offsets, the AUX channel (the DDC line's I2C ID), the HPD
 //! pin and the delay; the table writes the reply status and length into
 //! it. `copy_swap` is a plain copy on little-endian hosts.
+use alloc::vec::Vec;
+
 use super::aux::{encode, AuxChannel, AuxError, AuxMsg, AuxReply, MAX_PAYLOAD};
 use crate::atom::{AtomHost, Interpreter};
 use crate::display::atom_args::{cmd, pack};
@@ -45,6 +47,83 @@ pub const HPD_NONE: u8 = 0xFF;
 const STATUS_TIMEOUT: u8 = 1;
 const STATUS_FLAGS: u8 = 2;
 const STATUS_ERROR: u8 = 3;
+
+/// AUX_CONTROL of the six AUX blocks (not evenly spaced), as the Mac Pro's
+/// VBIOS table addresses them.
+const AUX_CONTROL: [u32; 6] = [0x1880, 0x1894, 0x18A8, 0x18C0, 0x18D4, 0x18E8];
+/// DC_GPIO_DDC1_MASK; the other pads follow every 4 registers.
+const DDC1_MASK: u32 = 0x194C;
+/// Most distinct failures [`AtomAux`] remembers.
+pub const MAX_FAILURES: usize = 8;
+
+/// The registers behind one AUX channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuxRegs {
+    /// DC_GPIO_DDCn_MASK: bit 16 puts the pad in AUX mode.
+    pub pad: u32,
+    /// AUX_CONTROL: enable (bit 0), HPD select (bits 22:20).
+    pub control: u32,
+    /// AUX_SW_CONTROL.
+    pub sw_control: u32,
+    /// AUX_SW_STATUS, see [`status_names`].
+    pub sw_status: u32,
+}
+
+/// The registers the VBIOS table uses for `channel_id` (`I2cBus::i2c_id`:
+/// its low nibble is the AUX block).
+pub fn aux_regs(channel_id: u8) -> Option<AuxRegs> {
+    let n = channel_id & 0xF;
+    let control = *AUX_CONTROL.get(usize::from(n))?;
+    Some(AuxRegs {
+        pad: DDC1_MASK + 4 * u32::from(n),
+        control,
+        sw_control: control + 1,
+        sw_status: control + 4,
+    })
+}
+
+/// The set AUX_SW_STATUS flags by name. The table answers "flags not
+/// zero" for any of them but DONE, a plain RX_TIMEOUT included.
+pub fn status_names(sw_status: u32) -> Vec<&'static str> {
+    const NAMES: [(u32, &str); 14] = [
+        (0, "DONE"),
+        (7, "RX_TIMEOUT"),
+        (8, "RX_OVERFLOW"),
+        (9, "HPD_DISCON"),
+        (10, "RX_PARTIAL_BYTE"),
+        (11, "NON_AUX_MODE"),
+        (12, "RX_MIN_COUNT_VIOL"),
+        (14, "RX_INVALID_STOP"),
+        (17, "RX_SYNC_INVALID_L"),
+        (18, "RX_SYNC_INVALID_H"),
+        (19, "RX_INVALID_START"),
+        (20, "RX_RECV_NO_DET"),
+        (22, "RX_RECV_INVALID_H"),
+        (23, "RX_RECV_INVALID_V"),
+    ];
+    NAMES
+        .iter()
+        .filter(|(bit, _)| sw_status & 1 << bit != 0)
+        .map(|&(_, name)| name)
+        .collect()
+}
+
+/// A failed transaction with the registers it left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuxFailure {
+    /// What the table reported.
+    pub error: AuxError,
+    /// AUX_SW_STATUS.
+    pub sw_status: u32,
+    /// AUX_CONTROL.
+    pub control: u32,
+    /// AUX_SW_CONTROL.
+    pub sw_control: u32,
+    /// DC_GPIO_DDCn_MASK.
+    pub pad: u32,
+    /// Transactions that failed with this error and status.
+    pub count: u32,
+}
 
 /// PROCESS_AUX_CHANNEL_TRANSACTION_PARAMETERS_V2 for one call.
 pub fn aux_args(channel_id: u8, hpd: u8, delay_us: u8) -> [u8; 8] {
@@ -106,6 +185,7 @@ pub struct AtomAux<'i, 'a, H: AtomHost> {
     host: &'i mut H,
     channel_id: u8,
     hpd: u8,
+    failures: Vec<AuxFailure>,
 }
 
 impl<'i, 'a, H: AtomHost> AtomAux<'i, 'a, H> {
@@ -117,6 +197,34 @@ impl<'i, 'a, H: AtomHost> AtomAux<'i, 'a, H> {
             host,
             channel_id,
             hpd,
+            failures: Vec::new(),
+        }
+    }
+
+    /// The distinct failures so far (by error and status), oldest first,
+    /// at most [`MAX_FAILURES`].
+    pub fn failures(&self) -> &[AuxFailure] {
+        &self.failures
+    }
+
+    fn record(&mut self, error: AuxError) {
+        let Some(r) = aux_regs(self.channel_id) else {
+            return;
+        };
+        let sw_status = self.host.reg_read(r.sw_status);
+        let seen = |f: &&mut AuxFailure| f.error == error && f.sw_status == sw_status;
+        if let Some(f) = self.failures.iter_mut().find(seen) {
+            f.count = f.count.saturating_add(1);
+        } else if self.failures.len() < MAX_FAILURES {
+            let failure = AuxFailure {
+                error,
+                sw_status,
+                control: self.host.reg_read(r.control),
+                sw_control: self.host.reg_read(r.sw_control),
+                pad: self.host.reg_read(r.pad),
+                count: 1,
+            };
+            self.failures.push(failure);
         }
     }
 }
@@ -152,7 +260,7 @@ impl<H: AtomHost> AuxChannel for AtomAux<'_, '_, H> {
         self.interp
             .execute_table(self.host, cmd::PROCESS_AUX_CHANNEL_TRANSACTION, &mut ps)
             .map_err(|_| AuxError::Channel)?;
-        let (reply, len) = aux_result(&ps_bytes(&ps))?;
+        let (reply, len) = aux_result(&ps_bytes(&ps)).inspect_err(|&e| self.record(e))?;
         if msg.is_write() {
             return Ok(AuxReply {
                 reply,

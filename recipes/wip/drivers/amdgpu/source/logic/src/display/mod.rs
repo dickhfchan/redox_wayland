@@ -17,11 +17,15 @@
 //!   DIG encoder/transmitter control arguments.
 //! - [`hpd`]: hotplug and display interrupt decoding.
 //! - [`dp`]: DisplayPort AUX, DPCD, EDID over AUX, link training.
+//! - [`ddc`], [`cea`]: EDID over bit-banged I2C for HDMI/DVI sinks, and
+//!   the HDMI vendor block.
 //! - [`modeset`]: the M1b modeset of one DP output.
 //! - [`pipe`]: LUT, cursor, FMT and interleave registers.
 pub mod atom_args;
 pub mod bandwidth;
+pub mod cea;
 pub mod crtc;
+pub mod ddc;
 pub mod dp;
 pub mod edid;
 mod edid_timing;

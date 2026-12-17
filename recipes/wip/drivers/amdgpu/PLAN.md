@@ -213,6 +213,15 @@ There are 67 tests, including seeded fuzzing. Not supported yet: spread spectrum
 - amdgpud `m1.rs` runs after M0 on every card: logs the VBIOS display paths, senses each DP connector's HPD (enabling the pin for the read if needed), and reads DPCD caps, sink count, OUI and EDID over AUX; picks a mode and link config. It does not modeset. One line ends it: `amdgpud: M1a RESULT: PASS|FAIL|NONE (...)`. `/etc/amdgpud/stop-after` = `M1a` stops amdgpud there.
 - Hardware: the monitor is on 06:00.0 (the boot VGA, all six DP outputs). `config/x86_64/amdgpu-display-test.toml` (stops after M1a) and `tools/vfio-gpu-display-test.sh --take-host-display` (needs the desktop stopped, run over SSH; gives 06:00.0/06:00.1 back to amdgpu after).
 
+- Hardware run 1 (2026-12-17): FAIL. Path 3 (DP-4, HPD 4) sensed the monitor, but the first DPCD read gave "AUX flags not zero". The VBIOS table returns that for any AUX_SW_STATUS error flag, a plain RX_TIMEOUT included, so the cause is not known. Changed for run 2:
+  - the `dce_v6_0_hw_init` pieces Linux runs before any AUX now come first (`display/modeset/init.rs`: VGA renderer off, INIT for every DP transmitter, display engine clock). Skipped when the firmware posted the card, except on the display test images;
+  - each distinct AUX failure is logged with raw AUX_SW_STATUS (decoded), AUX_CONTROL, AUX_SW_CONTROL and the pad register;
+  - the first DPCD read is tried for 10 rounds, 100 ms apart, for a monitor leaving deep sleep.
+
+- Hardware run 2 (2026-12-17): FAIL, cause found. The init steps ran (six transmitter INITs, display clock 625 MHz). Path 3 failed all 320 reads with AUX_SW_STATUS 0x801 (NON_AUX_MODE), and DPEncoderService reports sink type 4 (DVI), not 19: the monitor (LG HDR 4K) is on HDMI through a passive DP++ adapter. The user has no DisplayPort cable (2026-12-17), so HDMI is the path to make work. Empty connectors answer 0x201 (HPD_DISCON).
+- For run 3: a sink whose type is not DisplayPort/eDP is read over DDC. `display/ddc/` is `amdgpu_i2c.c`'s GPIO pin handling, a bit-banged I2C master (10 us, 2.2 ms stretch timeout) and the E-DDC block read with re-reads; `display/cea.rs` finds the HDMI vendor block. `m1_ddc.rs` logs the EDID, HDMI or DVI, the TMDS limit and the mode. 10 host tests against a simulated I2C bus; 653 pass. PASS now also counts sinks read over DDC.
+- Not done for HDMI: the modeset (M1b: encoder mode HDMI/DVI, PLL per pixel clock, no link training), CEA modes (only the base block's timings are used: 1920x1080@60 on this monitor, not 3840x2160@30), HDMI infoframes and audio.
+
 **M1b (2026-12-17): modeset of one DP output, host-tested; ready for hardware.**
 - `display/modeset/`: the DCE6 modeset of one CRTC and one UNIPHY DIG in DRM helper order (hw_init pieces: VGA render off, transmitter INIT, display engine clock; mode_fixup: AdjustDisplayPll; encoder prepare: SelectCRTC_Source, FMT; CRTC prepare: power gating, lock, DPMS off; CRTC mode_set: SetPixelClock with computed dividers, SetCRTC_UsingDTDTiming, scanout surface, overscan/scaler off, cursor off, line buffer with the DMIF poll, watermarks; encoder mode_set: video off, sink D3, transmitter off; CRTC commit: enable, unblank, identity LUT, unlock; encoder commit: DIG SETUP + panel mode, transmitter ENABLE, `link_train_with` through the DIG tables, DP video on). Hardware behind a `DisplayHw` trait; `AtomDisplayHw` runs it over the interpreter. `atom_args/output.rs` (AdjustDisplayPll 1.1-1.3, SelectCRTC_Source 1.2/1.3, overscan, scaler, display engine clock), `pipe.rs` (LUT, cursor, FMT, interleave), `test_pattern.rs`. 15 tests against a recording fake with the DP sink model.
 - amdgpud `m1b.rs`: only when `/etc/amdgpud/stop-after` = `M1b`. Draws the test pattern at VRAM offset 16 MiB through BAR0 (MC address from HDP_NONSURFACE_BASE, checked against MC_VM_FB_LOCATION), modesets the first monitor M1a read on CRTC 0, then checks the link status and that the CRTC frame counter moves. Logs each step; ends with `amdgpud: M1b RESULT: PASS|FAIL (...)`. No M2: the MC stays as POST left it.
@@ -220,7 +229,7 @@ There are 67 tests, including seeded fuzzing. Not supported yet: spread spectrum
 
 Next:
 - M1c: KMS in driver-graphics (connectors/CRTC/plane, dumb buffers in VRAM, page flips on vblank), so cosmic-comp can use amdgpud as its display;
-- I2C/DDC bit-bang for non-DP connectors (none on the Mac Pro);
+- TMDS modeset for HDMI/DVI sinks behind DP++ adapters (the Mac Pro's monitor is one);
 - check table revisions, PPLL limits, HPD GPIOs and watermark registers on the Mac Pro.
 - Linux: `dce_v6_0.c` (crtc/encoder/connector/plane, `dce_v6_0_crtc_do_set_base`),
   `atombios_crtc.c` (SetPixelClock, EnableCRTC, SetCRTC_Timing),

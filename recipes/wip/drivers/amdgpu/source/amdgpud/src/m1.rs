@@ -3,7 +3,12 @@
 //! connector sense its HPD pin and, if a sink is there, read its DPCD
 //! capabilities and EDID over the AUX channel (the VBIOS
 //! ProcessAuxChannelTransaction table) and pick a mode and link config.
-//! No CRTC, encoder or PLL is touched. Ends with one line
+//! First come the `dce_v6_0_hw_init` pieces Linux runs before any AUX:
+//! VGA renderer off, transmitter INIT, display engine clock, unless the
+//! firmware lit the card (then they are done, and a screen may be on).
+//! A sink the VBIOS says is not DisplayPort (HDMI or DVI through an
+//! adapter) is read over DDC instead (`m1_ddc`).
+//! No CRTC is touched. Ends with one line
 //! `amdgpud: M1a RESULT: PASS|FAIL|NONE (...)`.
 //!
 //! A probe, not a gate: whatever the result, amdgpud carries on with M2
@@ -13,7 +18,7 @@
 use std::time::Duration;
 
 use amdgpu_logic::atom::{Interpreter, VbiosImage};
-use amdgpu_logic::display::dp::atom_aux::{AtomAux, HPD_NONE};
+use amdgpu_logic::display::dp::atom_aux::{status_names, AtomAux, HPD_NONE};
 use amdgpu_logic::display::dp::aux::{request, AuxChannel, AuxMsg};
 use amdgpu_logic::display::dp::dpcd::{link_config, LinkConfig, ReceiverCaps};
 use amdgpu_logic::display::dp::probe::{probe_sink, SinkProbe};
@@ -21,8 +26,16 @@ use amdgpu_logic::display::edid::Edid;
 use amdgpu_logic::display::hpd::{hpd_enable_write, hpd_regs, hpd_sense};
 use amdgpu_logic::display::limits::ModeLimits;
 use amdgpu_logic::display::mode::Mode;
-use amdgpu_logic::display::vbios::{display_clocks, display_paths, ConnectorType, DisplayPath};
+use amdgpu_logic::display::modeset::atom_hw::AtomDisplayHw;
+use amdgpu_logic::display::modeset::init::{
+    set_display_clock, transmitter_init, vga_render_off, InitOutput,
+};
+use amdgpu_logic::display::modeset::seq::pick_dig;
+use amdgpu_logic::display::vbios::{
+    display_clocks, display_paths, ConnectorType, DisplayClocks, DisplayPath,
+};
 
+use crate::m1_ddc;
 use crate::mmio::Mmio;
 
 /// The file that makes amdgpud stop after a milestone.
@@ -48,6 +61,8 @@ enum Outcome {
     Empty,
     /// DPCD and EDID read (and the mode fits a link, if `Some`).
     Read(Option<Box<Found>>),
+    /// An HDMI/DVI sink's EDID read over DDC.
+    ReadDdc,
     /// A sink is there but the probe failed.
     Failed,
 }
@@ -58,8 +73,8 @@ pub fn stop_after(milestone: &str) -> bool {
 }
 
 /// Run the probe and log the result line; the first sink read whose mode
-/// fits its link.
-pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>) -> Option<Found> {
+/// fits its link. `init`: run the display hardware init first.
+pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>, init: bool) -> Option<Found> {
     let paths = match display_paths(&image) {
         Ok(p) => p,
         Err(e) => {
@@ -71,15 +86,20 @@ pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>) -> Option<Found> {
     for (i, p) in paths.iter().enumerate() {
         log_path(i, p);
     }
-    let max_clock = display_clocks(&image).map_or(0, |c| c.max_pixel_clock);
+    let clocks = display_clocks(&image)
+        .map_err(|e| log::warn!("amdgpud: M1a FirmwareInfo: {e}"))
+        .ok();
+    let max_clock = clocks.as_ref().map_or(0, |c| c.max_pixel_clock);
     let mut interp = Interpreter::new(image);
-    let (mut read, mut failed, mut dp) = (0, 0, 0);
+    if init {
+        init_display(mmio, image, &mut interp, &paths, clocks.as_ref());
+    } else {
+        log::info!("amdgpud: M1a display init skipped: the firmware posted this card");
+    }
+    let (mut read, mut ddc, mut failed, mut dp) = (0, 0, 0, 0);
     let mut found = None;
     for (i, p) in paths.iter().enumerate() {
-        if !matches!(
-            p.connector_type,
-            ConnectorType::DisplayPort | ConnectorType::Edp
-        ) {
+        if !is_dp(p) {
             continue;
         }
         dp += 1;
@@ -89,21 +109,82 @@ pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>) -> Option<Found> {
                 read += 1;
                 found = found.or(f);
             }
+            Outcome::ReadDdc => ddc += 1,
             Outcome::Failed => failed += 1,
         }
     }
     if failed > 0 {
         log::error!(
-            "amdgpud: M1a RESULT: FAIL ({failed} connected DP sink(s) not readable, {read} read, {dp} DP connector(s))"
+            "amdgpud: M1a RESULT: FAIL ({failed} connected sink(s) not readable, {read} read over AUX, {ddc} over DDC, {dp} DP connector(s))"
         );
-    } else if read > 0 {
+    } else if read + ddc > 0 {
         log::info!(
-            "amdgpud: M1a RESULT: PASS ({read} DP sink(s): DPCD and EDID read over AUX, {dp} DP connector(s))"
+            "amdgpud: M1a RESULT: PASS ({read} DP sink(s) read over AUX (DPCD and EDID), {ddc} HDMI/DVI sink(s) read over DDC (EDID), {dp} DP connector(s))"
         );
     } else {
-        log::info!("amdgpud: M1a RESULT: NONE (no DP sink connected, {dp} DP connector(s))");
+        log::info!("amdgpud: M1a RESULT: NONE (no sink connected, {dp} DP connector(s))");
     }
     found.map(|f| *f)
+}
+
+fn is_dp(p: &DisplayPath) -> bool {
+    matches!(
+        p.connector_type,
+        ConnectorType::DisplayPort | ConnectorType::Edp
+    )
+}
+
+/// VGA renderer off, INIT for every DP output's transmitter, display
+/// engine clock. A failed step is logged and the probe goes on.
+fn init_display<'a>(
+    mmio: &mut Mmio,
+    image: VbiosImage<'a>,
+    interp: &mut Interpreter<'a>,
+    paths: &[DisplayPath],
+    clocks: Option<&DisplayClocks>,
+) {
+    // No AUX here, so no channel or HPD pin.
+    let mut hw = AtomDisplayHw::new(image, interp, mmio, 0, HPD_NONE);
+    vga_render_off(&mut hw);
+    for (i, p) in paths.iter().enumerate().filter(|(_, p)| is_dp(p)) {
+        let ids = p.encoders.iter().map(|e| e.object_id);
+        for id in ids.filter(|&id| pick_dig(id).is_some()) {
+            let out = InitOutput {
+                encoder_object_id: id,
+                connector_object_id: p.connector_object_id(),
+                hpd: p.hpd.map(|h| h.pin),
+                dp_extclk: clocks.is_some_and(|c| c.dp_extclk != 0),
+            };
+            match transmitter_init(&mut hw, &out) {
+                Ok(()) => log::info!("amdgpud: M1a path {i}: transmitter {id:#06x} INIT done"),
+                Err(e) => log::error!("amdgpud: M1a path {i}: transmitter {id:#06x} INIT: {e}"),
+            }
+        }
+    }
+    let Some(clk) = clocks.map(|c| c.default_dispclk) else {
+        log::error!("amdgpud: M1a display clock not set: no FirmwareInfo");
+        return;
+    };
+    match set_display_clock(&mut hw, clk) {
+        Ok(()) => log::info!("amdgpud: M1a display clock set to {} MHz", clk / 100),
+        Err(e) => log::error!("amdgpud: M1a display clock: {e}"),
+    }
+}
+
+/// The raw registers of each distinct AUX failure.
+fn log_failures(i: usize, aux: &AtomAux<'_, '_, Mmio>) {
+    for f in aux.failures() {
+        log::warn!(
+            "amdgpud: M1a path {i}: {}x {}: SW_STATUS {:#010x} [{}], CONTROL {:#x}, SW_CONTROL {:#x}, pad {:#x}",
+            f.count,
+            f.error,
+            f.sw_status,
+            status_names(f.sw_status).join(" "),
+            f.control,
+            f.sw_control,
+            f.pad
+        );
+    }
 }
 
 fn log_path(i: usize, p: &DisplayPath) {
@@ -176,13 +257,23 @@ fn probe_dp(
         };
         let r = aux.transfer(&msg, &[], &mut [0u8]);
         log::info!("amdgpud: M1a path {i}: no sink (HPD); one AUX read gives {r:?}");
+        log_failures(i, &aux);
         return Outcome::Empty;
     }
     match aux.sink_type() {
+        Ok(t) if !m1_ddc::is_dp_sink(t) => {
+            return if m1_ddc::probe(mmio, i, &ddc, t, max_clock_10khz) {
+                Outcome::ReadDdc
+            } else {
+                Outcome::Failed
+            };
+        }
         Ok(t) => log::info!("amdgpud: M1a path {i}: DPEncoderService sink type {t}"),
         Err(e) => log::warn!("amdgpud: M1a path {i}: sink type: {e}"),
     }
-    let probe = match probe_sink(&mut aux) {
+    let probe = probe_sink(&mut aux);
+    log_failures(i, &aux);
+    let probe = match probe {
         Ok(pr) => pr,
         Err(e) => {
             log::error!("amdgpud: M1a path {i}: DPCD read failed: {e}");
@@ -193,6 +284,12 @@ fn probe_dp(
             };
         }
     };
+    if probe.wake_rounds > 0 {
+        log::info!(
+            "amdgpud: M1a path {i}: the sink answered after {} failed round(s)",
+            probe.wake_rounds
+        );
+    }
     report(i, p, &probe, max_clock_10khz)
 }
 

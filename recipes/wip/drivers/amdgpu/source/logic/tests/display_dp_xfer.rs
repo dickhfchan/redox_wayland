@@ -197,8 +197,8 @@ fn probe_without_sink() {
     assert!(!p.caps.present());
     assert_eq!((p.sink_count, p.oui), (None, None));
     assert_eq!(s.log.len(), 1);
-    // no reply at all
+    // no reply at all, through every wake round
     let mut s = Sink::default();
-    s.faults.extend(std::iter::repeat_n(Fault::Timeout, 40));
+    s.faults.extend(std::iter::repeat_n(Fault::Timeout, 10_000));
     assert_eq!(probe_sink(&mut s), Err(AuxError::Timeout));
 }

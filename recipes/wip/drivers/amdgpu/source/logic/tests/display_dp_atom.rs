@@ -7,7 +7,7 @@ mod common;
 
 use amdgpu_logic::atom::{Interpreter, VbiosImage};
 use amdgpu_logic::display::atom_args::cmd;
-use amdgpu_logic::display::dp::atom_aux::AtomAux;
+use amdgpu_logic::display::dp::atom_aux::{aux_regs, status_names, AtomAux, MAX_FAILURES};
 use amdgpu_logic::display::dp::aux::{request, AuxChannel, AuxError, AuxMsg};
 use amdgpu_logic::display::dp::xfer::dpcd_readb;
 use common::asm::{op, Align, Asm, Image, Opd};
@@ -186,4 +186,63 @@ fn sink_type_from_dp_encoder_service() {
     // GET_SINK_TYPE passes the AUX channel in ucConfig (byte 2)
     assert_eq!(host.reg(u32::from(CHANNEL_REG)), 0x95);
     assert!(host.log.contains(&Access::Delay(7)));
+}
+
+#[test]
+fn aux_registers_follow_the_channel() {
+    // Blocks as the Mac Pro's VBIOS table addresses them.
+    let r = aux_regs(0x91).unwrap();
+    assert_eq!(
+        (r.pad, r.control, r.sw_control, r.sw_status),
+        (0x1950, 0x1894, 0x1895, 0x1898)
+    );
+    let control = |ch| aux_regs(ch).map(|r| r.control);
+    assert_eq!(control(0x93), Some(0x18C0));
+    assert_eq!(control(0x95), Some(0x18E8));
+    assert_eq!(aux_regs(0x95).unwrap().pad, 0x1960);
+    assert_eq!(aux_regs(0x96), None);
+}
+
+#[test]
+fn distinct_failures_keep_the_raw_registers() {
+    let img = image(Some(echo_table(2, 0)), None);
+    let vb = VbiosImage::parse(&img.bytes).unwrap();
+    let mut vm = Interpreter::new(vb);
+    let mut host = FakeHost::new()
+        .with_reg(0x1894, 0x0030_0101)
+        .with_reg(0x1895, 0x0004_0000)
+        .with_reg(0x1950, 0x0001_0000);
+    host.script
+        .insert(0x1898, [0x201, 0x201, 0x81].into_iter().collect());
+    let mut aux = AtomAux::new(&mut vm, &mut host, 0x91, 3);
+    let mut b = [0u8; 1];
+    for _ in 0..3 {
+        let m = native(request::NATIVE_READ, 0, 1);
+        assert_eq!(aux.transfer(&m, &[], &mut b), Err(AuxError::Flags));
+    }
+    let f = aux.failures();
+    assert_eq!(f.len(), 2);
+    assert_eq!((f[0].sw_status, f[0].count), (0x201, 2));
+    assert_eq!((f[1].sw_status, f[1].count), (0x81, 1));
+    assert_eq!(
+        (f[0].error, f[0].control, f[0].sw_control, f[0].pad),
+        (AuxError::Flags, 0x0030_0101, 0x0004_0000, 0x0001_0000)
+    );
+    assert_eq!(status_names(0x201), ["DONE", "HPD_DISCON"]);
+    assert_eq!(status_names(0x81), ["DONE", "RX_TIMEOUT"]);
+}
+
+#[test]
+fn failure_records_are_bounded() {
+    let img = image(Some(echo_table(2, 0)), None);
+    let vb = VbiosImage::parse(&img.bytes).unwrap();
+    let mut vm = Interpreter::new(vb);
+    let mut host = FakeHost::new();
+    host.script.insert(0x1898, (1..100).collect());
+    let mut aux = AtomAux::new(&mut vm, &mut host, 0x91, 3);
+    for _ in 0..50 {
+        let m = native(request::NATIVE_READ, 0, 1);
+        let _ = aux.transfer(&m, &[], &mut [0u8]);
+    }
+    assert_eq!(aux.failures().len(), MAX_FAILURES);
 }

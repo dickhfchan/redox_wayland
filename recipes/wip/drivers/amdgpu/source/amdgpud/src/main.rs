@@ -23,6 +23,7 @@ mod info;
 mod irq;
 mod jobs;
 mod m1;
+mod m1_ddc;
 mod m1b;
 mod m2;
 mod m3;
@@ -120,12 +121,13 @@ fn log_vbios(image: &VbiosImage<'_>, source: &str) -> info::Clocks {
     }
 }
 
-/// POST with ASIC_Init unless CONFIG_MEMSIZE says it has been done.
-fn post_if_needed(mmio: &mut Mmio, image: VbiosImage<'_>) {
+/// POST with ASIC_Init unless CONFIG_MEMSIZE says it has been done. Whether
+/// it ran.
+fn post_if_needed(mmio: &mut Mmio, image: VbiosImage<'_>) -> bool {
     let memsize = mmio.rreg(si::reg::CONFIG_MEMSIZE);
     if !si::needs_post(memsize) {
         log::info!("GPU already posted (CONFIG_MEMSIZE {memsize:#x})");
-        return;
+        return false;
     }
     log::info!("GPU not posted (CONFIG_MEMSIZE {memsize:#x}): running ASIC_Init");
     match Interpreter::new(image).asic_init(mmio) {
@@ -138,6 +140,7 @@ fn post_if_needed(mmio: &mut Mmio, image: VbiosImage<'_>) {
             "still not posted after ASIC_Init (CONFIG_MEMSIZE {memsize:#x})"
         ));
     }
+    true
 }
 
 fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
@@ -176,12 +179,14 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
     let image = VbiosImage::parse(&vbios.bytes).unwrap_or_else(|e| fail(&e.to_string()));
     let clocks = log_vbios(&image, &vbios.source);
 
-    post_if_needed(&mut mmio, image);
+    let posted_here = post_if_needed(&mut mmio, image);
     let memsize = mmio.rreg(si::reg::CONFIG_MEMSIZE);
     log::info!("VRAM: {} MiB", si::vram_bytes(memsize) >> 20);
 
     log::info!("amdgpud: M0 done, starting M1a (display probe)");
-    let found = m1::probe(&mut mmio, image);
+    // The display test images own the card, whoever posted it.
+    let display_test = m1::stop_after("M1a") || m1::stop_after("M1b");
+    let found = m1::probe(&mut mmio, image, posted_here || display_test);
     if m1::stop_after("M1a") {
         log::info!(
             "amdgpud: M0+M1a complete; stopping as {} asks",

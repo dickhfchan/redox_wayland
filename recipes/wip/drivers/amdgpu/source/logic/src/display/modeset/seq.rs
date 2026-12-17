@@ -7,18 +7,17 @@
 //! running, and the paired CRTC counts as idle for the line buffer split.
 use alloc::vec::Vec;
 
+use super::init::{set_display_clock, vga_render_off};
 use super::source::{encoder, transmitter, DigRevs, Source};
 use super::{DisplayHw, ModesetError};
 use crate::display::atom_args::{
-    self, adjust_pll, adjust_pll_result, blank_crtc, cmd, crtc_lock, disp_eng_pll, dtd_timing,
-    enable_crtc, encoder_action, encoder_mode, overscan_off, panel_bpc, pixel_clock, powergate,
-    scaler_off, select_crtc_source, tx_action, AdjustPll, AdjustedPll, DigSetup, PixelClockArgs,
-    PPLL0,
+    self, adjust_pll, adjust_pll_result, blank_crtc, cmd, crtc_lock, dtd_timing, enable_crtc,
+    encoder_action, encoder_mode, overscan_off, panel_bpc, pixel_clock, powergate, scaler_off,
+    select_crtc_source, tx_action, AdjustPll, AdjustedPll, DigSetup, PixelClockArgs, PPLL0,
 };
 use crate::display::bandwidth::{
     compute_watermarks, dram_channels, line_buffer_writes, watermark_writes, WatermarkParams,
 };
-use crate::display::crtc::vga_render_disable_write;
 use crate::display::dp::dpcd::{addr, LinkConfig, ReceiverCaps, SET_POWER_D3};
 use crate::display::dp::train::{link_train_with, Trained};
 use crate::display::dp::xfer::dpcd_writeb;
@@ -105,13 +104,17 @@ pub fn pick_dig(encoder_object_id: u16) -> Option<(u8, bool)> {
     Some((base + u8::from(link_b), link_b))
 }
 
-fn rev<H: DisplayHw>(hw: &mut H, index: usize, name: &'static str) -> Result<u8, ModesetError> {
+pub(super) fn rev<H: DisplayHw>(
+    hw: &mut H,
+    index: usize,
+    name: &'static str,
+) -> Result<u8, ModesetError> {
     hw.table_rev(index)
         .map(|(_, crev)| crev)
         .ok_or(ModesetError::MissingTable(name))
 }
 
-fn run<H: DisplayHw>(
+pub(super) fn run<H: DisplayHw>(
     hw: &mut H,
     index: usize,
     args: &[u8],
@@ -130,7 +133,10 @@ fn write_all<H: DisplayHw>(hw: &mut H, writes: &[RegWrite]) {
     }
 }
 
-fn args<T>(name: &'static str, r: Result<T, atom_args::ArgsError>) -> Result<T, ModesetError> {
+pub(super) fn args<T>(
+    name: &'static str,
+    r: Result<T, atom_args::ArgsError>,
+) -> Result<T, ModesetError> {
     r.map_err(|e| ModesetError::Args(name, e))
 }
 
@@ -281,15 +287,10 @@ pub fn modeset<H: DisplayHw>(hw: &mut H, c: &ModesetConfig) -> Result<ModesetRep
     let s = dig_setup(c, dig, link_b, pll_id);
 
     // dce_v6_0_hw_init: VGA renderer off, PHY init, display engine clock.
-    hw.step("VGA render off");
-    let vga = hw.rreg(regs::VGA_RENDER_CONTROL);
-    let w = vga_render_disable_write(vga);
-    hw.wreg(w.reg, w.value);
+    vga_render_off(hw);
     transmitter(hw, revs, &s, tx_action::INIT, 0, "transmitter INIT")?;
     if let Some(clk) = c.dispclk_10khz {
-        let crev = rev(hw, cmd::SET_PIXEL_CLOCK, "SetPixelClock")?;
-        let a = args("display engine PLL", disp_eng_pll(crev, clk))?;
-        run(hw, cmd::SET_PIXEL_CLOCK, &a, "display engine PLL")?;
+        set_display_clock(hw, clk)?;
     }
 
     // mode_fixup
