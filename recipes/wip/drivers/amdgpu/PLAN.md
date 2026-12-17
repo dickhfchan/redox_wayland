@@ -208,9 +208,15 @@ Still needing hardware (VFIO/bare metal) for M0:
 
 There are 67 tests, including seeded fuzzing. Not supported yet: spread spectrum, tiled surfaces, interlace, scaling and SelectCRTC_Source.
 
+**M1a (2026-12-17): DisplayPort AUX, host-tested; display probe ready for hardware.**
+- `display/dp/`: AUX requests through the VBIOS ProcessAuxChannelTransaction table (request at scratch byte 4, reply at byte 20), DPEncoderService GET_SINK_TYPE, DPCD access with DRM's retry rules, I2C over AUX for EDID (E-DDC segments), receiver caps / link status / link config, and the link-training state machine (`amdgpu_atombios_dp_link_train`) behind a `DpSource` trait. 36 tests against a fake sink with a link model and hand-assembled ATOM tables.
+- amdgpud `m1.rs` runs after M0 on every card: logs the VBIOS display paths, senses each DP connector's HPD (enabling the pin for the read if needed), and reads DPCD caps, sink count, OUI and EDID over AUX; picks a mode and link config. It does not modeset. One line ends it: `amdgpud: M1a RESULT: PASS|FAIL|NONE (...)`. `/etc/amdgpud/stop-after` = `M1a` stops amdgpud there.
+- Hardware: the monitor is on 06:00.0 (the boot VGA, all six DP outputs). `config/x86_64/amdgpu-display-test.toml` (stops after M1a) and `tools/vfio-gpu-display-test.sh --take-host-display` (needs the desktop stopped, run over SSH; gives 06:00.0/06:00.1 back to amdgpu after).
+
 Next:
-- wire it into amdgpud: I2C/DDC bit-bang, and the table execution order of `dce_v6_0_crtc_mode_set` and the encoder DPMS path;
-- DP link training;
+- M1b: the modeset on hardware: the table order of `dce_v6_0_crtc_mode_set` (PLL, SetCRTC_Timing, surface in VRAM, DIG encoder SETUP, transmitter ENABLE) and the encoder DPMS path, then `link_train` with an ATOM `DpSource`, on 06:00.0;
+- M1c: KMS in driver-graphics (connectors/CRTC/plane, dumb buffers in VRAM, page flips on vblank), so cosmic-comp can use amdgpud as its display;
+- I2C/DDC bit-bang for non-DP connectors (none on the Mac Pro);
 - check table revisions, PPLL limits, HPD GPIOs and watermark registers on the Mac Pro.
 - Linux: `dce_v6_0.c` (crtc/encoder/connector/plane, `dce_v6_0_crtc_do_set_base`),
   `atombios_crtc.c` (SetPixelClock, EnableCRTC, SetCRTC_Timing),

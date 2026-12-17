@@ -22,6 +22,7 @@ mod gem_meta;
 mod info;
 mod irq;
 mod jobs;
+mod m1;
 mod m2;
 mod m3;
 mod m4;
@@ -178,7 +179,17 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
     let memsize = mmio.rreg(si::reg::CONFIG_MEMSIZE);
     log::info!("VRAM: {} MiB", si::vram_bytes(memsize) >> 20);
 
-    log::info!("amdgpud: M0 done, starting M2 (memory controller)");
+    log::info!("amdgpud: M0 done, starting M1a (display probe)");
+    m1::probe(&mut mmio, image);
+    if m1::stop_after("M1a") {
+        log::info!(
+            "amdgpud: M0+M1a complete; stopping as {} asks",
+            m1::STOP_AFTER
+        );
+        process::exit(0);
+    }
+
+    log::info!("amdgpud: M1a done, starting M2 (memory controller)");
     let mut m2 = m2::run(&mut mmio, &mut pcid, asic.chip);
 
     log::info!("amdgpud: M2 done, starting M3 (interrupts)");
