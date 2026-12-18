@@ -1,0 +1,18 @@
+# Display-probe image for amdgpud on the Mac Pro's display FirePro (VFIO):
+#   make image CONFIG_NAME=amdgpu-display-test ...
+#   sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-display-test.sh --take-host-display
+# amdgpud stops after M1a (connector list, HPD, DPCD and EDID over DP AUX):
+# the host's display GPU never gets its memory controller reprogrammed.
+# amdgpud logs to the serial console.
+
+include = ["../minimal.toml"]
+
+[packages]
+# Local builds: base carries the pcid BAR-sizing fix VFIO needs
+relibc = "source"
+base = "source"
+amdgpu = "source"
+
+[[files]]
+path = "/etc/amdgpud/stop-after"
+data = "M1a\n"

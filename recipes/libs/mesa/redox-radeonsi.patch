@@ -1,0 +1,99 @@
+diff --git a/src/loader/loader.c b/src/loader/loader.c
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -691,6 +691,15 @@
+    if (!driver)
+       driver = loader_get_kernel_driver_name(fd);
+ 
++#ifdef __redox__
++   /* libdrm has no PCI ids on Redox, so the driver is found by the kernel
++    * driver's name: amdgpud serves GCN GPUs, which are radeonsi's. */
++   if (driver && strcmp(driver, "amdgpu") == 0) {
++      free(driver);
++      driver = strdup("radeonsi");
++   }
++#endif
++
+    return driver;
+ }
+ 
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -560,6 +560,12 @@
+       info->pci.valid = false;
+       return false;
+    }
++   if (devinfo->bustype != DRM_BUS_PCI) {
++      /* Redox describes display schemes as platform devices. */
++      drmFreeDevice(&devinfo);
++      info->pci.valid = false;
++      return false;
++   }
+    info->pci.domain = devinfo->businfo.pci->domain;
+    info->pci.bus = devinfo->businfo.pci->bus;
+    info->pci.dev = devinfo->businfo.pci->dev;
+diff --git a/include/drm-uapi/drm.h b/include/drm-uapi/drm.h
+--- a/include/drm-uapi/drm.h
++++ b/include/drm-uapi/drm.h
+@@ -44,7 +44,9 @@
+ #else /* One of the BSDs */
+ 
+ #include <stdint.h>
+-#if !defined(__redox__)
++#if defined(__redox__)
++#include <sys/ioctl.h>
++#else
+ #include <sys/ioccom.h>
+ #endif
+ #include <sys/types.h>
+diff --git a/src/gallium/drivers/radeonsi/si_pipe.h b/src/gallium/drivers/radeonsi/si_pipe.h
+--- a/src/gallium/drivers/radeonsi/si_pipe.h
++++ b/src/gallium/drivers/radeonsi/si_pipe.h
+@@ -12,6 +12,19 @@
+ #include "winsys/radeon_winsys.h"
+ #include "util/u_blitter.h"
+ #include "util/u_idalloc.h"
++
++#ifdef __redox__
++#include <stdio.h>
++/* relibc has no open_memstream: the debug dumps that use it are skipped.
++ * Under its own name, so a libc that gains it does not clash with this. */
++static inline FILE *si_redox_open_memstream(char **bufp, size_t *sizep)
++{
++   (void)bufp;
++   (void)sizep;
++   return NULL;
++}
++#define open_memstream si_redox_open_memstream
++#endif
+ #include "util/u_suballoc.h"
+ #include "util/u_threaded_context.h"
+ #include "util/u_vertex_state_cache.h"
+diff --git a/src/amd/llvm/ac_llvm_helper.cpp b/src/amd/llvm/ac_llvm_helper.cpp
+--- a/src/amd/llvm/ac_llvm_helper.cpp
++++ b/src/amd/llvm/ac_llvm_helper.cpp
+@@ -99,7 +99,11 @@
+    TargetMachine *TM = reinterpret_cast<TargetMachine *>(tm);
+    LLVMModuleRef module = LLVMModuleCreateWithNameInContext("mesa-shader", ctx);
+ 
++#if LLVM_VERSION_MAJOR >= 21
++   unwrap(module)->setTargetTriple(TM->getTargetTriple());
++#else
+    unwrap(module)->setTargetTriple(TM->getTargetTriple().getTriple());
++#endif
+    unwrap(module)->setDataLayout(TM->createDataLayout());
+    return module;
+ }
+diff --git a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+--- a/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
++++ b/src/gallium/winsys/amdgpu/drm/amdgpu_bo.c
+@@ -1629,7 +1629,7 @@
+    if (r)
+       return false;
+ 
+-#if defined(DMA_BUF_SET_NAME_B)
++#if defined(DMA_BUF_SET_NAME_B) && !defined(__redox__)
+    if (whandle->type == WINSYS_HANDLE_TYPE_FD &&
+        !bo->is_shared) {
+       char dmabufname[32];

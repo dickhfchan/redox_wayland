@@ -1,0 +1,17 @@
+# M5d hardware test: Mesa's radeonsi on amdgpud through GBM and EGL (amdgpu-info
+# starts it after amdgpu-drm-test; see ../amdgpu/PLAN.md); gl-share.c: native
+# fence fds and a dmabuf imported by another process (M5c2b3).
+[package]
+description = "radeonsi client test for amdgpud: GBM, EGL, a GLES2 clear and draw read back, fence fds, dmabufs"
+
+[build]
+template = "custom"
+dependencies = ["mesa", "libdrm"]
+script = """
+DYNAMIC_INIT
+mkdir -p "${COOKBOOK_STAGE}/usr/bin"
+# CC may be "sccache <compiler>": leave it unquoted
+${CC} -O2 -Wall -Wextra -o "${COOKBOOK_STAGE}/usr/bin/amdgpu-gl-test" \
+    "${COOKBOOK_SOURCE}/amdgpu-gl-test.c" "${COOKBOOK_SOURCE}/gl-share.c" \
+    ${CPPFLAGS} ${LDFLAGS} -lEGL -lGLESv2 -lgbm -ldl
+"""

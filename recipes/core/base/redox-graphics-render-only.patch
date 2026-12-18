@@ -1,0 +1,50 @@
+--- a/drivers/graphics/driver-graphics/src/lib.rs
++++ b/drivers/graphics/driver-graphics/src/lib.rs
+@@ -102,6 +102,13 @@
+         (1, 4, 0)
+     }
+ 
++    /// A render-only device (no display yet): the scheme does not register
++    /// with inputd as a display, so VTs and the console stay on a real
++    /// display, and graphical debug output is left alone.
++    fn render_only(&self) -> bool {
++        false
++    }
++
+     fn init(&mut self, objects: &mut KmsObjects<Self>);
+ 
+     fn get_unique(&self) -> String;
+@@ -201,7 +208,7 @@
+ 
+ pub struct GraphicsScheme<T: GraphicsAdapter> {
+     inner: GraphicsSchemeImpl<T>,
+-    _inputd_handle: DisplayHandle,
++    _inputd_handle: Option<DisplayHandle>,
+     handler: Blocking<Box<Socket>>,
+ }
+ 
+@@ -210,10 +217,11 @@
+         assert!(scheme_name.starts_with("display"));
+         let socket = Socket::nonblock().expect("failed to create graphics scheme");
+ 
+-        let disable_graphical_debug = Some(
++        let render_only = adapter.render_only();
++        let disable_graphical_debug = (!render_only).then(|| {
+             File::open("/scheme/debug/disable-graphical-debug")
+-                .expect("vesad: Failed to open /scheme/debug/disable-graphical-debug"),
+-        );
++                .expect("vesad: Failed to open /scheme/debug/disable-graphical-debug")
++        });
+ 
+         let mut objects = KmsObjects::new();
+         adapter.init(&mut objects);
+@@ -246,7 +254,8 @@
+             )
+             .unwrap();
+ 
+-        let display_handle = DisplayHandle::new(&scheme_name, control_cap, early).unwrap();
++        let display_handle = (!render_only)
++            .then(|| DisplayHandle::new(&scheme_name, control_cap, early).unwrap());
+ 
+         Self {
+             inner,

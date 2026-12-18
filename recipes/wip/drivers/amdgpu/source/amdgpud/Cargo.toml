@@ -1,0 +1,39 @@
+[package]
+name = "amdgpud"
+description = "AMD GCN (Southern Islands) GPU driver for Redox: M0 attach, VBIOS, POST; M2 memory controller"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Hardware access only; all parsing and the ATOM interpreter live in
+# amdgpu-logic, which is host-tested.
+[dependencies]
+amdgpu-logic = { path = "../logic" }
+libc = "0.2"
+log = "0.4"
+redox_syscall = { version = "0.9.5", features = ["std"] }
+# The event queue the IRQ thread waits on (base pins 0.5)
+redox_event = "=0.5.0"
+
+# Redox driver crates, pinned to the base revision this build uses
+# (recipes/core/base/recipe.toml)
+common = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "17a24c0a153427e6daca8bc7bec4a4f3b1d16e6f" }
+daemon = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "17a24c0a153427e6daca8bc7bec4a4f3b1d16e6f" }
+pcid = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "17a24c0a153427e6daca8bc7bec4a4f3b1d16e6f" }
+driver-graphics = { git = "https://gitlab.redox-os.org/redox-os/base.git", rev = "17a24c0a153427e6daca8bc7bec4a4f3b1d16e6f" }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+# driver-graphics' `driver_ioctl` hook (and the local redox-ioctl it uses)
+# come from this tree's base patches (redox-virgl.patch), not upstream: build
+# the base crates from the patched base source the cookbook prepared.
+[patch."https://gitlab.redox-os.org/redox-os/base.git"]
+common = { path = "../../../../../core/base/source/drivers/common" }
+daemon = { path = "../../../../../core/base/source/daemon" }
+pcid = { path = "../../../../../core/base/source/drivers/pcid" }
+driver-graphics = { path = "../../../../../core/base/source/drivers/graphics/driver-graphics" }
+
+[patch."https://gitlab.redox-os.org/redox-os/relibc.git"]
+redox-ioctl = { path = "../../../../../core/base/source/redox-ioctl" }

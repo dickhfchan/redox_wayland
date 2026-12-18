@@ -1,18 +1,165 @@
-# Compiled, not tested
+# libelf only (Mesa radeonsi's ac_rtld); the tools are not built
 [source]
 tar = "https://sourceware.org/elfutils/ftp/0.190/elfutils-0.190.tar.bz2"
 
 [build]
-template = "configure"
+template = "custom"
+# configure checks for argp, fts and obstack (the tools use them) even when
+# only libelf is built; libelf itself links only zlib
 dependencies = [
     "zlib",
     "argp-standalone",
     "musl-fts",
     "musl-obstack",
-    # "gettext",
 ]
-configureflags = [
-    "--disable-libdebuginfod",
-    "--disable-debuginfod",
-    "--disable-demangler",
-]
+script = """
+DYNAMIC_INIT
+# Redox has no libintl: messages stay untranslated (build-time shims only).
+mkdir -p "${COOKBOOK_BUILD}/intl-shim"
+cat > "${COOKBOOK_BUILD}/intl-shim/libintl.h" <<'EOS'
+#ifndef ELFUTILS_INTL_SHIM_H
+#define ELFUTILS_INTL_SHIM_H
+#define gettext(s) (s)
+#define dgettext(d, s) (s)
+#define dcgettext(d, s, c) (s)
+#define ngettext(s, p, n) ((n) == 1 ? (s) : (p))
+#define dngettext(d, s, p, n) ((n) == 1 ? (s) : (p))
+#define textdomain(d) (d)
+#define bindtextdomain(d, dir) (dir)
+#endif
+EOS
+# Nor byteswap.h (glibc's): the compiler builtins.
+cat > "${COOKBOOK_BUILD}/intl-shim/byteswap.h" <<'EOS'
+#ifndef ELFUTILS_BYTESWAP_SHIM_H
+#define ELFUTILS_BYTESWAP_SHIM_H
+#define bswap_16(x) __builtin_bswap16(x)
+#define bswap_32(x) __builtin_bswap32(x)
+#define bswap_64(x) __builtin_bswap64(x)
+#endif
+EOS
+# Nor ar.h, nor search.h's tree functions (libelf's raw-chunk cache): an
+# unbalanced binary tree, static inline so every user shares its layout.
+cat > "${COOKBOOK_BUILD}/intl-shim/ar.h" <<'EOS'
+#ifndef ELFUTILS_AR_SHIM_H
+#define ELFUTILS_AR_SHIM_H
+#define ARMAG "!<arch>\\n"
+#define SARMAG 8
+#define ARFMAG "`\\n"
+struct ar_hdr {
+    char ar_name[16];
+    char ar_date[12];
+    char ar_uid[6], ar_gid[6];
+    char ar_mode[8];
+    char ar_size[10];
+    char ar_fmag[2];
+};
+#endif
+EOS
+cat > "${COOKBOOK_BUILD}/intl-shim/search.h" <<'EOS'
+#ifndef ELFUTILS_SEARCH_SHIM_H
+#define ELFUTILS_SEARCH_SHIM_H
+#include <stdlib.h>
+typedef enum { preorder, postorder, endorder, leaf } VISIT;
+typedef int (*__shim_compar)(const void *, const void *);
+struct __shim_tnode { const void *key; struct __shim_tnode *left, *right; };
+static inline void *tfind(const void *key, void *const *rootp, __shim_compar compar)
+{
+    struct __shim_tnode *n;
+    if (!rootp)
+        return NULL;
+    n = *(struct __shim_tnode *const *)rootp;
+    while (n) {
+        int c = compar(key, n->key);
+        if (c == 0)
+            return n;
+        n = c < 0 ? n->left : n->right;
+    }
+    return NULL;
+}
+static inline void *tsearch(const void *key, void **rootp, __shim_compar compar)
+{
+    struct __shim_tnode **link, *n;
+    if (!rootp)
+        return NULL;
+    link = (struct __shim_tnode **)rootp;
+    while (*link) {
+        int c = compar(key, (*link)->key);
+        if (c == 0)
+            return *link;
+        link = c < 0 ? &(*link)->left : &(*link)->right;
+    }
+    n = malloc(sizeof(*n));
+    if (!n)
+        return NULL;
+    n->key = key;
+    n->left = n->right = NULL;
+    *link = n;
+    return n;
+}
+static inline void *tdelete(const void *key, void **rootp, __shim_compar compar)
+{
+    struct __shim_tnode **link, *parent = NULL, *n, **succ;
+    if (!rootp || !*rootp)
+        return NULL;
+    link = (struct __shim_tnode **)rootp;
+    while (*link) {
+        int c = compar(key, (*link)->key);
+        if (c == 0)
+            break;
+        parent = *link;
+        link = c < 0 ? &(*link)->left : &(*link)->right;
+    }
+    if (!*link)
+        return NULL;
+    n = *link;
+    if (!n->left) {
+        *link = n->right;
+    } else if (!n->right) {
+        *link = n->left;
+    } else {
+        succ = &n->right;
+        while ((*succ)->left)
+            succ = &(*succ)->left;
+        n->key = (*succ)->key;
+        n = *succ;
+        *succ = n->right;
+    }
+    free(n);
+    /* POSIX: the parent, or some non-NULL pointer when the root went. */
+    return parent ? (void *)parent : (void *)rootp;
+}
+static inline void __shim_tdestroy(struct __shim_tnode *n, void (*free_node)(void *))
+{
+    if (!n)
+        return;
+    __shim_tdestroy(n->left, free_node);
+    __shim_tdestroy(n->right, free_node);
+    if (free_node)
+        free_node((void *)n->key);
+    free(n);
+}
+static inline void tdestroy(void *root, void (*free_node)(void *))
+{
+    __shim_tdestroy((struct __shim_tnode *)root, free_node);
+}
+#endif
+EOS
+export CPPFLAGS="${CPPFLAGS} -I${COOKBOOK_BUILD}/intl-shim"
+"${COOKBOOK_CONFIGURE}" "${COOKBOOK_CONFIGURE_FLAGS[@]}" \
+    --disable-libdebuginfod \
+    --disable-debuginfod \
+    --disable-demangler \
+    --disable-nls
+for dir in lib libelf; do
+    "${COOKBOOK_MAKE}" -C "${dir}" -j "${COOKBOOK_MAKE_JOBS}"
+done
+"${COOKBOOK_MAKE}" -C libelf install DESTDIR="${COOKBOOK_STAGE}"
+# relibc's elf.h lacks types and macros libelf's users need (Elf64_Versym,
+# ELFMAG1...): ship the elf.h libelf was built with, under its own name.
+mkdir -p "${COOKBOOK_STAGE}/usr/include/elfutils"
+cp "${COOKBOOK_SOURCE}/libelf/elf.h" "${COOKBOOK_STAGE}/usr/include/elfutils/elf.h"
+sed -i 's|^#include <elf.h>$|#include <elfutils/elf.h>|' "${COOKBOOK_STAGE}/usr/include/libelf.h"
+grep -q '^#include <elfutils/elf.h>$' "${COOKBOOK_STAGE}/usr/include/libelf.h"
+mkdir -p "${COOKBOOK_STAGE}/usr/lib/pkgconfig"
+cp config/libelf.pc "${COOKBOOK_STAGE}/usr/lib/pkgconfig/"
+"""

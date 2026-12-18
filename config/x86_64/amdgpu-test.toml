@@ -1,0 +1,42 @@
+# Headless test image for amdgpud on a passed-through AMD GPU (VFIO):
+#   make image CONFIG_NAME=amdgpu-test ...
+#   sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-test.sh
+# Its own image (build/x86_64/amdgpu-test), so GPU tests never touch the
+# desktop image. amdgpud logs to the serial console.
+
+include = ["../minimal.toml"]
+
+[general]
+# Mesa (68 MB) and libLLVM (118 MB) for the M5d radeonsi test
+filesystem_size = 1024
+
+[packages]
+# Local builds: base carries the pcid BAR-sizing fix VFIO needs
+relibc = "source"
+base = "source"
+amdgpu = "source"
+# M5c1: amdgpu-info runs amdgpu-drm-test (libdrm_amdgpu) at its end
+libdrm = "source"
+amdgpu-drm-test = "source"
+# M5d: and then amdgpu-gl-test (Mesa's radeonsi, LLVM's AMDGPU backend)
+llvm21 = "source"
+elfutils = "source"
+mesa = "source"
+amdgpu-gl-test = "source"
+
+# M5a: once amdgpud serves /scheme/display.amdgpu, query it as a client.
+# amdgpu-info writes "[amdgpu-info] ..." lines to the serial console and
+# ends with "[amdgpu-info] RESULT: PASS|FAIL" (vfio-gpu-test.sh stops there).
+[[files]]
+path = "/usr/lib/init.d/90_amdgpu-info.service"
+data = """
+[unit]
+description = "amdgpu render node test (amdgpu-info)"
+requires_weak = [
+    "00_pcid-spawner.service",
+]
+
+[service]
+cmd = "/usr/bin/amdgpu-info"
+type = "oneshot_async"
+"""

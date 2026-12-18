@@ -1,0 +1,18 @@
+# Modeset image for amdgpud on the Mac Pro's display FirePro (VFIO):
+#   make image CONFIG_NAME=amdgpu-display-m1b ...
+#   sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-display-test.sh --take-host-display --stage M1b
+# amdgpud stops after M1b: the M1a probe, then a test pattern in VRAM and a
+# modeset of the first DP monitor M1a read (no M2: the memory controller
+# stays as the VBIOS POST left it). amdgpud logs to the serial console.
+
+include = ["../minimal.toml"]
+
+[packages]
+# Local builds: base carries the pcid BAR-sizing fix VFIO needs
+relibc = "source"
+base = "source"
+amdgpu = "source"
+
+[[files]]
+path = "/etc/amdgpud/stop-after"
+data = "M1b\n"

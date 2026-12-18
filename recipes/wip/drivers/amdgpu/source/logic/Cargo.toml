@@ -1,0 +1,18 @@
+[package]
+name = "amdgpu-logic"
+description = "Host-testable pure logic for the Redox amdgpu driver (VBIOS/ACPI parsing, PCI IDs)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# No dependencies on purpose: this crate is no_std, parses untrusted device and
+# firmware data with bounds-checked reads only, and is unit-tested on the host.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+indexing_slicing = "warn"

@@ -13,6 +13,11 @@ patches = [
     "redox-epoll-level.patch",
     # virtio-gpu DRM ioctls (virgl) and GEM_CLOSE: redox-ioctl definitions + ioctl routing
     "redox-virtgpu-ioctl.patch",
+    # amdgpu DRM driver ioctls on a display.amdgpu fd: the struct and what it points at
+    # (INFO answer, CS chunks, GEM_OP create info) flattened into one scheme call; the
+    # syncobj ioctls of any DRM node (handle arrays inline, fds as dups and fd calls), and
+    # FENCE_TO_HANDLE's fd kinds
+    "redox-amdgpu-ioctl.patch",
     # poll/ppoll: wait again after a wake-up left over from an earlier call
     # (instead of returning 0 early, which libwayland asserts never happens)
     "redox-poll-spurious.patch",

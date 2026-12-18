@@ -19,7 +19,8 @@ ARCH="$(echo "${TARGET}" | cut -d - -f1)"
 generate_cookbook_cmake_file "$COOKBOOK_HOST_TARGET" "" "$COOKBOOK_TOOLCHAIN" native.cmake
 
 case "${ARCH}" in
-    x86 | x86_64) LLVM_TARGETS_TO_BUILD="X86";;
+    # AMDGPU: Mesa's radeonsi compiles its shaders with it (amdgpud)
+    x86 | x86_64) LLVM_TARGETS_TO_BUILD="X86;AMDGPU";;
     aarch64) LLVM_TARGETS_TO_BUILD="AArch64";;
     riscv64gc) LLVM_TARGETS_TO_BUILD="RISCV";;
 esac

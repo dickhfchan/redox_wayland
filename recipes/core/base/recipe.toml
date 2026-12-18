@@ -22,6 +22,26 @@ patches = [
     # starts), ignore replies to other transactions, and write the DHCP name
     # server to /etc/net/dns, which relibc's resolver reads
     "redox-dhcpd.patch",
+    # driver-graphics: render-only adapters (amdgpud before it drives a
+    # display) do not register with inputd, so VTs and the console stay put
+    "redox-graphics-render-only.patch",
+    # driver-graphics: mmap stays inside the buffer; an unknown offset is
+    # EINVAL instead of a panic
+    "redox-graphics-mmap-bounds.patch",
+    # driver-graphics: mapped buffers live until munmap, a GEM_CLOSE hook for drivers,
+    # no panics on calls without metadata, plain dups, unknown planes, big dumb maps
+    "redox-graphics-hardening.patch",
+    # driver-graphics: drivers may answer calls later (a call returning EWOULDBLOCK is parked
+    # and run again on poll_pending); scheme-utils' ReadinessBased says how many it read
+    "redox-graphics-deferred.patch",
+    # driver-graphics: DRM syncobjs (binary) and their sharing, for drivers that opt in
+    # (syncobjs()): CREATE/DESTROY/WAIT/RESET/SIGNAL, HANDLE_TO_FD/FD_TO_HANDLE as syncobj
+    # fds and sync_files (poll-ready on the fence), dmabuf poll on the BO's last fence;
+    # DRM_CAP_SYNCOBJ only for those drivers. Others are unchanged.
+    "redox-graphics-syncobj.patch",
+    # console-draw (fbcond, fbbootlogd): a hotplug event with no monitor left
+    # keeps the console instead of panicking (amdgpud reports unplugs)
+    "redox-console-hotplug.patch",
 ]
 
 [build]

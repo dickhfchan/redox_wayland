@@ -1,0 +1,547 @@
+diff --git a/src/header/sys_ioctl/redox/drm.rs b/src/header/sys_ioctl/redox/drm.rs
+--- a/src/header/sys_ioctl/redox/drm.rs
++++ b/src/header/sys_ioctl/redox/drm.rs
+@@ -7,10 +7,10 @@
+ use crate::{
+     error::{Errno, Result},
+     header::{errno::EINVAL, fcntl::sys::FD_CLOEXEC},
+-    platform::types::c_int,
++    platform::{Pal, types::c_int},
+ };
+ 
+-use super::IoctlBuffer;
++use super::{IoctlBuffer, amdgpu, syncobj};
+ 
+ const DRM_FORMAT_ARGB8888: u32 = 0x34325241; // 'AR24' fourcc code, for ARGB8888
+ 
+@@ -141,11 +141,39 @@
+     }
+ }
+ 
++/// DRM_IOCTL_GET_CLIENT, answered here as Linux's `drm_getclient` does for
++/// index 0 (the caller): Redox has no DRM master, so every client is
++/// authenticated. libdrm_amdgpu asks it of nodes it cannot tell are render
++/// nodes. `struct drm_client`: idx, auth (int), pid, uid, magic, iocs (long).
++unsafe fn get_client(buf: IoctlBuffer) -> Result<c_int> {
++    let IoctlBuffer::ReadWrite(ptr, 40) = buf else {
++        return Err(Errno(EINVAL));
++    };
++    let p = ptr.cast::<u8>();
++    // SAFETY: the request names 40 read/write bytes at `ptr`.
++    let fields = unsafe { slice::from_raw_parts_mut(p, 40) };
++    if fields[0..4] != [0; 4] {
++        return Err(Errno(EINVAL));
++    }
++    let pid = crate::platform::Sys::getpid() as u64;
++    fields[4..8].copy_from_slice(&1i32.to_ne_bytes());
++    fields[8..16].copy_from_slice(&pid.to_ne_bytes());
++    fields[16..24].copy_from_slice(&65534u64.to_ne_bytes()); // overflowuid
++    fields[24..40].fill(0);
++    Ok(0)
++}
++
+ pub(super) unsafe fn ioctl(fd: c_int, func: u8, buf: IoctlBuffer) -> Result<c_int> {
++    // amdgpu driver ioctls (DRM_COMMAND_BASE + DRM_AMDGPU_GEM_CREATE..=SCHED)
++    // of an amdgpu node; the fpath is asked only in that range.
++    if (0x40..=0x55).contains(&func) && amdgpu::is_amdgpu(fd) {
++        return unsafe { amdgpu::ioctl(fd, func, buf) };
++    }
+     let dev = Dev::new(fd)?;
+     match func {
+         0x00 => unsafe { dev.read_write_ioctl::<drm_version>(buf, VERSION) },
+         0x01 => unsafe { dev.read_write_ioctl::<drm_unique>(buf, GET_UNIQUE) },
++        0x05 => unsafe { get_client(buf) },
+         0x07 => unsafe { dev.read_write_ioctl::<drm_set_version>(buf, SET_VERSION) },
+         0x0C => unsafe { dev.read_write_ioctl::<drm_get_cap>(buf, GET_CAP) },
+         0x0D => unsafe { dev.write_ioctl::<drm_set_client_cap>(buf, SET_CLIENT_CAP) },
+@@ -224,6 +252,11 @@
+             dev.read_write_ioctl::<drm_mode_obj_get_properties>(buf, MODE_OBJ_GET_PROPERTIES)
+         },
+         0xBB => unsafe { dev.write_ioctl::<drm_mode_cursor2>(buf, MODE_CURSOR2) },
++        // Syncobjs: CREATE and DESTROY are their structs, WAIT, RESET and
++        // SIGNAL carry their handles (the generic marshalled call).
++        0xBF | 0xC0 | 0xC3 | 0xC4 | 0xC5 => unsafe { amdgpu::ioctl(fd, func, buf) },
++        0xC1 => unsafe { syncobj::handle_to_fd(fd, buf) },
++        0xC2 => unsafe { syncobj::fd_to_handle(fd, buf) },
+         0xCE => unsafe { dev.read_write_ioctl::<drm_mode_fb_cmd2>(buf, MODE_GET_FB2) },
+         0xD0 => unsafe { dev.read_write_ioctl::<drm_mode_closefb>(buf, MODE_CLOSE_FB) },
+         0xD1 => unsafe { dev.write_ioctl::<drm_set_client_name>(buf, SET_CLIENT_NAME) },
+diff --git a/src/header/sys_ioctl/redox/mod.rs b/src/header/sys_ioctl/redox/mod.rs
+--- a/src/header/sys_ioctl/redox/mod.rs
++++ b/src/header/sys_ioctl/redox/mod.rs
+@@ -25,7 +25,10 @@
+ const REQ_READ: u64 = 0;
+ const REQ_WRITE: u64 = 1;
+ 
++mod amdgpu;
++mod amdgpu_marshal;
+ mod drm;
++mod syncobj;
+ 
+ // TODO: some of the structs passed as T have padding bytes, so casting to a byte slice is UB
+ 
+diff --git a/src/header/sys_ioctl/redox/amdgpu.rs b/src/header/sys_ioctl/redox/amdgpu.rs
+new file mode 100644
+--- /dev/null
++++ b/src/header/sys_ioctl/redox/amdgpu.rs
+@@ -0,0 +1,147 @@
++//! amdgpu driver ioctls (DRM_COMMAND_BASE + DRM_AMDGPU_*) on a
++//! `display.amdgpu` fd: the struct and what it points at go to the
++//! scheme as one buffer (see `amdgpu_marshal`), and come back. The
++//! syncobj ioctls of any DRM node use the same marshalled call.
++//! FENCE_TO_HANDLE's fd kinds are made here: the driver makes a syncobj
++//! of the job's fence, which becomes the fd, then goes.
++use alloc::vec::Vec;
++use core::slice;
++
++use super::{IoctlBuffer, amdgpu_marshal as m, syncobj};
++use crate::{
++    error::{Errno, Result},
++    header::errno::{EFAULT, EINVAL, ENOMEM},
++    platform::types::c_int,
++};
++
++/// The scheme amdgpud serves.
++const SCHEME: &[u8] = b"display.amdgpu";
++
++/// Whether `fd` is an amdgpu DRM node (its nr space overlaps other
++/// drivers', virtio-gpu's included).
++pub(super) fn is_amdgpu(fd: c_int) -> bool {
++    let mut buf = [0u8; 256];
++    let Ok(n) = syscall::fpath(fd as usize, &mut buf) else {
++        return false;
++    };
++    buf[..n.min(buf.len())].windows(SCHEME.len()).any(|w| w == SCHEME)
++}
++
++/// The calling process's memory. A bad pointer faults here, as it does
++/// in the other ioctl paths of relibc, rather than returning EFAULT.
++struct Mem;
++
++impl m::UserMem for Mem {
++    fn read(&self, addr: u64, len: usize) -> core::result::Result<Vec<u8>, m::MarshalError> {
++        if len == 0 {
++            return Ok(Vec::new());
++        }
++        if addr == 0 {
++            return Err(m::MarshalError::Fault);
++        }
++        // SAFETY: the caller's ioctl struct points at `len` readable bytes.
++        Ok(unsafe { slice::from_raw_parts(addr as usize as *const u8, len) }.to_vec())
++    }
++
++    fn write(&mut self, addr: u64, data: &[u8]) -> core::result::Result<(), m::MarshalError> {
++        if data.is_empty() {
++            return Ok(());
++        }
++        if addr == 0 {
++            return Err(m::MarshalError::Fault);
++        }
++        // SAFETY: the caller's ioctl struct points at `data.len()` writable bytes.
++        unsafe { slice::from_raw_parts_mut(addr as usize as *mut u8, data.len()) }
++            .copy_from_slice(data);
++        Ok(())
++    }
++}
++
++fn errno(e: m::MarshalError) -> Errno {
++    Errno(match e {
++        m::MarshalError::Fault => EFAULT,
++        m::MarshalError::TooBig => ENOMEM,
++        m::MarshalError::Invalid => EINVAL,
++    })
++}
++
++/// DRM_IOCTL_AMDGPU_FENCE_TO_HANDLE's number.
++const FENCE_TO_HANDLE: u8 = 0x54;
++/// AMDGPU_FENCE_TO_HANDLE_GET_SYNC_FILE_FD; GET_SYNCOBJ_FD is 1.
++const GET_SYNC_FILE_FD: u32 = 2;
++/// DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE.
++const EXPORT_SYNC_FILE: u32 = 1 << 0;
++
++/// FENCE_TO_HANDLE: GET_SYNCOBJ goes to the driver as it is; for
++/// GET_SYNCOBJ_FD and GET_SYNC_FILE_FD the driver makes a syncobj
++/// (GET_SYNCOBJ), which becomes the fd and is then destroyed, as Linux's
++/// `amdgpu_cs_fence_to_handle_ioctl` does inside the kernel.
++unsafe fn fence_to_handle(fd: c_int, buf: IoctlBuffer) -> Result<c_int> {
++    let IoctlBuffer::ReadWrite(ptr, 32) = buf else {
++        return Err(Errno(EINVAL));
++    };
++    if ptr.is_null() {
++        return Err(Errno(EFAULT));
++    }
++    // SAFETY: the request names 32 read/write bytes at `ptr`.
++    let a = unsafe { &mut *ptr.cast::<[u8; 32]>() };
++    let what = u32::from_ne_bytes([a[24], a[25], a[26], a[27]]);
++    if what == 0 || what > GET_SYNC_FILE_FD {
++        return unsafe { call(fd, FENCE_TO_HANDLE, IoctlBuffer::ReadWrite(ptr, 32)) };
++    }
++    let mut req = *a;
++    req[24..28].fill(0);
++    let mut wire = req.to_vec();
++    redox_rt::sys::sys_call_rw(
++        fd as usize,
++        &mut wire,
++        syscall::CallFlags::empty(),
++        &[u64::from(FENCE_TO_HANDLE)],
++    )?;
++    let handle = u32::from_ne_bytes([wire[0], wire[1], wire[2], wire[3]]);
++    let flags = if what == GET_SYNC_FILE_FD { EXPORT_SYNC_FILE } else { 0 };
++    let made = syncobj::export(fd, handle, flags);
++    let _ = syncobj::destroy(fd, handle);
++    let new_fd = made?;
++    a.fill(0);
++    a[0..4].copy_from_slice(&new_fd.to_ne_bytes());
++    Ok(0)
++}
++
++pub(super) unsafe fn ioctl(fd: c_int, func: u8, buf: IoctlBuffer) -> Result<c_int> {
++    if func == FENCE_TO_HANDLE {
++        return unsafe { fence_to_handle(fd, buf) };
++    }
++    unsafe { call(fd, func, buf) }
++}
++
++/// The ioctl's struct and what it points at, in one scheme call.
++unsafe fn call(fd: c_int, func: u8, buf: IoctlBuffer) -> Result<c_int> {
++    let (ptr, size, copy_back) = match buf {
++        IoctlBuffer::ReadWrite(p, s) => (p.cast::<u8>(), s, true),
++        IoctlBuffer::Write(p, s) => (p.cast::<u8>().cast_mut(), s, false),
++        IoctlBuffer::Read(p, s) => (p.cast::<u8>(), s, true),
++        IoctlBuffer::None => (core::ptr::null_mut(), 0, false),
++    };
++    let mut arg = if size == 0 {
++        Vec::new()
++    } else if ptr.is_null() {
++        return Err(Errno(EFAULT));
++    } else {
++        // SAFETY: the ioctl request names `size` bytes at `ptr`.
++        unsafe { slice::from_raw_parts(ptr, size) }.to_vec()
++    };
++    let mut wire = m::to_wire(func, &arg, &Mem).map_err(errno)?;
++    let res = redox_rt::sys::sys_call_rw(
++        fd as usize,
++        &mut wire,
++        syscall::CallFlags::empty(),
++        &[u64::from(func)],
++    )?;
++    m::from_wire(func, &mut arg, &wire, &mut Mem).map_err(errno)?;
++    if copy_back && size != 0 {
++        // SAFETY: as above, and the request lets the kernel write them.
++        unsafe { slice::from_raw_parts_mut(ptr, size) }.copy_from_slice(&arg);
++    }
++    Ok(res as c_int)
++}
+diff --git a/src/header/sys_ioctl/redox/amdgpu_marshal.rs b/src/header/sys_ioctl/redox/amdgpu_marshal.rs
+new file mode 100644
+--- /dev/null
++++ b/src/header/sys_ioctl/redox/amdgpu_marshal.rs
+@@ -0,0 +1,202 @@
++//! amdgpu ioctl marshalling for relibc (M5c1). A Redox scheme call
++//! carries one byte buffer, so what an ioctl struct points at travels
++//! inline: INFO's answer area after the struct; CS's chunks after
++//! `drm_amdgpu_cs_in`, each as `chunk_id`, `length_dw` and its data (the
++//! BO_HANDLES data being `drm_amdgpu_bo_list_in` and its entries);
++//! GEM_OP's GET_GEM_CREATE_INFO answer after the struct. Every other
++//! amdgpu ioctl is its struct alone. The generic syncobj ioctls that
++//! point at handle arrays (WAIT, RESET, SIGNAL; M5c2b2) carry them after
++//! their struct, on any DRM node: their numbers are not amdgpu's.
++//!
++//! This file is both `amdgpu_logic::marshal`, tested on the host, and
++//! relibc's `sys_ioctl/redox/amdgpu_marshal.rs` (redox-amdgpu-ioctl.patch
++//! adds it verbatim; a test compares the two), so it uses only `alloc`.
++use alloc::vec::Vec;
++
++/// DRM_IOCTL_AMDGPU_CS's number.
++pub const CS: u8 = 0x44;
++/// DRM_IOCTL_AMDGPU_INFO's number.
++pub const INFO: u8 = 0x45;
++/// DRM_IOCTL_AMDGPU_GEM_OP's number.
++pub const GEM_OP: u8 = 0x50;
++/// DRM_IOCTL_SYNCOBJ_WAIT's number.
++pub const SYNCOBJ_WAIT: u8 = 0xC3;
++/// DRM_IOCTL_SYNCOBJ_RESET's number.
++pub const SYNCOBJ_RESET: u8 = 0xC4;
++/// DRM_IOCTL_SYNCOBJ_SIGNAL's number.
++pub const SYNCOBJ_SIGNAL: u8 = 0xC5;
++/// The most bytes one call carries (Linux has no such limit; Mesa's
++/// largest CS is far below it).
++pub const MAX_WIRE_BYTES: usize = 16 << 20;
++
++const CS_IN_BYTES: usize = 24;
++const INFO_BYTES: usize = 32;
++const GEM_OP_BYTES: usize = 16;
++const CREATE_INFO_BYTES: usize = 32;
++const CHUNK_BYTES: usize = 16;
++const BO_LIST_IN_BYTES: usize = 24;
++const CHUNK_ID_BO_HANDLES: u32 = 0x06;
++const GEM_OP_GET_GEM_CREATE_INFO: u32 = 0;
++/// `sizeof(struct drm_syncobj_wait)`.
++const SYNCOBJ_WAIT_BYTES: usize = 40;
++/// `sizeof(struct drm_syncobj_array)`.
++const SYNCOBJ_ARRAY_BYTES: usize = 16;
++
++/// Why a call cannot be marshalled.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum MarshalError {
++    /// A pointer that does not reach readable or writable memory (EFAULT).
++    Fault,
++    /// More than [`MAX_WIRE_BYTES`] (ENOMEM).
++    TooBig,
++    /// A struct of the wrong size or shape (EINVAL).
++    Invalid,
++}
++
++/// The caller's memory, where the struct's pointers point.
++pub trait UserMem {
++    /// `len` bytes at `addr`.
++    fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, MarshalError>;
++    /// Store `data` at `addr`.
++    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MarshalError>;
++}
++
++fn u32_at(b: &[u8], off: usize) -> Result<u32, MarshalError> {
++    let mut w = [0u8; 4];
++    w.copy_from_slice(b.get(off..off + 4).ok_or(MarshalError::Invalid)?);
++    Ok(u32::from_le_bytes(w))
++}
++
++fn u64_at(b: &[u8], off: usize) -> Result<u64, MarshalError> {
++    Ok(u64::from(u32_at(b, off)?) | (u64::from(u32_at(b, off + 4)?) << 32))
++}
++
++fn exact(arg: &[u8], len: usize) -> Result<(), MarshalError> {
++    if arg.len() == len {
++        Ok(())
++    } else {
++        Err(MarshalError::Invalid)
++    }
++}
++
++fn grow(wire: &mut Vec<u8>, more: usize) -> Result<(), MarshalError> {
++    if wire.len().saturating_add(more) > MAX_WIRE_BYTES {
++        return Err(MarshalError::TooBig);
++    }
++    wire.reserve(more);
++    Ok(())
++}
++
++/// The bytes to send for ioctl `nr` (0x40-based) with struct `arg`.
++pub fn to_wire(nr: u8, arg: &[u8], mem: &impl UserMem) -> Result<Vec<u8>, MarshalError> {
++    match nr {
++        INFO => {
++            exact(arg, INFO_BYTES)?;
++            let size = u32_at(arg, 8)? as usize;
++            let mut wire = arg.to_vec();
++            grow(&mut wire, size)?;
++            wire.extend(mem.read(u64_at(arg, 0)?, size)?);
++            Ok(wire)
++        }
++        CS => cs_to_wire(arg, mem),
++        // handles, timeout, count_handles, ...: the handles follow.
++        SYNCOBJ_WAIT => handles_to_wire(arg, SYNCOBJ_WAIT_BYTES, 16, mem),
++        // handles, count_handles, pad.
++        SYNCOBJ_RESET | SYNCOBJ_SIGNAL => handles_to_wire(arg, SYNCOBJ_ARRAY_BYTES, 8, mem),
++        GEM_OP => {
++            exact(arg, GEM_OP_BYTES)?;
++            let mut wire = arg.to_vec();
++            if u32_at(arg, 4)? == GEM_OP_GET_GEM_CREATE_INFO {
++                wire.resize(GEM_OP_BYTES + CREATE_INFO_BYTES, 0);
++            }
++            Ok(wire)
++        }
++        _ => Ok(arg.to_vec()),
++    }
++}
++
++/// A struct of `len` bytes pointing (at offset 0) at `u32` handles whose
++/// count is at `count_at`: the struct, then the handles.
++fn handles_to_wire(
++    arg: &[u8],
++    len: usize,
++    count_at: usize,
++    mem: &impl UserMem,
++) -> Result<Vec<u8>, MarshalError> {
++    exact(arg, len)?;
++    let bytes = (u32_at(arg, count_at)? as usize)
++        .checked_mul(4)
++        .ok_or(MarshalError::TooBig)?;
++    let mut wire = arg.to_vec();
++    grow(&mut wire, bytes)?;
++    wire.extend(mem.read(u64_at(arg, 0)?, bytes)?);
++    Ok(wire)
++}
++
++fn cs_to_wire(arg: &[u8], mem: &impl UserMem) -> Result<Vec<u8>, MarshalError> {
++    exact(arg, CS_IN_BYTES)?;
++    let num = u32_at(arg, 8)? as usize;
++    let table_bytes = num.checked_mul(8).ok_or(MarshalError::TooBig)?;
++    if table_bytes > MAX_WIRE_BYTES {
++        return Err(MarshalError::TooBig);
++    }
++    let table = mem.read(u64_at(arg, 16)?, table_bytes)?;
++    let mut wire = arg.to_vec();
++    for i in 0..num {
++        let c = mem.read(u64_at(&table, i * 8)?, CHUNK_BYTES)?;
++        let id = u32_at(&c, 0)?;
++        let len = (u32_at(&c, 4)? as usize)
++            .checked_mul(4)
++            .ok_or(MarshalError::TooBig)?;
++        grow(&mut wire, 8usize.saturating_add(len))?;
++        let mut data = mem.read(u64_at(&c, 8)?, len)?;
++        if id == CHUNK_ID_BO_HANDLES && data.len() >= BO_LIST_IN_BYTES {
++            data.truncate(BO_LIST_IN_BYTES);
++            let number = u32_at(&data, 8)? as usize;
++            let size = u32_at(&data, 12)? as usize;
++            if !size.is_multiple_of(4) {
++                return Err(MarshalError::Invalid);
++            }
++            let bytes = number.checked_mul(size).ok_or(MarshalError::TooBig)?;
++            grow(&mut wire, BO_LIST_IN_BYTES.saturating_add(bytes))?;
++            data.extend(mem.read(u64_at(&data, 16)?, bytes)?);
++        }
++        let dw = u32::try_from(data.len() / 4).map_err(|_| MarshalError::TooBig)?;
++        wire.extend(id.to_le_bytes());
++        wire.extend(dw.to_le_bytes());
++        wire.extend(data);
++    }
++    Ok(wire)
++}
++
++/// After the call: update `arg` and the memory it points at from `wire`.
++pub fn from_wire(
++    nr: u8,
++    arg: &mut [u8],
++    wire: &[u8],
++    mem: &mut impl UserMem,
++) -> Result<(), MarshalError> {
++    match nr {
++        INFO => {
++            let answer = wire.get(INFO_BYTES..).ok_or(MarshalError::Invalid)?;
++            mem.write(u64_at(arg, 0)?, answer)
++        }
++        CS => {
++            let out = wire.get(..8).ok_or(MarshalError::Invalid)?;
++            arg.get_mut(..8)
++                .ok_or(MarshalError::Invalid)?
++                .copy_from_slice(out);
++            Ok(())
++        }
++        GEM_OP if wire.len() == GEM_OP_BYTES + CREATE_INFO_BYTES => {
++            let answer = wire.get(GEM_OP_BYTES..).ok_or(MarshalError::Invalid)?;
++            mem.write(u64_at(arg, 8)?, answer)
++        }
++        _ => {
++            for (a, w) in arg.iter_mut().zip(wire) {
++                *a = *w;
++            }
++            Ok(())
++        }
++    }
++}
+diff --git a/src/header/sys_ioctl/redox/syncobj.rs b/src/header/sys_ioctl/redox/syncobj.rs
+new file mode 100644
+--- /dev/null
++++ b/src/header/sys_ioctl/redox/syncobj.rs
+@@ -0,0 +1,101 @@
++//! DRM syncobj ioctls (M5c2b2/3 of amdgpud), on any DRM node: the driver
++//! refuses them unless it has syncobjs. The fd ones become what a Redox
++//! scheme can do with fds: HANDLE_TO_FD a dup of the DRM fd (command,
++//! handle, flags), FD_TO_HANDLE a call carrying the syncobj or sync_file
++//! fd (payload: flags, handle). WAIT, RESET and SIGNAL carry their handle
++//! arrays after the struct (`amdgpu_marshal`'s syncobj part).
++use redox_protocols::protocol::F_SETFD;
++
++use crate::{
++    error::{Errno, Result},
++    header::{errno::EINVAL, fcntl::sys::FD_CLOEXEC},
++    platform::types::c_int,
++};
++
++use super::IoctlBuffer;
++
++/// DRM_IOCTL_SYNCOBJ_DESTROY's number.
++pub(super) const DESTROY: u8 = 0xC0;
++/// DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD's number.
++pub(super) const HANDLE_TO_FD: u8 = 0xC1;
++/// DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE's number.
++pub(super) const FD_TO_HANDLE: u8 = 0xC2;
++/// DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE.
++const IMPORT_SYNC_FILE: u32 = 1 << 0;
++/// `sizeof(struct drm_syncobj_handle)`: handle, flags, fd, pad, point.
++const HANDLE_BYTES: usize = 24;
++
++fn args(buf: &IoctlBuffer) -> Result<&mut [u8; HANDLE_BYTES]> {
++    match *buf {
++        IoctlBuffer::ReadWrite(p, HANDLE_BYTES) if !p.is_null() => {
++            // SAFETY: the request names 24 read/write bytes at `p`.
++            Ok(unsafe { &mut *p.cast::<[u8; HANDLE_BYTES]>() })
++        }
++        _ => Err(Errno(EINVAL)),
++    }
++}
++
++fn u32_at(b: &[u8], off: usize) -> u32 {
++    u32::from_ne_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
++}
++
++/// A new fd for syncobj `handle` of DRM fd `fd`: the syncobj, or with
++/// EXPORT_SYNC_FILE in `flags` a sync_file of its fence. Close-on-exec,
++/// as Linux's `drm_syncobj_handle_to_fd` makes it.
++pub(super) fn export(fd: c_int, handle: u32, flags: u32) -> Result<c_int> {
++    let mut dup = [0u8; 16];
++    dup[0..8].copy_from_slice(&u64::from(HANDLE_TO_FD).to_ne_bytes());
++    dup[8..12].copy_from_slice(&handle.to_ne_bytes());
++    dup[12..16].copy_from_slice(&flags.to_ne_bytes());
++    let new_fd = redox_rt::sys::dup(fd as usize, &dup)?;
++    if let Err(e) = redox_rt::sys::fcntl(new_fd, F_SETFD, FD_CLOEXEC as usize) {
++        let _ = redox_rt::sys::close(new_fd);
++        return Err(e.into());
++    }
++    Ok(new_fd as c_int)
++}
++
++/// Drop syncobj `handle` of DRM fd `fd`.
++pub(super) fn destroy(fd: c_int, handle: u32) -> Result<()> {
++    let mut d = [0u8; 8];
++    d[0..4].copy_from_slice(&handle.to_ne_bytes());
++    redox_rt::sys::sys_call_wo(
++        fd as usize,
++        &d,
++        syscall::CallFlags::empty(),
++        &[u64::from(DESTROY)],
++    )?;
++    Ok(())
++}
++
++/// DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: `fd` gets the new fd.
++pub(super) unsafe fn handle_to_fd(fd: c_int, buf: IoctlBuffer) -> Result<c_int> {
++    let a = args(&buf)?;
++    let new_fd = export(fd, u32_at(a, 0), u32_at(a, 4))?;
++    a[8..12].copy_from_slice(&new_fd.to_ne_bytes());
++    Ok(0)
++}
++
++/// DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: a syncobj fd becomes a new `handle`;
++/// a sync_file (IMPORT_SYNC_FILE) replaces syncobj `handle`'s fence.
++pub(super) unsafe fn fd_to_handle(fd: c_int, buf: IoctlBuffer) -> Result<c_int> {
++    let a = args(&buf)?;
++    let flags = u32_at(a, 4);
++    let obj_fd = u32_at(a, 8) as i32;
++    if obj_fd < 0 {
++        return Err(Errno(EINVAL));
++    }
++    let mut payload = [0u8; 8];
++    payload[0..4].copy_from_slice(&flags.to_ne_bytes());
++    payload[4..8].copy_from_slice(&a[0..4]);
++    let handle = redox_rt::sys::sys_call_wo(
++        &[fd as usize, obj_fd as usize][..],
++        &payload,
++        syscall::CallFlags::empty(),
++        &[u64::from(FD_TO_HANDLE)],
++    )?;
++    if flags & IMPORT_SYNC_FILE == 0 {
++        a[0..4].copy_from_slice(&(handle as u32).to_ne_bytes());
++    }
++    Ok(0)
++}
