@@ -89,3 +89,26 @@ pub fn plane_action(mode_pending: bool, active: Option<&Surface>, new: &Surface)
         PlaneAction::SetBase
     }
 }
+
+/// Entries of a CRTC's gamma ramp.
+pub const GAMMA_SIZE: usize = 256;
+
+/// A gamma ramp from a GAMMA_LUT blob: [`GAMMA_SIZE`] `struct
+/// drm_color_lut` (red, green, blue, reserved; 16 bits each).
+pub fn gamma_from_blob(blob: &[u8]) -> Option<Vec<[u16; 3]>> {
+    if blob.len() != GAMMA_SIZE * 8 {
+        return None;
+    }
+    let lut = blob
+        .chunks_exact(8)
+        .map(|c| match *c {
+            [r0, r1, g0, g1, b0, b1, _, _] => [
+                u16::from_le_bytes([r0, r1]),
+                u16::from_le_bytes([g0, g1]),
+                u16::from_le_bytes([b0, b1]),
+            ],
+            _ => [0; 3],
+        })
+        .collect();
+    Some(lut)
+}

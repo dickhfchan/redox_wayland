@@ -650,3 +650,21 @@ fn hdmi_clock_limit() {
     ));
     assert!(hw.tables().is_empty());
 }
+
+#[test]
+fn blanking_runs_blank_crtc_only() {
+    use amdgpu_logic::display::modeset::blank::set_blank;
+    let mut hw = tmds_hw();
+    set_blank(&mut hw, 5, true).unwrap();
+    set_blank(&mut hw, 5, false).unwrap();
+    // BLANK_CRTC_PARAMETERS: ucCRTC, ucBlanking
+    let t = hw.tables();
+    assert_eq!(t.len(), 2);
+    assert_eq!((t[0].0, &t[0].1[..2]), (cmd::BLANK_CRTC, &[5u8, 1][..]));
+    assert_eq!((t[1].0, &t[1].1[..2]), (cmd::BLANK_CRTC, &[5u8, 0][..]));
+    hw.fail_table = Some(cmd::BLANK_CRTC);
+    assert_eq!(
+        set_blank(&mut hw, 5, true),
+        Err(ModesetError::Table("blank"))
+    );
+}

@@ -7,8 +7,7 @@
 //!
 //! Framebuffers must be BOs in VRAM, linear (dumb buffers) or tiled as
 //! radeonsi lays out a scanout surface (M1c2); the cursor plane is in
-//! `cursor`. Not yet: hotplug (the connectors keep what the probe at
-//! start found), gamma, and turning the output off.
+//! `cursor`, blanking and gamma in `kms_output`, hotplug in `kms_hotplug`.
 use std::time::Duration;
 
 use amdgpu_logic::atom::{Interpreter, VbiosImage};
@@ -25,10 +24,15 @@ use amdgpu_logic::display::surface::{
 use amdgpu_logic::display::tiling::Tiling;
 use amdgpu_logic::display::vbios::{display_clocks, display_paths, DisplayClocks};
 use amdgpu_logic::uapi::gem_meta::BoMeta;
-use driver_graphics::kms::connector::{modeinfo_for_size, KmsConnectorDriver, KmsConnectorStatus};
+use driver_graphics::kms::connector::{
+    modeinfo_for_size, KmsConnector, KmsConnectorDriver, KmsConnectorStatus,
+};
 use driver_graphics::kms::framebuffer::KmsFramebuffer;
+use driver_graphics::kms::objects::KmsObjectId;
 use driver_graphics::kms::objects::KmsObjects;
 use driver_graphics::kms::plane::KmsPlaneState;
+use driver_graphics::kms::properties::KmsBlob;
+use driver_graphics::kms::rc_object::KmsRcObjectRef;
 use syscall::{Error, EINVAL, EIO};
 
 use crate::adapter::AmdgpuAdapter;
@@ -61,23 +65,32 @@ impl KmsConnectorDriver for Connector {
 
 /// The display state of the device.
 pub struct Display {
-    image: VbiosImage<'static>,
+    pub(crate) image: VbiosImage<'static>,
     dc: DisplayClocks,
     clocks: info::Clocks,
     /// VBIOS path index of each DisplayPort connector, in connector order.
-    ports: Vec<usize>,
-    /// What the probe read.
-    sinks: Vec<Found>,
+    pub(crate) ports: Vec<usize>,
+    /// The HPD pin of each connector.
+    pub(crate) pins: Vec<Option<u8>>,
+    /// The KMS object of each connector (set by `init`).
+    pub(crate) connectors: Vec<KmsObjectId>,
+    /// What the probes read: a monitor keeps its entry when unplugged.
+    pub(crate) sinks: Vec<Found>,
     /// The mode SETCRTC asked for and its sink, until a framebuffer comes.
     pending: Option<(Mode, usize)>,
     /// The mode the CRTC runs and its sink.
-    running: Option<(Mode, usize)>,
+    pub(crate) running: Option<(Mode, usize)>,
     /// The surface scanned out.
-    active: Option<Surface>,
+    pub(crate) active: Option<Surface>,
     /// What the cursor plane shows.
     cursor: Option<cursor::Shown>,
     /// Whether a tiled framebuffer was logged yet.
     said_tiled: bool,
+    /// Whether the running CRTC is blanked, and how often that was logged.
+    pub(crate) blanked: bool,
+    pub(crate) blank_logs: u8,
+    /// MODE_SETGAMMA's ramp (`None`: identity).
+    pub(crate) gamma: Option<Vec<[u16; 3]>>,
 }
 
 impl Display {
@@ -98,32 +111,35 @@ impl Display {
         let paths = display_paths(&image)
             .map_err(|e| log::error!("amdgpud: M1c: Object_Header: {e}"))
             .ok()?;
-        let ports = paths
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| m1::is_dp(p))
-            .map(|(i, _)| i)
-            .collect();
+        let dp = || paths.iter().enumerate().filter(|(_, p)| m1::is_dp(p));
+        let ports = dp().map(|(i, _)| i).collect();
+        let pins = dp().map(|(_, p)| p.hpd.map(|h| h.pin)).collect();
         Some(Self {
             image,
             dc,
             clocks,
             ports,
+            pins,
+            connectors: Vec::new(),
             sinks,
             pending: None,
             running: None,
             active: None,
             cursor: None,
             said_tiled: false,
+            blanked: false,
+            blank_logs: 0,
+            gamma: None,
         })
     }
 
-    /// The CRTC, its plane and the connectors.
-    pub fn init(&self, objects: &mut KmsObjects<AmdgpuAdapter>) {
+    /// The CRTC, its planes and the connectors.
+    pub fn init(&mut self, objects: &mut KmsObjects<AmdgpuAdapter>) {
         let (crtc, _plane) = objects.add_crtc((), (), (), (), Some(((), ())));
         for (n, &path) in self.ports.iter().enumerate() {
             let sink = self.sinks.iter().position(|s| s.index == path);
             let id = objects.add_connector(Connector { sink }, (), &[crtc]);
+            self.connectors.push(id);
             let found = sink.and_then(|s| self.sinks.get(s));
             let blob = found
                 .filter(|f| !f.edid.is_empty())
@@ -138,30 +154,7 @@ impl Display {
                 c.connection = KmsConnectorStatus::Disconnected;
                 continue;
             };
-            c.connection = KmsConnectorStatus::Connected;
-            // EDID bytes 21, 22: the screen size in cm
-            c.mm_width = f.edid.get(21).map_or(0, |&cm| u32::from(cm) * 10);
-            c.mm_height = f.edid.get(22).map_or(0, |&cm| u32::from(cm) * 10);
-            c.edid = blob;
-            c.modes = f
-                .modes
-                .iter()
-                .enumerate()
-                .map(|(k, m)| {
-                    let mut i = modeinfo_for_size(m.hdisplay, m.vdisplay);
-                    i.clock = m.clock;
-                    i.hsync_start = m.hsync_start as u16;
-                    i.hsync_end = m.hsync_end as u16;
-                    i.htotal = m.htotal as u16;
-                    i.vsync_start = m.vsync_start as u16;
-                    i.vsync_end = m.vsync_end as u16;
-                    i.vtotal = m.vtotal as u16;
-                    i.vrefresh = m.refresh_hz();
-                    i.flags = m.flags;
-                    i.type_ = TYPE_DRIVER | if k == 0 { TYPE_PREFERRED } else { 0 };
-                    i
-                })
-                .collect();
+            fill_connector(&mut c, f, blob);
             log::info!(
                 "amdgpud: M1c connector DP-{}: connected, {} mode(s), preferred {}x{}@{}",
                 n + 1,
@@ -196,11 +189,11 @@ impl Display {
     }
 
     /// SETCRTC without a mode (a VT with nothing to show, a client
-    /// leaving). The output stays lit with the last frame, since turning
-    /// it off comes later: `running` keeps saying what the CRTC does, so
-    /// the same mode again costs a flip, not a modeset.
-    pub fn clear_mode(&mut self) {
+    /// leaving): the output is blanked. `running` keeps saying what the
+    /// CRTC does, so the same mode again costs an unblank, not a modeset.
+    pub fn clear_mode(&mut self, mmio: &mut Mmio) {
         self.pending = None;
+        self.blank(mmio);
     }
 
     /// Show `fb` on the primary plane.
@@ -213,7 +206,10 @@ impl Display {
         let crtc = usize::from(CRTC);
         let action = plane_action(self.pending.is_some(), self.active.as_ref(), &surface);
         let writes = match action {
-            PlaneAction::Nothing => return Ok(()),
+            PlaneAction::Nothing => {
+                self.unblank(mmio);
+                return Ok(());
+            }
             PlaneAction::Modeset => return self.modeset(mmio, surface),
             PlaneAction::Flip => page_flip_writes(crtc, &surface, false),
             PlaneAction::SetBase => {
@@ -248,6 +244,7 @@ impl Display {
             );
         }
         self.active = Some(surface);
+        self.unblank(mmio);
         Ok(())
     }
 
@@ -276,7 +273,7 @@ impl Display {
         Ok(())
     }
 
-    fn modeset(&mut self, mmio: &mut Mmio, surface: Surface) -> syscall::Result<()> {
+    pub(crate) fn modeset(&mut self, mmio: &mut Mmio, surface: Surface) -> syscall::Result<()> {
         let Some((mode, sink)) = self.pending.or(self.running) else {
             log::warn!("amdgpud: M1c: a framebuffer before any mode was set");
             return Err(Error::new(EINVAL));
@@ -288,6 +285,11 @@ impl Display {
                 self.pending = None;
                 self.running = Some((mode, sink));
                 self.active = Some(surface);
+                // the sequence ends unblanked, with the identity ramp
+                self.blanked = false;
+                if self.gamma.is_some() {
+                    self.load_gamma(mmio);
+                }
                 // dce_v6_0_cursor_reset: the tables leave the cursor off
                 if self.cursor.is_some() {
                     cursor::apply(mmio, self.cursor.as_ref())?;
@@ -393,4 +395,37 @@ fn surface_of(fb: &KmsFramebuffer<AmdgpuAdapter>) -> syscall::Result<Surface> {
         pitch: fb.pitch,
         tiling,
     })
+}
+
+/// What a connected connector reports: the monitor's size, EDID and
+/// modes, the first one preferred.
+pub(crate) fn fill_connector(
+    c: &mut KmsConnector<AmdgpuAdapter>,
+    f: &Found,
+    edid: Option<KmsRcObjectRef<KmsBlob>>,
+) {
+    c.connection = KmsConnectorStatus::Connected;
+    // EDID bytes 21, 22: the screen size in cm
+    c.mm_width = f.edid.get(21).map_or(0, |&cm| u32::from(cm) * 10);
+    c.mm_height = f.edid.get(22).map_or(0, |&cm| u32::from(cm) * 10);
+    c.edid = edid;
+    c.modes = f
+        .modes
+        .iter()
+        .enumerate()
+        .map(|(k, m)| {
+            let mut i = modeinfo_for_size(m.hdisplay, m.vdisplay);
+            i.clock = m.clock;
+            i.hsync_start = m.hsync_start as u16;
+            i.hsync_end = m.hsync_end as u16;
+            i.htotal = m.htotal as u16;
+            i.vsync_start = m.vsync_start as u16;
+            i.vsync_end = m.vsync_end as u16;
+            i.vtotal = m.vtotal as u16;
+            i.vrefresh = m.refresh_hz();
+            i.flags = m.flags;
+            i.type_ = TYPE_DRIVER | if k == 0 { TYPE_PREFERRED } else { 0 };
+            i
+        })
+        .collect();
 }

@@ -73,8 +73,14 @@ pub fn identity_lut_entry(i: u8) -> u32 {
     v << 20 | v << 10 | v
 }
 
-/// `dce_v6_0_crtc_load_lut` with the identity ramp.
-pub fn load_lut_writes(crtc: usize) -> Option<Vec<RegWrite>> {
+/// A DC_LUT_30_COLOR entry from 16-bit red, green and blue (10 bits each).
+pub fn lut_entry([r, g, b]: [u16; 3]) -> u32 {
+    let c = |v: u16| u32::from(v >> 6);
+    c(r) << 20 | c(g) << 10 | c(b)
+}
+
+/// `dce_v6_0_crtc_load_lut` with `colours` as the 256 ramp entries.
+fn lut_writes(crtc: usize, colours: impl Iterator<Item = u32>) -> Option<Vec<RegWrite>> {
     use reg::*;
     let off = *CRTC_OFFSETS.get(crtc)?;
     let w = |r: u32, v: u32| RegWrite::new(r + off, v);
@@ -95,7 +101,7 @@ pub fn load_lut_writes(crtc: usize) -> Option<Vec<RegWrite>> {
         w(DC_LUT_WRITE_EN_MASK, 0x7),
         w(DC_LUT_RW_INDEX, 0),
     ]);
-    v.extend((0..=255u8).map(|i| w(DC_LUT_30_COLOR, identity_lut_entry(i))));
+    v.extend(colours.map(|c| w(DC_LUT_30_COLOR, c)));
     v.extend([
         w(DEGAMMA_CONTROL, 0),
         w(GAMUT_REMAP_CONTROL, 0),
@@ -104,6 +110,20 @@ pub fn load_lut_writes(crtc: usize) -> Option<Vec<RegWrite>> {
         w(DENORM_CONTROL, 0),
     ]);
     Some(v)
+}
+
+/// `dce_v6_0_crtc_load_lut` with the identity ramp.
+pub fn load_lut_writes(crtc: usize) -> Option<Vec<RegWrite>> {
+    lut_writes(crtc, (0..=255u8).map(identity_lut_entry))
+}
+
+/// `dce_v6_0_crtc_load_lut` with a client's gamma ramp: 256 entries of
+/// 16-bit red, green and blue (`crtc->gamma_store`).
+pub fn gamma_lut_writes(crtc: usize, lut: &[[u16; 3]]) -> Option<Vec<RegWrite>> {
+    if lut.len() != 256 {
+        return None;
+    }
+    lut_writes(crtc, lut.iter().map(|&e| lut_entry(e)))
 }
 
 /// `dce_v6_0_hide_cursor`.

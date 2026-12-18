@@ -20,6 +20,7 @@ use super::pll::PllError;
 use super::surface::SurfaceError;
 
 pub mod atom_hw;
+pub mod blank;
 pub mod init;
 pub mod seq;
 mod source;

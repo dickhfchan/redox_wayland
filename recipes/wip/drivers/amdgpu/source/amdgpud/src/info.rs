@@ -86,6 +86,8 @@ pub struct Device {
     pub(crate) emitted64: u64,
     /// The CRTC and connectors, if the probe found a monitor (M1c).
     pub(crate) display: Option<crate::kms::Display>,
+    /// HPD pins (bit n: pin n) whose interrupt came since the last rescan.
+    pub(crate) hpd_events: u8,
 }
 
 impl fmt::Debug for Device {
@@ -136,6 +138,7 @@ impl Device {
             hang_logged: None,
             emitted64,
             display: None,
+            hpd_events: 0,
         };
         (dev, result)
     }

@@ -30,6 +30,9 @@ patches = [
     # fds and sync_files (poll-ready on the fence), dmabuf poll on the BO's last fence;
     # DRM_CAP_SYNCOBJ only for those drivers. Others are unchanged.
     "redox-graphics-syncobj.patch",
+    # console-draw (fbcond, fbbootlogd): a hotplug event with no monitor left
+    # keeps the console instead of panicking (amdgpud reports unplugs)
+    "redox-console-hotplug.patch",
 ]
 
 [build]

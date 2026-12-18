@@ -2,9 +2,9 @@
 //! DISP_INTERRUPT_STATUS bits, and the IV source IDs, which must agree
 //! with the ih module's classification.
 use amdgpu_logic::display::hpd::{
-    crtc_irq_ack, disp_int_status, hpd_ack_write, hpd_enable_write, hpd_int_enable_write,
-    hpd_irq_pending, hpd_polarity_write, hpd_regs, hpd_sense, pflip_ack, pflip_src_id,
-    status_reg_for, vblank_src_id, HpdRegs, HPD_SRC_ID,
+    crtc_irq_ack, disp_int_status, hpd_ack_write, hpd_arm_writes, hpd_enable_write,
+    hpd_int_enable_write, hpd_irq_pending, hpd_polarity_write, hpd_regs, hpd_sense, pflip_ack,
+    pflip_src_id, status_reg_for, vblank_src_id, HpdRegs, HPD_SRC_ID,
 };
 use amdgpu_logic::ih::{classify, decode_iv, src, CrtcEvent, IrqSource};
 use amdgpu_logic::RegWrite;
@@ -128,4 +128,26 @@ fn acks_like_dce_v6_0_irq_handlers() {
     // dce_v6_0_pageflip_irq
     assert_eq!(pflip_ack(0, 0x1), Some(RegWrite::new(0x1A16, 0x100)));
     assert_eq!(pflip_ack(0, 0x0), None);
+}
+
+#[test]
+fn arming_a_pin_like_dce_v6_0_hpd_init() {
+    // pin 3 (HPD4), a monitor on it: enable the pin, arm for a
+    // disconnect (polarity bit clear), ack what was latched, enable the
+    // interrupt; other bits are kept
+    let got = hpd_arm_writes(3, 0x0000_0FA0, 0x0000_0102, true).unwrap();
+    assert_eq!(
+        got,
+        vec![
+            RegWrite::new(0x1812, 0x1000_0FA0),
+            RegWrite::new(0x1811, 0x0000_0002),
+            RegWrite::new(0x1811, 0x0000_0003),
+            RegWrite::new(0x1811, 0x0001_0002),
+        ]
+    );
+    // nothing connected: arm for a connect; a latched ack bit is not kept
+    let got = hpd_arm_writes(0, 0, 0x1, false).unwrap();
+    assert_eq!(got.get(1), Some(&RegWrite::new(0x1808, 0x100)));
+    assert_eq!(got.get(3), Some(&RegWrite::new(0x1808, 0x1_0100)));
+    assert_eq!(hpd_arm_writes(6, 0, 0, true), None);
 }

@@ -414,10 +414,18 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "--kms") {
         let vt = args.get(2).map_or("2", String::as_str);
         let secs = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
+        let plug = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
         // let the console take the display over from vesad first: its
         // own SETCRTC on this VT would replace the picture
         thread::sleep(Duration::from_secs(8));
-        kms::run(&mut out, vt, Duration::from_secs(secs));
+        kms::run(
+            &mut out,
+            vt,
+            Duration::from_secs(secs),
+            Duration::from_secs(plug),
+        );
+        // amdgpud blanks when the framebuffer goes: let it be seen
+        thread::sleep(Duration::from_secs(1));
         let verdict = if out.failed == 0 { "PASS" } else { "FAIL" };
         out.say(&format!(
             "M1c2 RESULT: {verdict} ({} check(s) failed)",

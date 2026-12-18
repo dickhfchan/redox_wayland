@@ -263,9 +263,17 @@ What cosmic-comp's Redox backend asks of its display: one GBM scanout BO (radeon
 - amdgpud: `kms.rs` takes tiled framebuffers; `cursor.rs` and a cursor plane on the CRTC (`cursor_size` 64x64); the cursor is put back after a modeset.
 - Hardware: `tools/vfio-gpu-display-test.sh --take-host-display --stage M1c2` (image `amdgpu-display-m1c2`): `amdgpu-info --kms` shows a 1D-tiled picture it filled through the CPU (colour bars, white frame, white diagonal) and sweeps a cursor down the diagonal for 25 s. Expect "M1c2 scanout: tiled framebuffer", "M1c2 cursor:" and "[amdgpu-info] M1c2 RESULT: PASS". 2D tiling is only exercised by radeonsi (the cosmic-amdgpu image; Mesa and LLVM are built in the main tree only).
 - Result (06:00.0): "M1c2 scanout: tiled framebuffer 3840x2160 pitch 15360 ..., GRPH_CONTROL tiling bits 0x04200000 (SetBase)", 1538 cursor moves, "M1c2 RESULT: PASS (0 check(s) failed)"; bars, frame, diagonal and cursor seen clean on the monitor. 1D tiling only.
-- Not done (M1c2b): hotplug, output off, gamma (SETGAMMA is accepted and ignored).
 
-- M1c2b: hotplug, output off, gamma; then cosmic-comp on amdgpud as its display (radeonsi's 2D-tiled scanout BO);
+**M1c2b: hotplug, blanking, gamma (2026-12-18): PASS on hardware.**
+
+- Hotplug: every DP connector's HPD pin is armed as `dce_v6_0_hpd_init` does (logic `hpd_arm_writes`); an HPD IV is acked and re-armed in `Device::service`, and the serving loop then rescans (`kms_hotplug.rs`): a monitor that appeared is probed as at start (`m1::probe_one`) and its connector filled, one that left is disconnected; clients get `notify_connector_hotplug`. The CRTC keeps running; a DP sink that returns gets a modeset (link training), untested without a DP cable. A card that starts with no monitor stays render-only.
+- Output off: SETCRTC without a mode, or the primary plane without a framebuffer, blanks the CRTC (BlankCRTC, logic `modeset/blank.rs`); timing and link stay up and the next framebuffer unblanks without a modeset. Not the full DPMS off (CRTC and transmitter off, monitor asleep).
+- Gamma: MODE_SETGAMMA's ramp is written to the LUT (logic `gamma_lut_writes`, `gamma_from_blob`) and kept across modesets.
+- Hardware: stage M1c2 again; `amdgpu-info --kms 2 10 25` now adds 3 s of inverted colours, 25 s to pull the cable and put it back, and RMFB (black screen). Expect "M1c2 hotplug: DP-4: disconnected" / "connected", "M1c2 gamma:", "M1c2 output: blanked".
+- Result (06:00.0): "M1c2 gamma: a client's ramp" twice with the inverted colours seen, "M1c2 output: blanked (BlankCRTC)" with the black screen seen, and with the cable pulled "M1c2 hotplug: DP-4: disconnected" then, 4 s later, the EDID read again and "DP-4: connected, 6 mode(s)": the HPD interrupt arrives on this card.
+- The unplug made fbcond and fbbootlogd panic (console-draw rebuilt its display list to nothing and unwrapped): `recipes/core/base/redox-console-hotplug.patch` keeps the console when no monitor is left. Built into the image; not yet run with a cable pull.
+
+- cosmic-comp on amdgpud as its display (radeonsi's 2D-tiled scanout BO; Mesa and LLVM for the image); full DPMS off; the M4c cp-load timeout warning;
 - check table revisions, PPLL limits, HPD GPIOs and watermark registers on the Mac Pro.
 - Linux: `dce_v6_0.c` (crtc/encoder/connector/plane, `dce_v6_0_crtc_do_set_base`),
   `atombios_crtc.c` (SetPixelClock, EnableCRTC, SetCRTC_Timing),

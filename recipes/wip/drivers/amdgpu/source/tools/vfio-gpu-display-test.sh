@@ -20,8 +20,10 @@
 # first framebuffer arrives). The console stays up for HOLD seconds.
 # With --stage M1c2 it boots the amdgpu-display-m1c2 image: M1c, then
 # `amdgpu-info --kms` shows a tiled test picture (colour bars, a white frame
-# and a white diagonal) and moves a hardware cursor down the diagonal for 25
-# seconds; PASS is "M1c2 RESULT: PASS" and that picture, clean, on the monitor.
+# and a white diagonal), moves a hardware cursor down the diagonal for 10
+# seconds, inverts the colours for 3, waits 25 seconds for the monitor's cable
+# to be pulled and put back, then blanks the screen; PASS is "M1c2 RESULT:
+# PASS" with all of that seen on the monitor.
 #
 #   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b|M1c|M1c2] [seconds]
 #   (seconds: test window, default 120)

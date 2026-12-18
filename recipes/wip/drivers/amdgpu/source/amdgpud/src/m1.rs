@@ -135,6 +135,19 @@ pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>, init: bool) -> Vec<Found> {
     found
 }
 
+/// Probe display path `index` again (a monitor plugged in while serving).
+pub fn probe_one(mmio: &mut Mmio, image: VbiosImage<'_>, index: usize) -> Option<Found> {
+    let paths = display_paths(&image).ok()?;
+    let path = paths.get(index)?;
+    let max_clock = display_clocks(&image).map_or(0, |c| c.max_pixel_clock);
+    let mut interp = Interpreter::new(image);
+    match probe_dp(mmio, &mut interp, index, path, max_clock) {
+        Outcome::Read(f) => f.map(|f| *f),
+        Outcome::ReadDdc(f) => Some(*f),
+        Outcome::Empty | Outcome::Failed => None,
+    }
+}
+
 pub(crate) fn is_dp(p: &DisplayPath) -> bool {
     matches!(
         p.connector_type,

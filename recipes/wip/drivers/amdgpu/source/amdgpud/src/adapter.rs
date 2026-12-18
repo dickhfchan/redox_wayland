@@ -7,7 +7,7 @@
 //! Wire format until relibc marshals amdgpu ioctls (M5c): metadata[0] is
 //! the ioctl nr (as relibc sends it), the payload the request followed by
 //! room for the answer (see `amdgpu_logic::uapi`).
-use amdgpu_logic::display::kms::dumb_layout;
+use amdgpu_logic::display::kms::{dumb_layout, gamma_from_blob};
 use amdgpu_logic::display::mode::Mode;
 use amdgpu_logic::uapi::{abi, size};
 use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcState};
@@ -58,8 +58,10 @@ impl GraphicsAdapter for AmdgpuAdapter {
     }
 
     fn init(&mut self, objects: &mut KmsObjects<Self>) {
-        if let Some(d) = &self.dev.display {
+        let dev = &mut self.dev;
+        if let Some(d) = &mut dev.display {
             d.init(objects);
+            d.arm_hotplug(&mut dev.mmio);
         }
     }
 
@@ -128,7 +130,8 @@ impl GraphicsAdapter for AmdgpuAdapter {
         new_state: KmsCrtcState<Self>,
         connector_ids: &[KmsObjectId],
     ) -> syscall::Result<()> {
-        let d = self.dev.display.as_mut().ok_or(Error::new(EINVAL))?;
+        let dev = &mut self.dev;
+        let d = dev.display.as_mut().ok_or(Error::new(EINVAL))?;
         match &new_state.mode {
             Some(i) => {
                 let sink = connector_ids
@@ -150,8 +153,13 @@ impl GraphicsAdapter for AmdgpuAdapter {
                 };
                 d.set_mode(sink, &mode)?;
             }
-            None => d.clear_mode(),
+            None => d.clear_mode(&mut dev.mmio),
         }
+        let lut = new_state
+            .gamma_lut
+            .as_deref()
+            .and_then(|b| gamma_from_blob(b.data()));
+        d.set_gamma(&mut dev.mmio, lut);
         *crtc.state.lock().unwrap_or_else(|p| p.into_inner()) = new_state;
         Ok(())
     }
@@ -169,6 +177,9 @@ impl GraphicsAdapter for AmdgpuAdapter {
             d.set_cursor(&mut dev.mmio, &new_plane_state)?;
         } else if let Some(fb) = new_plane_state.fb.as_deref() {
             d.show(&mut dev.mmio, fb)?;
+        } else {
+            // nothing on the primary plane: black, not the last frame
+            d.blank(&mut dev.mmio);
         }
         *plane.state.lock().unwrap_or_else(|p| p.into_inner()) = new_plane_state;
         Ok(())

@@ -71,8 +71,15 @@ impl Device {
         match m3::drain(&mut self.mmio, &mut g.m3.ring, &g.m3.mem) {
             Ok((_, entries)) => {
                 for e in &entries {
-                    if let IrqSource::VmFault { src_id, data } = classify(e) {
-                        log::warn!("amdgpud: VM fault IV (src {src_id}, data {data:#x})");
+                    match classify(e) {
+                        IrqSource::VmFault { src_id, data } => {
+                            log::warn!("amdgpud: VM fault IV (src {src_id}, data {data:#x})");
+                        }
+                        IrqSource::Hotplug { hpd } => {
+                            crate::hotplug::ack(&mut self.mmio, hpd);
+                            self.hpd_events |= 1u8.checked_shl(hpd.into()).unwrap_or(0);
+                        }
+                        _ => {}
                     }
                 }
             }

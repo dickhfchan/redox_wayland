@@ -26,6 +26,8 @@
 //! enable bits), `_set_hpd_irq_state`, `interrupt_status_offsets`, and the
 //! acks of `dce_v6_0_crtc_irq`, `_pageflip_irq` and `_hpd_irq`. Source IDs
 //! are the ones `dce_v6_0_sw_init` registers and [`crate::ih`] classifies.
+use alloc::vec::Vec;
+
 use super::regs::{
     self, crtc as f, grph, hpd as h, CRTC_OFFSETS, DISP_INTERRUPT_STATUS, HPD_OFFSETS,
 };
@@ -89,6 +91,24 @@ pub fn hpd_enable_write(hpd: usize, control: u32, enable: bool) -> Option<RegWri
         hpd_regs(hpd)?.control,
         set_bit(control, h::EN, enable),
     ))
+}
+
+/// Set up a pin as `dce_v6_0_hpd_init` does, from DC_HPDn_CONTROL and
+/// DC_HPDn_INT_CONTROL as read: enable it, arm it for the next change of
+/// `connected`, ack what it latched, enable its interrupt. The polarity
+/// goes before the ack: while it matches the sense, a level-sensitive
+/// pin would latch again.
+pub fn hpd_arm_writes(
+    hpd: usize,
+    control: u32,
+    int_control: u32,
+    connected: bool,
+) -> Option<Vec<RegWrite>> {
+    let enable = hpd_enable_write(hpd, control, true)?;
+    let polarity = hpd_polarity_write(hpd, int_control & !h::INT_ACK, connected)?;
+    let ack = hpd_ack_write(hpd, polarity.value)?;
+    let int_en = hpd_int_enable_write(hpd, polarity.value, true)?;
+    Some(alloc::vec![enable, polarity, ack, int_en])
 }
 
 /// Enable or disable the HPD interrupt (`dce_v6_0_set_hpd_irq_state`).

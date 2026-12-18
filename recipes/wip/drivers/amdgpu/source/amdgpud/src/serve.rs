@@ -94,10 +94,26 @@ fn handle(scheme: &mut GraphicsScheme<AmdgpuAdapter>, source: usize) -> std::io:
             }
             // Acks the interrupt even when no wait is parked.
             dev.service();
+            if std::mem::take(&mut dev.hpd_events) != 0 {
+                hotplug(scheme);
+            }
             scheme.poll_pending()
         }
         SRC_TIMER => scheme.poll_pending(),
         _ => scheme.tick(),
+    }
+}
+
+/// An HPD pin changed: look at the connectors again and tell the clients
+/// that asked for hotplug events.
+fn hotplug(scheme: &mut GraphicsScheme<AmdgpuAdapter>) {
+    let (adapter, objects) = scheme.adapter_and_kms_objects_mut();
+    let dev = &mut adapter.dev;
+    let Some(d) = dev.display.as_mut() else {
+        return;
+    };
+    for id in d.rescan(&mut dev.mmio, objects) {
+        scheme.notify_connector_hotplug(id);
     }
 }
 

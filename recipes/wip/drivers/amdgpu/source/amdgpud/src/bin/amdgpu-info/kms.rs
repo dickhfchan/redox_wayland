@@ -1,7 +1,11 @@
-//! `amdgpu-info --kms [vt] [seconds]`: the M1c2 on-screen test. On the
-//! console's VT (so the calls reach the hardware) it shows a 1D-tiled
-//! framebuffer, which a CRTC only scans out right if amdgpud programs
-//! the tiling, and moves a hardware cursor across it.
+//! `amdgpu-info --kms [vt] [seconds] [plug seconds]`: the M1c2 on-screen
+//! test. On the console's VT (so the calls reach the hardware) it shows a
+//! 1D-tiled framebuffer, which a CRTC only scans out right if amdgpud
+//! programs the tiling, and moves a hardware cursor across it. Then the
+//! colours are inverted for three seconds through the gamma ramp, the
+//! picture stays for the monitor's cable to be pulled and put back
+//! (amdgpud logs the hotplug), and when the test leaves, its framebuffer
+//! goes with it and amdgpud blanks the output.
 //!
 //! The picture: eight vertical colour bars, a white frame and a white
 //! diagonal from the top left. Every 8x8 micro tile has one colour, so
@@ -241,7 +245,37 @@ fn sweep(out: &mut Out, fd: &File, crtc: u32, handle: u32, mode: &ModeInfo, hold
     );
 }
 
-pub(super) fn run(out: &mut Out, vt: &str, hold: Duration) {
+/// MODE_SETGAMMA with `ramp(i)` for all three colours.
+fn gamma(fd: &File, crtc: u32, ramp: impl Fn(u16) -> u16) -> Result<(), i32> {
+    let mut lut: Vec<u16> = (0..256).map(ramp).collect();
+    let ptr = lut.as_mut_ptr() as u64;
+    let mut g = CrtcLut {
+        crtc_id: crtc,
+        gamma_size: 256,
+        red: ptr,
+        green: ptr,
+        blue: ptr,
+    };
+    ioctl(fd, MODE_SETGAMMA, &mut g)
+}
+
+/// Inverted colours for three seconds, then the normal ramp again.
+fn gamma_test(out: &mut Out, fd: &File, crtc: u32) {
+    out.say("kms: the colours invert for 3 s (white frame turns black)");
+    let inverted = gamma(fd, crtc, |i| (255 - i) * 0x101);
+    out.check(
+        inverted.is_ok(),
+        &format!("SETGAMMA, inverted ramp ({inverted:?})"),
+    );
+    thread::sleep(Duration::from_secs(3));
+    let linear = gamma(fd, crtc, |i| i * 0x101);
+    out.check(
+        linear.is_ok(),
+        &format!("SETGAMMA, linear ramp ({linear:?})"),
+    );
+}
+
+pub(super) fn run(out: &mut Out, vt: &str, hold: Duration, plug: Duration) {
     let node = format!("/scheme/display.amdgpu/{vt}");
     let fd = match File::options().read(true).write(true).open(&node) {
         Ok(f) => f,
@@ -279,4 +313,16 @@ pub(super) fn run(out: &mut Out, vt: &str, hold: Duration) {
     } else {
         thread::sleep(hold);
     }
+    gamma_test(out, &fd, crtc);
+    if !plug.is_zero() {
+        out.say(&format!(
+            "kms: {} s to pull the monitor's cable and put it back: the picture must return",
+            plug.as_secs()
+        ));
+        thread::sleep(plug);
+    }
+    out.say("kms: removing the framebuffer: the screen goes black (output blanked)");
+    let mut id = fb;
+    let removed = ioctl(&fd, MODE_RMFB, &mut id);
+    out.check(removed.is_ok(), &format!("RMFB ({removed:?})"));
 }

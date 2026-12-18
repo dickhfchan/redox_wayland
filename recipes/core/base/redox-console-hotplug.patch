@@ -1,0 +1,16 @@
+--- a/drivers/graphics/console-draw/src/lib.rs
++++ b/drivers/graphics/console-draw/src/lib.rs
+@@ -561,6 +561,13 @@
+     ) -> io::Result<()> {
+         let crtc_connector_map = V2DisplayMap::map_connectors_to_crtcs(&map.display_handle, event)?;
+ 
++        if event.is_some() && crtc_connector_map.is_empty() {
++            // The last monitor was unplugged: keep the console and its
++            // buffer for the one that comes back (with no display at all,
++            // drawing has nothing to size the terminal by).
++            return Ok(());
++        }
++
+         let preferred_sizes =
+             crtc_connector_map
+                 .iter()

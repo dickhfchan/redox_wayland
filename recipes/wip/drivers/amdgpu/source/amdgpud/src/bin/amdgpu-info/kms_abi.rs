@@ -8,8 +8,11 @@ const fn iowr(nr: u64, size: usize) -> libc::c_ulong {
 
 pub const MODE_GETRESOURCES: libc::c_ulong = iowr(0xA0, core::mem::size_of::<CardRes>());
 pub const MODE_SETCRTC: libc::c_ulong = iowr(0xA2, core::mem::size_of::<Crtc>());
+pub const MODE_SETGAMMA: libc::c_ulong = iowr(0xA5, core::mem::size_of::<CrtcLut>());
 pub const MODE_GETCONNECTOR: libc::c_ulong = iowr(0xA7, core::mem::size_of::<GetConnector>());
 pub const MODE_ADDFB: libc::c_ulong = iowr(0xAE, core::mem::size_of::<FbCmd>());
+/// DRM_IOCTL_MODE_RMFB takes the framebuffer id (an `unsigned int`).
+pub const MODE_RMFB: libc::c_ulong = iowr(0xAF, 4);
 pub const MODE_CREATE_DUMB: libc::c_ulong = iowr(0xB2, core::mem::size_of::<CreateDumb>());
 pub const MODE_MAP_DUMB: libc::c_ulong = iowr(0xB3, core::mem::size_of::<MapDumb>());
 pub const MODE_CURSOR2: libc::c_ulong = iowr(0xBB, core::mem::size_of::<Cursor2>());
@@ -93,6 +96,17 @@ pub struct Crtc {
     pub mode: ModeInfo,
 }
 
+/// `struct drm_mode_crtc_lut`.
+#[repr(C)]
+#[derive(Default)]
+pub struct CrtcLut {
+    pub crtc_id: u32,
+    pub gamma_size: u32,
+    pub red: u64,
+    pub green: u64,
+    pub blue: u64,
+}
+
 /// `struct drm_mode_fb_cmd`.
 #[repr(C)]
 #[derive(Default)]
@@ -149,6 +163,7 @@ const _: () = {
     assert!(core::mem::size_of::<GetConnector>() == 80);
     assert!(core::mem::size_of::<Crtc>() == 104);
     assert!(core::mem::size_of::<FbCmd>() == 28);
+    assert!(core::mem::size_of::<CrtcLut>() == 32);
     assert!(core::mem::size_of::<CreateDumb>() == 32);
     assert!(core::mem::size_of::<MapDumb>() == 16);
     assert!(core::mem::size_of::<Cursor2>() == 36);

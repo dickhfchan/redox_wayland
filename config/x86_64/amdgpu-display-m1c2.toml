@@ -3,9 +3,12 @@
 #   make image CONFIG_NAME=amdgpu-display-m1c2 ...
 #   sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-display-test.sh --take-host-display --stage M1c2
 # The M1c image, plus `amdgpu-info --kms`: once the console is on amdgpud
-# it shows a tiled test picture on the console's VT and moves a hardware
-# cursor down its diagonal for 25 seconds, then writes
-# "[amdgpu-info] M1c2 RESULT: PASS|FAIL" to the serial console.
+# it shows a tiled test picture on the console's VT, moves a hardware
+# cursor down its diagonal for 10 seconds, inverts the colours for 3
+# (gamma), leaves the picture up for 25 seconds for the monitor's cable to
+# be pulled and put back (hotplug), removes its framebuffer (the output is
+# blanked) and writes "[amdgpu-info] M1c2 RESULT: PASS|FAIL" to the serial
+# console.
 
 include = ["amdgpu-display-m1c.toml"]
 
@@ -20,6 +23,6 @@ requires_weak = [
 
 [service]
 cmd = "/usr/bin/amdgpu-info"
-args = ["--kms", "2", "25"]
+args = ["--kms", "2", "10", "25"]
 type = "oneshot_async"
 """
