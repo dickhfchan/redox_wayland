@@ -5,8 +5,9 @@
 use amdgpu_logic::display::cea::{detailed_modes, hdmi_info};
 use amdgpu_logic::display::ddc::{read_edid, GpioLines};
 use amdgpu_logic::display::edid::Edid;
-use amdgpu_logic::display::limits::{validate, ModeLimits, MAX_DVI_SINGLE_LINK_KHZ, MAX_HDMI_KHZ};
-use amdgpu_logic::display::mode::{flags, Mode};
+use amdgpu_logic::display::kms::sink_modes;
+use amdgpu_logic::display::limits::{ModeLimits, MAX_DVI_SINGLE_LINK_KHZ, MAX_HDMI_KHZ};
+use amdgpu_logic::display::mode::Mode;
 use amdgpu_logic::display::vbios::I2cBus;
 
 use crate::mmio::Mmio;
@@ -32,31 +33,25 @@ fn sink_name(sink_type: u8) -> &'static str {
     }
 }
 
-/// The largest progressive timing the EDID lists in full (base block and
-/// CEA extensions) that passes `limits`, the faster refresh on a tie;
-/// else `Edid::choose_mode`'s pick from the standard timings.
-fn pick_mode(edid: &Edid, blocks: &[[u8; 128]], limits: &ModeLimits) -> Mode {
-    let listed = edid
-        .preferred
-        .into_iter()
-        .chain(edid.detailed.iter().copied());
-    let extra = blocks.iter().skip(1).flat_map(|b| detailed_modes(b));
-    listed
-        .chain(extra)
-        .filter(|m| m.flags & flags::INTERLACE == 0 && validate(m, limits).is_ok())
-        .max_by_key(|m| (m.hdisplay * m.vdisplay, m.refresh_hz()))
-        .unwrap_or_else(|| edid.choose_mode(limits))
+/// What the EDID read over DDC says about a sink.
+pub struct DdcSink {
+    /// The modes it can be driven with, the default first.
+    pub modes: Vec<Mode>,
+    /// Drive it in HDMI mode (else DVI signalling).
+    pub hdmi: bool,
+    /// The EDID, every block (empty if some could not be read).
+    pub edid: Vec<u8>,
 }
 
-/// Read and report the sink's EDID over DDC; the mode to drive it with
-/// and whether in HDMI mode, `None` if the EDID could not be read.
+/// Read and report the sink's EDID over DDC; `None` if it could not be
+/// read.
 pub fn probe(
     mmio: &mut Mmio,
     i: usize,
     ddc: &I2cBus,
     sink_type: u8,
     max_clock_10khz: u32,
-) -> Option<(Mode, bool)> {
+) -> Option<DdcSink> {
     log::info!(
         "amdgpud: M1a path {i}: not a DisplayPort sink ({} adapter, type {sink_type}): reading EDID over DDC (clock {:#06x} bit {:#x}, data {:#06x} bit {:#x})",
         sink_name(sink_type),
@@ -108,7 +103,13 @@ pub fn probe(
     );
     // An HDMI sink is driven in HDMI mode, a DVI sink with DVI signalling.
     let limits = ModeLimits::dce6(max_clock_10khz, Some(limit), false);
-    let mode = pick_mode(&edid, &blocks, &limits);
+    let cea: Vec<Mode> = blocks
+        .iter()
+        .skip(1)
+        .flat_map(|b| detailed_modes(b))
+        .collect();
+    let modes = sink_modes(&edid, &cea, &limits);
+    let mode = *modes.first()?;
     log::info!(
         "amdgpud: M1a path {i}: mode {}x{}@{} ({} kHz) over single-link TMDS, {} mode",
         mode.hdisplay,
@@ -117,5 +118,16 @@ pub fn probe(
         mode.clock,
         if hdmi.is_some() { "HDMI" } else { "DVI" }
     );
-    Some((mode, hdmi.is_some()))
+    // An EDID that says more blocks follow than were read is no use to a
+    // client that parses it.
+    let complete = blocks.len() == usize::from(edid.extension_count) + 1;
+    Some(DdcSink {
+        modes,
+        hdmi: hdmi.is_some(),
+        edid: if complete {
+            blocks.concat()
+        } else {
+            Vec::new()
+        },
+    })
 }

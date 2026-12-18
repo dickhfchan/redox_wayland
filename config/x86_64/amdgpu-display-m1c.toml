@@ -1,0 +1,15 @@
+# Display image for amdgpud on the Mac Pro's display FirePro (VFIO):
+#   make image CONFIG_NAME=amdgpu-display-m1c ...
+#   sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-display-test.sh --take-host-display --stage M1c
+# The whole driver (M0-M5), with amdgpud as the display (M1c): once it
+# serves, inputd hands the console over from vesad (the VM's emulated VGA)
+# and fbcond draws it into a dumb buffer in VRAM, which amdgpud scans out
+# on the monitor. amdgpud logs to the serial console.
+
+include = ["../minimal.toml"]
+
+[packages]
+# Local builds: base carries the pcid BAR-sizing fix VFIO needs
+relibc = "source"
+base = "source"
+amdgpu = "source"

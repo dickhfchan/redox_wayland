@@ -66,7 +66,7 @@ pub struct RangeLimits {
 }
 
 /// The parsed base block.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Edid {
     /// Manufacturer ID, three letters.
     pub vendor: [u8; 3],
@@ -188,6 +188,17 @@ impl Edid {
     /// The range descriptor's maximum pixel clock (kHz), if given.
     pub fn max_pixel_clock_khz(&self) -> Option<u32> {
         self.range.and_then(|r| r.max_pixel_clock_khz)
+    }
+
+    /// A CVT reduced-blanking mode (640x480@60: DMT) for each progressive
+    /// standard and established timing, in EDID order.
+    pub fn standard_modes(&self) -> Vec<Mode> {
+        self.standard
+            .iter()
+            .chain(self.established.iter())
+            .filter(|t| !t.interlaced)
+            .filter_map(fallback_mode)
+            .collect()
     }
 
     /// The mode to light the display with: the preferred timing if it

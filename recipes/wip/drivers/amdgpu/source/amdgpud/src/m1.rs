@@ -24,6 +24,7 @@ use amdgpu_logic::display::dp::dpcd::link_config;
 use amdgpu_logic::display::dp::probe::{probe_sink, SinkProbe};
 use amdgpu_logic::display::edid::Edid;
 use amdgpu_logic::display::hpd::{hpd_enable_write, hpd_regs, hpd_sense};
+use amdgpu_logic::display::kms::sink_modes;
 use amdgpu_logic::display::limits::ModeLimits;
 use amdgpu_logic::display::mode::Mode;
 use amdgpu_logic::display::modeset::atom_hw::AtomDisplayHw;
@@ -45,10 +46,15 @@ const HPD_SETTLE: Duration = Duration::from_millis(20);
 
 /// A sink M1a read, with what M1b needs to light it.
 pub struct Found {
-    /// Its VBIOS display path.
+    /// Its VBIOS display path and that path's index.
     pub path: DisplayPath,
+    pub index: usize,
     /// The mode chosen from its EDID.
     pub mode: Mode,
+    /// Every mode it can be driven with, `mode` first.
+    pub modes: Vec<Mode>,
+    /// Its EDID, every block (empty if not all were read).
+    pub edid: Vec<u8>,
     /// DisplayPort (receiver capabilities and the link that carries the
     /// mode) or TMDS.
     pub output: Output,
@@ -71,14 +77,14 @@ pub fn stop_after(milestone: &str) -> bool {
     std::fs::read_to_string(STOP_AFTER).is_ok_and(|s| s.trim() == milestone)
 }
 
-/// Run the probe and log the result line; the first sink read whose mode
-/// fits its link. `init`: run the display hardware init first.
-pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>, init: bool) -> Option<Found> {
+/// Run the probe and log the result line; the sinks read whose mode fits
+/// their link, in path order. `init`: run the display hardware init first.
+pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>, init: bool) -> Vec<Found> {
     let paths = match display_paths(&image) {
         Ok(p) => p,
         Err(e) => {
             log::error!("amdgpud: M1a RESULT: FAIL (Object_Header: {e})");
-            return None;
+            return Vec::new();
         }
     };
     log::info!("amdgpud: M1a connectors: {} display path(s)", paths.len());
@@ -96,7 +102,7 @@ pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>, init: bool) -> Option<Found
         log::info!("amdgpud: M1a display init skipped: the firmware posted this card");
     }
     let (mut read, mut ddc, mut failed, mut dp) = (0, 0, 0, 0);
-    let mut found = None;
+    let mut found = Vec::new();
     for (i, p) in paths.iter().enumerate() {
         if !is_dp(p) {
             continue;
@@ -106,11 +112,11 @@ pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>, init: bool) -> Option<Found
             Outcome::Empty => {}
             Outcome::Read(f) => {
                 read += 1;
-                found = found.or(f);
+                found.extend(f.map(|f| *f));
             }
             Outcome::ReadDdc(f) => {
                 ddc += 1;
-                found = found.or(Some(f));
+                found.push(*f);
             }
             Outcome::Failed => failed += 1,
         }
@@ -126,10 +132,10 @@ pub fn probe(mmio: &mut Mmio, image: VbiosImage<'_>, init: bool) -> Option<Found
     } else {
         log::info!("amdgpud: M1a RESULT: NONE (no sink connected, {dp} DP connector(s))");
     }
-    found.map(|f| *f)
+    found
 }
 
-fn is_dp(p: &DisplayPath) -> bool {
+pub(crate) fn is_dp(p: &DisplayPath) -> bool {
     matches!(
         p.connector_type,
         ConnectorType::DisplayPort | ConnectorType::Edp
@@ -265,11 +271,17 @@ fn probe_dp(
     match aux.sink_type() {
         Ok(t) if !m1_ddc::is_dp_sink(t) => {
             return match m1_ddc::probe(mmio, i, &ddc, t, max_clock_10khz) {
-                Some((mode, hdmi)) => Outcome::ReadDdc(Box::new(Found {
-                    path: p.clone(),
-                    mode,
-                    output: Output::Tmds { hdmi },
-                })),
+                Some(s) => match s.modes.first() {
+                    Some(&mode) => Outcome::ReadDdc(Box::new(Found {
+                        path: p.clone(),
+                        index: i,
+                        mode,
+                        output: Output::Tmds { hdmi: s.hdmi },
+                        modes: s.modes,
+                        edid: s.edid,
+                    })),
+                    None => Outcome::Failed,
+                },
                 None => Outcome::Failed,
             };
         }
@@ -343,6 +355,12 @@ fn report(i: usize, path: &DisplayPath, pr: &SinkProbe, max_clock_10khz: u32) ->
     );
     let limits = ModeLimits::dce6(max_clock_10khz, None, false);
     let mode = edid.choose_mode(&limits);
+    // only the base block is read over AUX: no CEA timings yet
+    let mut modes: Vec<Mode> = sink_modes(&edid, &[], &limits)
+        .into_iter()
+        .filter(|m| *m != mode && link_config(c, m.clock, 8).is_some())
+        .collect();
+    modes.insert(0, mode);
     let Some(link) = link_config(c, mode.clock, 8) else {
         log::warn!(
             "amdgpud: M1a path {i}: mode {}x{} ({} kHz) does not fit the sink's link",
@@ -363,7 +381,14 @@ fn report(i: usize, path: &DisplayPath, pr: &SinkProbe, max_clock_10khz: u32) ->
     );
     Outcome::Read(Some(Box::new(Found {
         path: path.clone(),
+        index: i,
         mode,
         output: Output::Dp { caps: *c, link },
+        modes,
+        edid: if edid.extension_count == 0 {
+            block.to_vec()
+        } else {
+            Vec::new()
+        },
     })))
 }

@@ -242,9 +242,20 @@ There are 67 tests, including seeded fuzzing. Not supported yet: spread spectrum
 - Replayed on the Mac Pro's VBIOS: all tables take mode HDMI at 29700 x10 kHz; PLL dividers fb 88, ref 2, post 4.
 - Hardware: `tools/vfio-gpu-display-test.sh --take-host-display --stage M1b`, started with systemd-run (a terminal dies with the desktop).
 
+**M1c1: amdgpud as the system display (2026-12-18): PASS on hardware.**
+- driver-graphics has no page-flip or atomic ioctl: clients use SETCRTC, SETPLANE and DIRTYFB. `kms.rs`: one CRTC with a primary plane, a connector per DisplayPort path (DP-1..6) carrying what the M1a probe read (status, EDID blob, modes from `display::kms::sink_modes`, the default first).
+- SETCRTC only records the mode; the modeset runs when the first framebuffer reaches the plane (the sequence needs a surface). After that `display::kms::plane_action` picks: same buffer nothing (DIRTYFB: scanout reads VRAM), same layout a flip the CRTC takes at vblank (`page_flip_writes`), else `set_base_writes`.
+- Dumb buffers are VRAM BOs (`dumb_layout`: 64-pixel pitch, as `amdgpu_mode_dumb_create`), mapped through BAR0, shadowed by the client. A framebuffer must be a linear 32-bit VRAM BO.
+- amdgpud registers with inputd as a display when the probe found a monitor (else render only, as before): the console moves over from vesad.
+- The modeset now runs after M2-M5 (GMC, GART, rings up), not on the VBIOS's memory setup as M1b did.
+- Not done (M1c2): hotplug (connectors keep the probe at start), output off (SETCRTC without a mode leaves the last frame), tiled scanout, cursor, gamma. DP sinks: only the base EDID block is read over AUX.
+- Hardware: `tools/vfio-gpu-display-test.sh --take-host-display --stage M1c` (image `amdgpu-display-m1c`): expect "M1c RESULT: PASS" and Redox's text console on the monitor.
+- Result (06:00.0, two runs): "M1c RESULT: PASS (3840x2160@30 on DIG 5 over single-link TMDS (HDMI mode, AVI infoframe), ... scanning out a client framebuffer)"; fbcond handed over from vesad and the login console was seen on the monitor at 4K.
+- Host finding: QEMU's bus reset at VM start made pciehp on the slot's port (0000:00:03.0) report "Link Down" and mark the card inaccessible; the guest's MSI enable was then lost and M3 dma-trap saw no interrupt. The test script now unbinds pciehp from that port for the run and rebinds it at hand-back; with that the interrupts arrive and the card no longer drops off the bus at hand-back. `tools/vfio-gpu-test.sh` does not do this yet.
+- Open: "M4c cp-load: step 2 timed out" warning (run 2) and GB_ADDR_CONFIG reading back 0x10000000; neither stopped the run. Look at both in M1c2.
+
 Next:
-- M1c: KMS in driver-graphics (connectors/CRTC/plane, dumb buffers in VRAM, page flips on vblank), so cosmic-comp can use amdgpud as its display;
-- TMDS modeset for HDMI/DVI sinks behind DP++ adapters (the Mac Pro's monitor is one);
+- M1c2: scanout of radeonsi's (tiled) BOs, the cursor plane, hotplug, output off, gamma, so cosmic-comp can use amdgpud as its display;
 - check table revisions, PPLL limits, HPD GPIOs and watermark registers on the Mac Pro.
 - Linux: `dce_v6_0.c` (crtc/encoder/connector/plane, `dce_v6_0_crtc_do_set_base`),
   `atombios_crtc.c` (SetPixelClock, EnableCRTC, SetCRTC_Timing),

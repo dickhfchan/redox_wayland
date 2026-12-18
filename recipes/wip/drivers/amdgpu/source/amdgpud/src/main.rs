@@ -22,6 +22,7 @@ mod gem_meta;
 mod info;
 mod irq;
 mod jobs;
+mod kms;
 mod m1;
 mod m1_ddc;
 mod m1b;
@@ -176,6 +177,8 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
     let Some(vbios) = vbios::acquire(&mut pcid, &func, file.as_deref()) else {
         fail("no VBIOS found (ACPI VFCT, ROM BAR, --vbios)");
     };
+    // The display keeps running VBIOS tables for as long as amdgpud serves.
+    let vbios: &'static vbios::Vbios = Box::leak(Box::new(vbios));
     let image = VbiosImage::parse(&vbios.bytes).unwrap_or_else(|e| fail(&e.to_string()));
     let clocks = log_vbios(&image, &vbios.source);
 
@@ -196,7 +199,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
     }
     if m1::stop_after("M1b") {
         log::info!("amdgpud: M1a done, starting M1b (modeset and test pattern)");
-        m1b::run(&mut mmio, &mut pcid, image, found.as_ref(), &clocks);
+        m1b::run(&mut mmio, &mut pcid, image, found.first(), &clocks);
         log::info!(
             "amdgpud: M0+M1a+M1b complete; stopping as {} asks",
             m1::STOP_AFTER
@@ -223,6 +226,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid: PciFunctionHandle) -> ! {
         unique: format!("pci:{}", func.addr),
     };
     let (mut dev, facts) = info::Device::new(mmio, asic.chip, pci, clocks, m2, m3, m4, m4c);
+    dev.display = kms::Display::new(image, found, clocks);
     if let Err(e) = facts {
         log::error!("amdgpud: M5a step device-facts: FAILED: {e}");
         dev.shutdown();

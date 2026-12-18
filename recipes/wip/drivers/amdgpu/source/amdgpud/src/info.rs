@@ -84,6 +84,8 @@ pub struct Device {
     /// The last gfx fence emitted, in 64 bits (syncobj fences, M5c2b2):
     /// the ring's `last_seq` without its wraps.
     pub(crate) emitted64: u64,
+    /// The CRTC and connectors, if the probe found a monitor (M1c).
+    pub(crate) display: Option<crate::kms::Display>,
 }
 
 impl fmt::Debug for Device {
@@ -133,6 +135,7 @@ impl Device {
             progress: (0, 0),
             hang_logged: None,
             emitted64,
+            display: None,
         };
         (dev, result)
     }

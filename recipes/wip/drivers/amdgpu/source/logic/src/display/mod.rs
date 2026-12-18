@@ -19,6 +19,7 @@
 //! - [`dp`]: DisplayPort AUX, DPCD, EDID over AUX, link training.
 //! - [`ddc`], [`cea`]: EDID over bit-banged I2C for HDMI/DVI sinks, and
 //!   the HDMI vendor block.
+//! - [`kms`]: a sink's mode list, dumb buffer layout, plane updates.
 //! - [`hdmi`]: the AVI infoframe and the registers that send it.
 //! - [`modeset`]: the M1b modeset of one DP output.
 //! - [`pipe`]: LUT, cursor, FMT and interleave registers.
@@ -33,6 +34,7 @@ mod edid_timing;
 mod fixed;
 pub mod hdmi;
 pub mod hpd;
+pub mod kms;
 pub mod limits;
 pub mod mode;
 pub mod modeset;

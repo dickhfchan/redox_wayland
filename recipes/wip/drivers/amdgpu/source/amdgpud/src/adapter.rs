@@ -1,12 +1,14 @@
 //! Milestones M5a/M5b: the render node. After the self-tests (M2-M4c) the GPU
 //! stays up and amdgpud serves `display.amdgpu` through driver-graphics,
-//! with no CRTCs or connectors yet (M1 adds display). Generic DRM ioctls
+//! with a CRTC and connectors if the probe found a monitor (M1c, `kms`). Generic DRM ioctls
 //! (VERSION, GET_CAP, GEM_CLOSE, PRIME) are driver-graphics'; the amdgpu
 //! ones (`DRM_COMMAND_BASE` + nr) come to [`GraphicsAdapter::driver_ioctl`].
 //!
 //! Wire format until relibc marshals amdgpu ioctls (M5c): metadata[0] is
 //! the ioctl nr (as relibc sends it), the payload the request followed by
 //! room for the answer (see `amdgpu_logic::uapi`).
+use amdgpu_logic::display::kms::dumb_layout;
+use amdgpu_logic::display::mode::Mode;
 use amdgpu_logic::uapi::{abi, size};
 use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcState};
 use driver_graphics::kms::objects::{KmsObjectId, KmsObjects};
@@ -18,6 +20,7 @@ use syscall::{Error, EINVAL, PAGE_SIZE};
 
 use crate::gem::{self, GemBo};
 use crate::info::{self, Device};
+use crate::kms::Connector;
 use crate::{gem_meta, jobs, syncobj, vmm};
 
 /// `DRM_COMMAND_BASE`: driver ioctl numbers start here.
@@ -30,7 +33,7 @@ pub struct AmdgpuAdapter {
 }
 
 impl GraphicsAdapter for AmdgpuAdapter {
-    type Connector = ();
+    type Connector = Connector;
     type Crtc = ();
     type Plane = ();
 
@@ -50,12 +53,14 @@ impl GraphicsAdapter for AmdgpuAdapter {
     }
 
     fn render_only(&self) -> bool {
-        // No display until M1: keep VTs and the console on vesad.
-        true
+        // Without a monitor: keep VTs and the console on vesad.
+        self.dev.display.is_none()
     }
 
-    fn init(&mut self, _objects: &mut KmsObjects<Self>) {
-        // Render-only until M1: no CRTCs, planes or connectors.
+    fn init(&mut self, objects: &mut KmsObjects<Self>) {
+        if let Some(d) = &self.dev.display {
+            d.init(objects);
+        }
     }
 
     fn get_unique(&self) -> String {
@@ -67,7 +72,11 @@ impl GraphicsAdapter for AmdgpuAdapter {
     }
 
     fn dumb_buffer_config(&self) -> Option<DumbBufferConfig> {
-        None
+        // Dumb buffers sit in VRAM, which is slow to read back.
+        self.dev.display.as_ref().map(|_| DumbBufferConfig {
+            preferred_depth: 24,
+            prefer_shadow: true,
+        })
     }
 
     fn cursor_size(&self) -> Option<(u64, u64)> {
@@ -91,6 +100,16 @@ impl GraphicsAdapter for AmdgpuAdapter {
             log::warn!("amdgpud: dumb buffer {width}x{height} over {max_w}x{max_h}: refused");
             return (GemBo::host(PAGE_SIZE), 0);
         }
+        // With a display: in VRAM, where a CRTC can scan it out.
+        if self.dev.display.is_some() {
+            let acct = self.dev.accounting();
+            let placed = dumb_layout(width, height)
+                .and_then(|(pitch, size)| Some((pitch, self.dev.alloc_vram(size)?)));
+            if let Some((pitch, (bo, ptr))) = placed {
+                return (GemBo::scanout(bo, ptr, acct), pitch);
+            }
+            log::warn!("amdgpud: dumb buffer {width}x{height}: no VRAM; it cannot be shown");
+        }
         let pitch = width * 4;
         (GemBo::host(pitch as usize * height as usize), pitch)
     }
@@ -103,22 +122,53 @@ impl GraphicsAdapter for AmdgpuAdapter {
 
     fn set_crtc(
         &mut self,
-        _objects: &KmsObjects<Self>,
-        _crtc: &KmsCrtc<Self>,
-        _new_state: KmsCrtcState<Self>,
-        _connector_ids: &[KmsObjectId],
+        objects: &KmsObjects<Self>,
+        crtc: &KmsCrtc<Self>,
+        new_state: KmsCrtcState<Self>,
+        connector_ids: &[KmsObjectId],
     ) -> syscall::Result<()> {
-        Err(Error::new(EINVAL))
+        let d = self.dev.display.as_mut().ok_or(Error::new(EINVAL))?;
+        match &new_state.mode {
+            Some(i) => {
+                let sink = connector_ids
+                    .iter()
+                    .filter_map(|&id| objects.get_connector(id).ok())
+                    .find_map(|c| c.lock().ok()?.driver_data.sink)
+                    .ok_or(Error::new(EINVAL))?;
+                let mode = Mode {
+                    clock: i.clock,
+                    hdisplay: i.hdisplay.into(),
+                    hsync_start: i.hsync_start.into(),
+                    hsync_end: i.hsync_end.into(),
+                    htotal: i.htotal.into(),
+                    vdisplay: i.vdisplay.into(),
+                    vsync_start: i.vsync_start.into(),
+                    vsync_end: i.vsync_end.into(),
+                    vtotal: i.vtotal.into(),
+                    flags: i.flags,
+                };
+                d.set_mode(sink, &mode)?;
+            }
+            None => d.clear_mode(),
+        }
+        *crtc.state.lock().unwrap_or_else(|p| p.into_inner()) = new_state;
+        Ok(())
     }
 
     fn set_plane(
         &mut self,
         _objects: &KmsObjects<Self>,
-        _plane: &KmsPlane<Self>,
-        _new_plane_state: KmsPlaneState<Self>,
+        plane: &KmsPlane<Self>,
+        new_plane_state: KmsPlaneState<Self>,
         _damage: Option<Damage>,
     ) -> syscall::Result<()> {
-        Err(Error::new(EINVAL))
+        let dev = &mut self.dev;
+        let d = dev.display.as_mut().ok_or(Error::new(EINVAL))?;
+        if let Some(fb) = new_plane_state.fb.as_deref() {
+            d.show(&mut dev.mmio, fb)?;
+        }
+        *plane.state.lock().unwrap_or_else(|p| p.into_inner()) = new_plane_state;
+        Ok(())
     }
 
     fn buffer_closed(&mut self, client_id: u64, buffer: &std::sync::Arc<GemBo>) {

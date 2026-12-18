@@ -30,6 +30,7 @@ use crate::mmio::Mmio;
 use crate::steps::{self, StepResult};
 use crate::vram::{wc_flush, Vram};
 
+mod diag;
 pub(crate) mod dma;
 mod hpd;
 
@@ -122,6 +123,7 @@ pub fn run(mmio: &mut Mmio, pcid: &mut PciFunctionHandle, m2: &mut M2) -> M3 {
         park("panic");
     }));
     let irq = step("irq-vector", || irq_step(pcid));
+    log::info!("amdgpud: M3 irq-vector: {}", diag::pci_state(pcid));
     let mut mem = step("gart-map", || map_step(mmio, m2));
     let r = enable_step(mmio, m2, &mem, irq.msi);
     let mut ring = live(mmio, "ih-enable", r);
@@ -132,6 +134,9 @@ pub fn run(mmio: &mut Mmio, pcid: &mut PciFunctionHandle, m2: &mut M2) -> M3 {
     let r = dma::write_step(mmio, &mut sdma, &mut mem, &mut ring);
     live(mmio, "dma-write", r);
     let r = dma::trap_step(mmio, &irq, &mut sdma, &mut mem, &mut ring);
+    if r.is_err() {
+        diag::missing_interrupt(mmio, pcid, &mem);
+    }
     let (token, mut fences) = live(mmio, "dma-trap", r);
     let r = dma::ack_step(mmio, &irq, &mut ring, &mem, token);
     live(mmio, "ih-ack", r);

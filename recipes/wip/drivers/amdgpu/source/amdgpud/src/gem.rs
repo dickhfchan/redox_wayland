@@ -157,6 +157,26 @@ impl GemBo {
         )
     }
 
+    /// A cleared VRAM buffer for scanout (dumb buffers once the display
+    /// is up).
+    pub fn scanout(bo: VramBo, ptr: NonNull<u8>, acct: Arc<Accounting>) -> Self {
+        let size = usize::try_from(bo.bytes).unwrap_or(usize::MAX);
+        Self::new(
+            Backing::Vram { bo, ptr },
+            size,
+            Some(acct),
+            create_info(size, domain::VRAM),
+        )
+    }
+
+    /// MC address of a VRAM BO: what a CRTC scans out from.
+    pub(crate) fn vram_mc_addr(&self) -> Option<u64> {
+        match &self.backing {
+            Backing::Vram { bo, .. } => Some(bo.mc_addr),
+            _ => None,
+        }
+    }
+
     /// Where the daemon has the BO mapped (driver-graphics shares these
     /// pages with the client's mmap).
     pub fn ptr(&self) -> *mut u8 {

@@ -14,7 +14,12 @@
 # video on). The pattern stays up for HOLD seconds (default 30) before the
 # hand-back: look at the monitor.
 #
-#   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b] [seconds]
+# With --stage M1c it boots the amdgpu-display-m1c image: the whole driver,
+# with amdgpud as the system's display. Redox's console moves from the VM's
+# emulated VGA to the monitor (a dumb buffer in VRAM, a modeset when the
+# first framebuffer arrives). The console stays up for HOLD seconds.
+#
+#   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b|M1c] [seconds]
 #   (seconds: test window, default 120)
 #
 # THE HOST LOSES ITS SCREEN while this runs: 06:00.0 drives the monitor. Run
@@ -28,7 +33,9 @@
 # PASS: the run ends with "M1a RESULT: PASS" (a DP sink's DPCD and EDID read);
 # for M1b, "M1b RESULT: PASS" (link trained, CRTC counting frames) and the
 # monitor shows eight colour bars (white, yellow, cyan, green, magenta, red,
-# blue, black) over a grey ramp, inside a white border.
+# blue, black) over a grey ramp, inside a white border; for M1c, "M1c RESULT:
+# PASS" (CRTC counting frames on a client's framebuffer) and the monitor
+# shows Redox's text console.
 set -euo pipefail
 
 [ "${1:-}" = --take-host-display ] || {
@@ -42,7 +49,8 @@ if [ "${1:-}" = --stage ]; then STAGE="${2:-}"; shift 2 || true; fi
 case "${STAGE}" in
     M1a) CONFIG=amdgpu-display-test; DONE='amdgpud: M0\+M1a complete|ERROR\].*amdgpud' ;;
     M1b) CONFIG=amdgpu-display-m1b; DONE='amdgpud: M0\+M1a\+M1b complete' ;;
-    *) echo "--stage takes M1a or M1b, not '${STAGE}'" >&2; exit 1 ;;
+    M1c) CONFIG=amdgpu-display-m1c; DONE='M1c RESULT: |amdgpud: M5a stops serving|FAILED' ;;
+    *) echo "--stage takes M1a, M1b or M1c, not '${STAGE}'" >&2; exit 1 ;;
 esac
 DURATION="${1:-120}"
 HOLD="${HOLD:-30}"
@@ -58,6 +66,8 @@ GUEST_SLOT=03   # the GPU's device number on the guest's pcie.0 (bus 0, fn 0)
 QEMU_PID=""
 declare -A HOST_DRIVER RESET_METHOD
 VTCONS=""   # framebuffer consoles unbound for the run
+HP_UNBOUND=""  # pciehp taken off the slot's port for the run
+HP_PORT=""
 
 say() {
     printf '\033[1;35m[vfio-gpu-display-test]\033[0m %s\n' "$*" 2>/dev/null
@@ -179,6 +189,9 @@ give_back() {
         echo "$f" > /sys/bus/pci/drivers_probe
     done
     sleep 3
+    if [ -n "${HP_UNBOUND}" ]; then
+        echo "${HP_PORT}" > /sys/bus/pci_express/drivers/pciehp/bind && say "pciehp back on ${HP_PORT}"
+    fi
     local bad=""
     for f in ${FUNCS}; do
         [ "$(driver_of "$f")" = "${HOST_DRIVER[$f]}" ] || bad="${bad} $f($(driver_of "$f"))"
@@ -226,6 +239,18 @@ trap give_back EXIT INT TERM
 modprobe vfio_iommu_type1 allow_unsafe_interrupts=1
 echo 1 > /sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts
 modprobe vfio-pci
+# QEMU resets the card's bus when it opens the device, whatever the reset
+# methods say. pciehp on the slot's port takes the link going down for the
+# card being pulled: it marks the functions disconnected and asks QEMU to let
+# go (dmesg: "Slot(5-3): Link Down", "Relaying device request to user"). The
+# VM keeps running, but the host then drops configuration writes to the card,
+# so the MSI the guest enables never reaches it: no interrupt arrives (M3's
+# dma-trap step). Take pciehp off the port for the run.
+HP_PORT="$(basename "$(dirname "$(readlink -f "$(sysdev "${GPU}")")")"):pcie004"
+if [ -e "/sys/bus/pci_express/drivers/pciehp/${HP_PORT}" ]; then
+    echo "${HP_PORT}" > /sys/bus/pci_express/drivers/pciehp/unbind && HP_UNBOUND=1
+    say "pciehp off ${HP_PORT} for the run"
+fi
 # vfio-pci resets the functions when QEMU opens them. On this slot the bus
 # reset makes pciehp see a power fault and remove the card (dmesg: "Slot(3-3):
 # Power fault ... Card not present"), so turn resets off for the test.
@@ -267,8 +292,8 @@ for _ in $(seq "${DURATION}"); do
     fi
     # Done when amdgpud stops after the stage, or panicked
     if grep -qaE "${DONE}|amdgpu.*panicked" "${SERIAL}"; then
-        if [ "${STAGE}" = M1b ]; then
-            say "M1b done: $(grep -aoE 'M1b RESULT: [A-Z]+' "${SERIAL}" | tail -n 1). Look at the monitor; handing back in ${HOLD} s"
+        if [ "${STAGE}" != M1a ]; then
+            say "${STAGE} done: $(grep -aoE "${STAGE} RESULT: [A-Z]+" "${SERIAL}" | tail -n 1). Look at the monitor; handing back in ${HOLD} s"
             sleep "${HOLD}"
         else
             sleep 3

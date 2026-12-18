@@ -16,13 +16,14 @@ use amdgpu_logic::display::dp::atom_aux::HPD_NONE;
 use amdgpu_logic::display::dp::aux::{AuxChannel, AuxError, AuxMsg, AuxReply};
 use amdgpu_logic::display::dp::dpcd::{addr, LinkStatus, LINK_STATUS_SIZE};
 use amdgpu_logic::display::dp::xfer::dpcd_read;
+use amdgpu_logic::display::mode::Mode;
 use amdgpu_logic::display::modeset::atom_hw::AtomDisplayHw;
 use amdgpu_logic::display::modeset::seq::{modeset, pick_dig, Clocks, ModesetConfig, Output};
 use amdgpu_logic::display::modeset::{DisplayHw, ModesetError};
 use amdgpu_logic::display::regs::CRTC_OFFSETS;
 use amdgpu_logic::display::surface::{PixelFormat, Surface};
 use amdgpu_logic::display::test_pattern;
-use amdgpu_logic::display::vbios::display_clocks;
+use amdgpu_logic::display::vbios::{display_clocks, DisplayClocks};
 use amdgpu_logic::gmc::hw_init::HDP_NONSURFACE_BASE;
 use amdgpu_logic::gmc::regs::MC_VM_FB_LOCATION;
 use amdgpu_logic::gmc::vram_base_from_fb_location;
@@ -38,14 +39,14 @@ const SURFACE_OFFSET: u64 = 16 << 20;
 /// Linear surfaces: pitch in pixels a multiple of this.
 const PITCH_ALIGN_PX: u32 = 256;
 /// The CRTC this drives.
-const CRTC: u8 = 0;
+pub(crate) const CRTC: u8 = 0;
 /// mmCRTC0_CRTC_STATUS_FRAME_COUNT (add the CRTC offset).
-const CRTC_STATUS_FRAME_COUNT: u32 = 0x1BA6;
+pub(crate) const CRTC_STATUS_FRAME_COUNT: u32 = 0x1BA6;
 /// How long to watch the frame counter.
 const FRAME_WAIT: Duration = Duration::from_millis(100);
 
 /// AtomDisplayHw, logging each step.
-struct Logged<'i, 'a>(AtomDisplayHw<'i, 'a, Mmio>);
+pub(crate) struct Logged<'i, 'a>(pub AtomDisplayHw<'i, 'a, Mmio>, pub &'static str);
 
 impl AuxChannel for Logged<'_, '_> {
     fn transfer(
@@ -80,7 +81,7 @@ impl DisplayHw for Logged<'_, '_> {
     }
 
     fn step(&mut self, name: &'static str) {
-        log::info!("amdgpud: M1b step: {name}");
+        log::info!("amdgpud: {} step: {name}", self.1);
     }
 }
 
@@ -141,7 +142,42 @@ pub fn run(
     }
 }
 
-fn tmds_name(hdmi: bool) -> &'static str {
+/// The modeset of `f`'s monitor on CRTC 0 with `mode`, scanning out
+/// `surface`.
+pub(crate) fn modeset_config(
+    f: &Found,
+    mode: Mode,
+    output: Output,
+    surface: Surface,
+    dc: &DisplayClocks,
+    clocks: &info::Clocks,
+) -> Result<ModesetConfig, String> {
+    let encoder = f
+        .path
+        .encoders
+        .iter()
+        .map(|e| e.object_id)
+        .find(|&id| pick_dig(id).is_some())
+        .ok_or("the connector has no UNIPHY encoder")?;
+    Ok(ModesetConfig {
+        crtc: CRTC,
+        encoder_object_id: encoder,
+        connector_object_id: f.path.connector_object_id(),
+        hpd: f.path.hpd.map(|h| h.pin),
+        mode,
+        output,
+        surface,
+        pll: dc.ppll,
+        dp_extclk: dc.dp_extclk != 0,
+        dispclk_10khz: Some(dc.default_dispclk),
+        clocks: (clocks.engine != 0 && clocks.memory != 0).then_some(Clocks {
+            sclk: clocks.engine,
+            mclk: clocks.memory,
+        }),
+    })
+}
+
+pub(crate) fn tmds_name(hdmi: bool) -> &'static str {
     if hdmi {
         "single-link TMDS (HDMI mode, AVI infoframe)"
     } else {
@@ -157,13 +193,6 @@ fn light(
     clocks: &info::Clocks,
 ) -> Result<String, String> {
     let f = found.ok_or("M1a found no sink it can drive")?;
-    let encoder = f
-        .path
-        .encoders
-        .iter()
-        .map(|e| e.object_id)
-        .find(|&id| pick_dig(id).is_some())
-        .ok_or("the connector has no UNIPHY encoder")?;
     let dc = display_clocks(&image).map_err(|e| format!("FirmwareInfo: {e}"))?;
     let ddc = f.path.ddc.ok_or("no AUX channel")?;
     let hpd = f.path.hpd.map(|h| h.pin);
@@ -189,22 +218,8 @@ fn light(
     );
     draw(&mut bar, &surface)?;
 
-    let c = ModesetConfig {
-        crtc: CRTC,
-        encoder_object_id: encoder,
-        connector_object_id: f.path.connector_object_id(),
-        hpd,
-        mode: f.mode,
-        output: f.output,
-        surface,
-        pll: dc.ppll,
-        dp_extclk: dc.dp_extclk != 0,
-        dispclk_10khz: Some(dc.default_dispclk),
-        clocks: (clocks.engine != 0 && clocks.memory != 0).then_some(Clocks {
-            sclk: clocks.engine,
-            mclk: clocks.memory,
-        }),
-    };
+    let c = modeset_config(f, f.mode, f.output, surface, &dc, clocks)?;
+    let encoder = c.encoder_object_id;
     let how = match c.output {
         Output::Dp { link, .. } => format!("DP link {} kHz x{}", link.rate_khz, link.lanes),
         Output::Tmds { hdmi } => tmds_name(hdmi).into(),
@@ -219,13 +234,10 @@ fn light(
     );
     let mut interp = Interpreter::new(image);
     let hpd_id = hpd.unwrap_or(HPD_NONE);
-    let mut hw = Logged(AtomDisplayHw::new(
-        image,
-        &mut interp,
-        mmio,
-        ddc.i2c_id,
-        hpd_id,
-    ));
+    let mut hw = Logged(
+        AtomDisplayHw::new(image, &mut interp, mmio, ddc.i2c_id, hpd_id),
+        "M1b",
+    );
     let r = modeset(&mut hw, &c).map_err(|e| format!("modeset: {e}"))?;
     log::info!(
         "amdgpud: M1b modeset done: DIG {}, PLL {:#x}, adjusted clock {} kHz (ref {:?}, post {:?}), dividers {:?}, line buffer {}, trained {:?}",
