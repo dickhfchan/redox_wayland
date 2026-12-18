@@ -27,6 +27,7 @@ pub mod atom_args;
 pub mod bandwidth;
 pub mod cea;
 pub mod crtc;
+pub mod cursor;
 pub mod ddc;
 pub mod dp;
 pub mod edid;
@@ -43,6 +44,7 @@ pub mod pll;
 pub mod regs;
 pub mod surface;
 pub mod test_pattern;
+pub mod tiling;
 pub mod vbios;
 
 /// CRTCs on Tahiti / Pitcairn / Verde (Oland has 2).

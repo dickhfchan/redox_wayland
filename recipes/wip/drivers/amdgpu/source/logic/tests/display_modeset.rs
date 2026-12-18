@@ -19,6 +19,7 @@ use amdgpu_logic::display::modeset::{DisplayHw, ModesetError};
 use amdgpu_logic::display::pipe::reg;
 use amdgpu_logic::display::pll::PllLimits;
 use amdgpu_logic::display::surface::{PixelFormat, Surface};
+use amdgpu_logic::display::tiling::Tiling;
 use sink::Sink;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +187,7 @@ fn config(hw: &Hw) -> ModesetConfig {
             width: 1920,
             height: 1080,
             pitch: 1920 * 4,
+            tiling: Tiling::LINEAR,
         },
         pll: PllLimits {
             reference_freq: 2700,

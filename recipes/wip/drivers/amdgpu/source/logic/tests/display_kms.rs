@@ -6,6 +6,7 @@ use amdgpu_logic::display::kms::{dumb_layout, plane_action, sink_modes, PlaneAct
 use amdgpu_logic::display::limits::ModeLimits;
 use amdgpu_logic::display::mode::{flags, Mode};
 use amdgpu_logic::display::surface::{PixelFormat, Surface};
+use amdgpu_logic::display::tiling::Tiling;
 
 fn mode(clock: u32, h: [u32; 4], v: [u32; 4]) -> Mode {
     Mode {
@@ -120,6 +121,7 @@ fn surface(address: u64) -> Surface {
         width: 3840,
         height: 2160,
         pitch: 15_360,
+        tiling: Tiling::LINEAR,
     }
 }
 

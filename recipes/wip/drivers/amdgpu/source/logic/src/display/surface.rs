@@ -23,15 +23,15 @@
 //!
 //! Ported from Linux dce_v6_0.c (MIT, notice above):
 //! `dce_v6_0_crtc_do_set_base` (with `dce_v6_0_vga_enable(false)` and
-//! `dce_v6_0_grph_enable(true)`) and `dce_v6_0_page_flip`. Linear
-//! surfaces only (tiling flags 0: ARRAY_LINEAR_GENERAL, pipe config 0),
-//! little-endian (no swap). Read-modify-write registers take the value
+//! `dce_v6_0_grph_enable(true)`) and `dce_v6_0_page_flip`. Linear and
+//! tiled surfaces (see [`Tiling`]), little-endian (no swap). Read-modify-write registers take the value
 //! the daemon read. The surface checks that the DRM core would do
 //! (viewport inside the framebuffer, pitch) are done here.
 use alloc::vec;
 use alloc::vec::Vec;
 
 use super::regs::{self, grph, CRTC_OFFSETS, VGA_CONTROL};
+use super::tiling::Tiling;
 use crate::reg::{fits_40_bits, RegWrite};
 
 /// Scan-out formats DCE6 supports (DRM fourcc names).
@@ -93,6 +93,8 @@ pub struct Surface {
     pub height: u32,
     /// Bytes per line.
     pub pitch: u32,
+    /// How the pixels are laid out.
+    pub tiling: Tiling,
 }
 
 /// Register values `dce_v6_0_crtc_do_set_base` reads.
@@ -200,10 +202,7 @@ pub fn set_base_writes(
         w(regs::GRPH_SECONDARY_SURFACE_ADDRESS_HIGH, hi),
         w(regs::GRPH_PRIMARY_SURFACE_ADDRESS, lo),
         w(regs::GRPH_SECONDARY_SURFACE_ADDRESS, lo),
-        w(
-            regs::GRPH_CONTROL,
-            control | grph::ARRAY_LINEAR_GENERAL << grph::ARRAY_MODE_SHIFT,
-        ),
+        w(regs::GRPH_CONTROL, control | s.tiling.grph_control()),
         w(regs::GRPH_SWAP_CNTL, swap),
         w(regs::GRPH_LUT_10BIT_BYPASS, lut),
         w(regs::GRPH_SURFACE_OFFSET_X, 0),

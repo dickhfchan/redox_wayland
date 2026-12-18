@@ -16,6 +16,7 @@
 //! to use when neither ACPI VFCT nor the ROM BAR has one (QEMU development).
 mod adapter;
 mod client;
+mod cursor;
 mod firmware;
 mod gem;
 mod gem_meta;

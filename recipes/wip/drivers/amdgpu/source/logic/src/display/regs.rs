@@ -97,6 +97,14 @@ pub mod grph {
     pub const DEPTH_SHIFT: u32 = 0;
     pub const FORMAT_SHIFT: u32 = 8;
     pub const ARRAY_MODE_SHIFT: u32 = 20;
+    pub const ARRAY_MODE_MASK: u32 = 0xF << ARRAY_MODE_SHIFT;
+    /// Tiling fields (2D tiled surfaces) and the pipe config.
+    pub const NUM_BANKS_SHIFT: u32 = 2;
+    pub const BANK_WIDTH_SHIFT: u32 = 6;
+    pub const BANK_HEIGHT_SHIFT: u32 = 11;
+    pub const TILE_SPLIT_SHIFT: u32 = 13;
+    pub const MACRO_TILE_ASPECT_SHIFT: u32 = 18;
+    pub const PIPE_CONFIG_SHIFT: u32 = 24;
     pub const DEPTH_8BPP: u32 = 0;
     pub const DEPTH_16BPP: u32 = 1;
     pub const DEPTH_32BPP: u32 = 2;
@@ -112,6 +120,8 @@ pub mod grph {
     pub const FORMAT_ARGB2101010: u32 = 1;
     pub const FORMAT_BGRA1010102: u32 = 4;
     pub const ARRAY_LINEAR_GENERAL: u32 = 0;
+    pub const ARRAY_1D_TILED_THIN1: u32 = 2;
+    pub const ARRAY_2D_TILED_THIN1: u32 = 4;
     /// GRPH_SWAP_CNTL crossbars.
     pub const RED_CROSSBAR_SHIFT: u32 = 4;
     pub const BLUE_CROSSBAR_SHIFT: u32 = 8;

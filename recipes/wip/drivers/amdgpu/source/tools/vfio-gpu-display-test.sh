@@ -18,8 +18,12 @@
 # with amdgpud as the system's display. Redox's console moves from the VM's
 # emulated VGA to the monitor (a dumb buffer in VRAM, a modeset when the
 # first framebuffer arrives). The console stays up for HOLD seconds.
+# With --stage M1c2 it boots the amdgpu-display-m1c2 image: M1c, then
+# `amdgpu-info --kms` shows a tiled test picture (colour bars, a white frame
+# and a white diagonal) and moves a hardware cursor down the diagonal for 25
+# seconds; PASS is "M1c2 RESULT: PASS" and that picture, clean, on the monitor.
 #
-#   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b|M1c] [seconds]
+#   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b|M1c|M1c2] [seconds]
 #   (seconds: test window, default 120)
 #
 # THE HOST LOSES ITS SCREEN while this runs: 06:00.0 drives the monitor. Run
@@ -50,7 +54,10 @@ case "${STAGE}" in
     M1a) CONFIG=amdgpu-display-test; DONE='amdgpud: M0\+M1a complete|ERROR\].*amdgpud' ;;
     M1b) CONFIG=amdgpu-display-m1b; DONE='amdgpud: M0\+M1a\+M1b complete' ;;
     M1c) CONFIG=amdgpu-display-m1c; DONE='M1c RESULT: |amdgpud: M5a stops serving|FAILED' ;;
-    *) echo "--stage takes M1a, M1b or M1c, not '${STAGE}'" >&2; exit 1 ;;
+    # the client holds its picture itself, then reports
+    M1c2) CONFIG=amdgpu-display-m1c2; HOLD="${HOLD:-5}"
+        DONE='M1c2 RESULT: |M1c RESULT: FAIL|amdgpud: M5a stops serving|M[2-5][a-c]? step .*FAILED' ;;
+    *) echo "--stage takes M1a, M1b, M1c or M1c2, not '${STAGE}'" >&2; exit 1 ;;
 esac
 DURATION="${1:-120}"
 HOLD="${HOLD:-30}"

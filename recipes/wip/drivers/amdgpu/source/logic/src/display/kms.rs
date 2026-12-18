@@ -81,8 +81,8 @@ pub fn plane_action(mode_pending: bool, active: Option<&Surface>, new: &Surface)
     };
     if a == new {
         PlaneAction::Nothing
-    } else if (a.width, a.height, a.pitch, a.format)
-        == (new.width, new.height, new.pitch, new.format)
+    } else if (a.width, a.height, a.pitch, a.format, a.tiling)
+        == (new.width, new.height, new.pitch, new.format, new.tiling)
     {
         PlaneAction::Flip
     } else {

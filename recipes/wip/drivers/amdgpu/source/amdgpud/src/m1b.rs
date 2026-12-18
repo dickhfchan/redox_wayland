@@ -23,6 +23,7 @@ use amdgpu_logic::display::modeset::{DisplayHw, ModesetError};
 use amdgpu_logic::display::regs::CRTC_OFFSETS;
 use amdgpu_logic::display::surface::{PixelFormat, Surface};
 use amdgpu_logic::display::test_pattern;
+use amdgpu_logic::display::tiling::Tiling;
 use amdgpu_logic::display::vbios::{display_clocks, DisplayClocks};
 use amdgpu_logic::gmc::hw_init::HDP_NONSURFACE_BASE;
 use amdgpu_logic::gmc::regs::MC_VM_FB_LOCATION;
@@ -209,6 +210,7 @@ fn light(
         width,
         height: f.mode.vdisplay,
         pitch: pitch_px * 4,
+        tiling: Tiling::LINEAR,
     };
     log::info!(
         "amdgpud: M1b drawing {}x{} test pattern (pitch {pitch_px} px) at BAR0 {SURFACE_OFFSET:#x}, MC {:#x}",

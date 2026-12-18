@@ -255,7 +255,17 @@ There are 67 tests, including seeded fuzzing. Not supported yet: spread spectrum
 - Open: "M4c cp-load: step 2 timed out" warning (run 2) and GB_ADDR_CONFIG reading back 0x10000000; neither stopped the run. Look at both in M1c2.
 
 Next:
-- M1c2: scanout of radeonsi's (tiled) BOs, the cursor plane, hotplug, output off, gamma, so cosmic-comp can use amdgpud as its display;
+
+**M1c2a: tiled scanout and the hardware cursor (2026-12-18): PASS on hardware.**
+
+What cosmic-comp's Redox backend asks of its display: one GBM scanout BO (radeonsi: 2D tiled) added with ADDFB and shown with SETCRTC, DIRTYFB per frame, and a 64x64 dumb buffer on the cursor plane (MODE_CURSOR2).
+- logic `display/tiling.rs`: a BO's tiling flags to the GRPH_CONTROL tiling fields (linear, 1D thin, 2D thin; other array modes refused), in `Surface` and `set_base_writes`; a change of tiling is a set-base, not a flip. `display/cursor.rs`: show/move/hide writes of `dce_v6_0_crtc_cursor_set2`. Tests: `tests/display_plane.rs`.
+- amdgpud: `kms.rs` takes tiled framebuffers; `cursor.rs` and a cursor plane on the CRTC (`cursor_size` 64x64); the cursor is put back after a modeset.
+- Hardware: `tools/vfio-gpu-display-test.sh --take-host-display --stage M1c2` (image `amdgpu-display-m1c2`): `amdgpu-info --kms` shows a 1D-tiled picture it filled through the CPU (colour bars, white frame, white diagonal) and sweeps a cursor down the diagonal for 25 s. Expect "M1c2 scanout: tiled framebuffer", "M1c2 cursor:" and "[amdgpu-info] M1c2 RESULT: PASS". 2D tiling is only exercised by radeonsi (the cosmic-amdgpu image; Mesa and LLVM are built in the main tree only).
+- Result (06:00.0): "M1c2 scanout: tiled framebuffer 3840x2160 pitch 15360 ..., GRPH_CONTROL tiling bits 0x04200000 (SetBase)", 1538 cursor moves, "M1c2 RESULT: PASS (0 check(s) failed)"; bars, frame, diagonal and cursor seen clean on the monitor. 1D tiling only.
+- Not done (M1c2b): hotplug, output off, gamma (SETGAMMA is accepted and ignored).
+
+- M1c2b: hotplug, output off, gamma; then cosmic-comp on amdgpud as its display (radeonsi's 2D-tiled scanout BO);
 - check table revisions, PPLL limits, HPD GPIOs and watermark registers on the Mac Pro.
 - Linux: `dce_v6_0.c` (crtc/encoder/connector/plane, `dce_v6_0_crtc_do_set_base`),
   `atombios_crtc.c` (SetPixelClock, EnableCRTC, SetCRTC_Timing),

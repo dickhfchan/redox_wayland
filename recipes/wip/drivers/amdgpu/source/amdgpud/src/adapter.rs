@@ -12,7 +12,7 @@ use amdgpu_logic::display::mode::Mode;
 use amdgpu_logic::uapi::{abi, size};
 use driver_graphics::kms::crtc::{KmsCrtc, KmsCrtcState};
 use driver_graphics::kms::objects::{KmsObjectId, KmsObjects};
-use driver_graphics::kms::plane::{KmsPlane, KmsPlaneState};
+use driver_graphics::kms::plane::{KmsPlane, KmsPlaneState, KmsPlaneType};
 use std::sync::atomic::Ordering;
 
 use driver_graphics::{Damage, DriverClient, DumbBufferConfig, GraphicsAdapter, SyncFence};
@@ -80,7 +80,8 @@ impl GraphicsAdapter for AmdgpuAdapter {
     }
 
     fn cursor_size(&self) -> Option<(u64, u64)> {
-        None
+        let max = u64::from(amdgpu_logic::display::cursor::MAX_SIZE);
+        self.dev.display.as_ref().map(|_| (max, max))
     }
 
     fn probe_connector(
@@ -164,7 +165,9 @@ impl GraphicsAdapter for AmdgpuAdapter {
     ) -> syscall::Result<()> {
         let dev = &mut self.dev;
         let d = dev.display.as_mut().ok_or(Error::new(EINVAL))?;
-        if let Some(fb) = new_plane_state.fb.as_deref() {
+        if plane.plane_type == KmsPlaneType::Cursor {
+            d.set_cursor(&mut dev.mmio, &new_plane_state)?;
+        } else if let Some(fb) = new_plane_state.fb.as_deref() {
             d.show(&mut dev.mmio, fb)?;
         }
         *plane.state.lock().unwrap_or_else(|p| p.into_inner()) = new_plane_state;

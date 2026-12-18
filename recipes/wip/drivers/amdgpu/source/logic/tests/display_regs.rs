@@ -15,6 +15,7 @@ use amdgpu_logic::display::crtc::{
 use amdgpu_logic::display::surface::{
     page_flip_writes, set_base_writes, PixelFormat, SetBaseReads, Surface, SurfaceError,
 };
+use amdgpu_logic::display::tiling::Tiling;
 use amdgpu_logic::RegWrite;
 
 fn w(reg: u32, value: u32) -> RegWrite {
@@ -28,6 +29,7 @@ fn surface() -> Surface {
         width: 1920,
         height: 1080,
         pitch: 7680,
+        tiling: Tiling::LINEAR,
     }
 }
 
@@ -104,6 +106,7 @@ fn set_base_formats_viewport_rounding_and_lut_bypass() {
     let s = Surface {
         format: PixelFormat::Rgb565,
         pitch: 3840,
+        tiling: Tiling::LINEAR,
         ..surface()
     };
     let got = set_base_writes(0, &s, (0, 0), (1920, 1080), reads).unwrap();
@@ -134,6 +137,7 @@ fn set_base_rejects_bad_surfaces() {
     assert_eq!(
         set(&Surface {
             pitch: 7681,
+            tiling: Tiling::LINEAR,
             ..surface()
         }),
         Err(SurfaceError::BadPitch)
@@ -141,6 +145,7 @@ fn set_base_rejects_bad_surfaces() {
     assert_eq!(
         set(&Surface {
             pitch: 4000,
+            tiling: Tiling::LINEAR,
             ..surface()
         }),
         Err(SurfaceError::BadPitch)

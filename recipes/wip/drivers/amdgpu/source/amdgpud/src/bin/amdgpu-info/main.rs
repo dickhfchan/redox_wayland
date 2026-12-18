@@ -19,6 +19,8 @@ use syscall::CallFlags;
 mod defer;
 mod gem;
 mod harden;
+mod kms;
+mod kms_abi;
 mod submit;
 
 const NODE: &str = "/scheme/display.amdgpu/1";
@@ -406,6 +408,22 @@ fn main() {
     if !wait_for_node(&mut out) {
         out.say("RESULT: FAIL");
         std::process::exit(1);
+    }
+    // `--kms [vt] [seconds]`: only the on-screen test (M1c2)
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--kms") {
+        let vt = args.get(2).map_or("2", String::as_str);
+        let secs = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(20);
+        // let the console take the display over from vesad first: its
+        // own SETCRTC on this VT would replace the picture
+        thread::sleep(Duration::from_secs(8));
+        kms::run(&mut out, vt, Duration::from_secs(secs));
+        let verdict = if out.failed == 0 { "PASS" } else { "FAIL" };
+        out.say(&format!(
+            "M1c2 RESULT: {verdict} ({} check(s) failed)",
+            out.failed
+        ));
+        std::process::exit(i32::from(out.failed != 0));
     }
     let fd = match File::open(NODE) {
         Ok(f) => f,

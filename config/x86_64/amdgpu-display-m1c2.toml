@@ -1,0 +1,25 @@
+# Display image for amdgpud's M1c2 (tiled scanout, hardware cursor) on the
+# Mac Pro's display FirePro (VFIO):
+#   make image CONFIG_NAME=amdgpu-display-m1c2 ...
+#   sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-display-test.sh --take-host-display --stage M1c2
+# The M1c image, plus `amdgpu-info --kms`: once the console is on amdgpud
+# it shows a tiled test picture on the console's VT and moves a hardware
+# cursor down its diagonal for 25 seconds, then writes
+# "[amdgpu-info] M1c2 RESULT: PASS|FAIL" to the serial console.
+
+include = ["amdgpu-display-m1c.toml"]
+
+[[files]]
+path = "/usr/lib/init.d/90_amdgpu-kms.service"
+data = """
+[unit]
+description = "amdgpu on-screen test (amdgpu-info --kms)"
+requires_weak = [
+    "00_pcid-spawner.service",
+]
+
+[service]
+cmd = "/usr/bin/amdgpu-info"
+args = ["--kms", "2", "25"]
+type = "oneshot_async"
+"""

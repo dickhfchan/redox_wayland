@@ -5,9 +5,10 @@
 //! needs a surface to scan out). Later framebuffers of the same layout
 //! are page flips, which the CRTC takes at vblank.
 //!
-//! Framebuffers must be linear BOs in VRAM: dumb buffers are. Not yet:
-//! hotplug (the connectors keep what the probe at start found), tiled
-//! scanout, the cursor plane, gamma, and turning the output off.
+//! Framebuffers must be BOs in VRAM, linear (dumb buffers) or tiled as
+//! radeonsi lays out a scanout surface (M1c2); the cursor plane is in
+//! `cursor`. Not yet: hotplug (the connectors keep what the probe at
+//! start found), gamma, and turning the output off.
 use std::time::Duration;
 
 use amdgpu_logic::atom::{Interpreter, VbiosImage};
@@ -21,14 +22,17 @@ use amdgpu_logic::display::regs::{self, CRTC_OFFSETS, VGA_CONTROL};
 use amdgpu_logic::display::surface::{
     page_flip_writes, set_base_writes, PixelFormat, SetBaseReads, Surface,
 };
+use amdgpu_logic::display::tiling::Tiling;
 use amdgpu_logic::display::vbios::{display_clocks, display_paths, DisplayClocks};
 use amdgpu_logic::uapi::gem_meta::BoMeta;
 use driver_graphics::kms::connector::{modeinfo_for_size, KmsConnectorDriver, KmsConnectorStatus};
 use driver_graphics::kms::framebuffer::KmsFramebuffer;
 use driver_graphics::kms::objects::KmsObjects;
+use driver_graphics::kms::plane::KmsPlaneState;
 use syscall::{Error, EINVAL, EIO};
 
 use crate::adapter::AmdgpuAdapter;
+use crate::cursor;
 use crate::info;
 use crate::m1::{self, Found};
 use crate::m1b::{self, Logged, CRTC, CRTC_STATUS_FRAME_COUNT};
@@ -42,8 +46,6 @@ const TYPE_DRIVER: u32 = 1 << 6;
 /// DRM_FORMAT_XRGB8888 / ARGB8888 (alpha is ignored on the primary plane).
 const FOURCC_XR24: u32 = 0x3432_5258;
 const FOURCC_AR24: u32 = 0x3432_5241;
-/// AMDGPU_TILING_ARRAY_MODE: bits 0..3; 0 and 1 are the linear modes.
-const TILING_ARRAY_MODE_MASK: u64 = 0xF;
 /// How long to watch the frame counter after the first modeset.
 const FRAME_WAIT: Duration = Duration::from_millis(100);
 
@@ -72,6 +74,10 @@ pub struct Display {
     running: Option<(Mode, usize)>,
     /// The surface scanned out.
     active: Option<Surface>,
+    /// What the cursor plane shows.
+    cursor: Option<cursor::Shown>,
+    /// Whether a tiled framebuffer was logged yet.
+    said_tiled: bool,
 }
 
 impl Display {
@@ -107,12 +113,14 @@ impl Display {
             pending: None,
             running: None,
             active: None,
+            cursor: None,
+            said_tiled: false,
         })
     }
 
     /// The CRTC, its plane and the connectors.
     pub fn init(&self, objects: &mut KmsObjects<AmdgpuAdapter>) {
-        let (crtc, _plane) = objects.add_crtc((), (), (), (), None);
+        let (crtc, _plane) = objects.add_crtc((), (), (), (), Some(((), ())));
         for (n, &path) in self.ports.iter().enumerate() {
             let sink = self.sinks.iter().position(|s| s.index == path);
             let id = objects.add_connector(Connector { sink }, (), &[crtc]);
@@ -228,7 +236,43 @@ impl Display {
         for w in writes {
             mmio.wreg(w.reg, w.value);
         }
+        if !surface.tiling.is_linear() && !self.said_tiled {
+            self.said_tiled = true;
+            log::info!(
+                "amdgpud: M1c2 scanout: tiled framebuffer {}x{} pitch {} at MC {:#x}, GRPH_CONTROL tiling bits {:#010x} ({action:?})",
+                surface.width,
+                surface.height,
+                surface.pitch,
+                surface.address,
+                surface.tiling.grph_control()
+            );
+        }
         self.active = Some(surface);
+        Ok(())
+    }
+
+    /// Put the cursor plane in `state`: an image at a position, or off.
+    pub fn set_cursor(
+        &mut self,
+        mmio: &mut Mmio,
+        state: &KmsPlaneState<AmdgpuAdapter>,
+    ) -> syscall::Result<()> {
+        let wanted = cursor::wanted(state)?;
+        if wanted == self.cursor {
+            return Ok(());
+        }
+        cursor::apply(mmio, wanted.as_ref())?;
+        if self.cursor.is_none() {
+            if let Some((image, pos)) = &wanted {
+                log::info!(
+                    "amdgpud: M1c2 cursor: {}x{} at MC {:#x} shown at {pos:?}",
+                    image.width,
+                    image.height,
+                    image.address
+                );
+            }
+        }
+        self.cursor = wanted;
         Ok(())
     }
 
@@ -244,6 +288,10 @@ impl Display {
                 self.pending = None;
                 self.running = Some((mode, sink));
                 self.active = Some(surface);
+                // dce_v6_0_cursor_reset: the tables leave the cursor off
+                if self.cursor.is_some() {
+                    cursor::apply(mmio, self.cursor.as_ref())?;
+                }
                 Ok(())
             }
             Err(msg) => {
@@ -311,7 +359,7 @@ fn light(
     ))
 }
 
-/// The scanout surface of a framebuffer: a linear 32-bit BO in VRAM.
+/// The scanout surface of a framebuffer: a 32-bit BO in VRAM.
 fn surface_of(fb: &KmsFramebuffer<AmdgpuAdapter>) -> syscall::Result<Surface> {
     let refuse = |why: &str| {
         log::warn!(
@@ -335,14 +383,14 @@ fn surface_of(fb: &KmsFramebuffer<AmdgpuAdapter>) -> syscall::Result<Surface> {
         .meta
         .lock()
         .map_or(0, |m: std::sync::MutexGuard<'_, BoMeta>| m.tiling_info);
-    if tiling & TILING_ARRAY_MODE_MASK > 1 {
-        return Err(refuse("its buffer is tiled (not supported yet)"));
-    }
+    let tiling = Tiling::from_flags(tiling)
+        .ok_or_else(|| refuse("its tiling is not one a CRTC scans out"))?;
     Ok(Surface {
         address,
         format: PixelFormat::Xrgb8888,
         width: fb.width,
         height: fb.height,
         pitch: fb.pitch,
+        tiling,
     })
 }
