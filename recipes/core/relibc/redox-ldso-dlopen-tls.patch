@@ -1,0 +1,67 @@
+--- a/src/ld_so/linker.rs
++++ b/src/ld_so/linker.rs
+@@ -979,9 +979,12 @@
+ 
+         self.next_object_id += 1;
+ 
+-        if let Some(master) = tcb_master {
++        if let Some(mut master) = tcb_master {
+             if !dlopened {
+                 self.tls_size = master.offset; // => aligned ph.p_memsz
++            } else {
++                // No place in the static TLS block: see `Master::DYNAMIC`
++                master.offset = Master::DYNAMIC;
+             }
+ 
+             tcb_masters.push(master);
+--- a/src/ld_so/tcb.rs
++++ b/src/ld_so/tcb.rs
+@@ -26,11 +26,22 @@
+     /// Length of initial data in bytes
+     pub image_size: usize,
+     pub segment_size: usize,
+-    /// Offset in TLS to copy initial data to
++    /// Offset in TLS to copy initial data to; [`Master::DYNAMIC`] for an
++    /// object loaded with `dlopen`
+     pub offset: usize,
+ }
+ 
+ impl Master {
++    /// The `offset` of an object loaded with `dlopen`: it has no place in the
++    /// static TLS block, `__tls_get_addr` allocates its block in each thread
++    /// that uses it.
++    pub const DYNAMIC: usize = usize::MAX;
++
++    /// Whether the object's TLS lives in the static TLS block
++    pub fn is_static(&self) -> bool {
++        self.offset != Self::DYNAMIC
++    }
++
+     /// The initial data for this TLS region
+     pub unsafe fn data(&self) -> &'static [u8] {
+         unsafe { slice::from_raw_parts(self.ptr, self.image_size) }
+@@ -158,7 +169,7 @@
+             && let Some(masters) = self.masters()
+         {
+             for (i, master) in masters.iter().skip(self.num_copied_masters).enumerate() {
+-                if master.image_size == 0 {
++                if master.image_size == 0 || !master.is_static() {
+                     continue;
+                 }
+ 
+@@ -233,7 +244,14 @@
+             let mut dtv = vec![ptr::null_mut(); n];
+ 
+             if let Some(masters) = self.masters() {
+-                for (i, master) in masters.iter().enumerate() {
++                for (i, master) in masters.iter().enumerate().take(n) {
++                    if !master.is_static() {
++                        // Left null: `__tls_get_addr` allocates it. Given a
++                        // place in the static block, as before, the TLS of
++                        // all `dlopen`ed objects overlapped in a thread that
++                        // set its DTV up after the `dlopen`.
++                        continue;
++                    }
+                     let tls = unsafe { self.tls().unwrap() };
+                     let offset = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+                         // x86{_64} TLS layout is backwards

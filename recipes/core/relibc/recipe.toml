@@ -48,6 +48,12 @@ patches = [
     # address kept its link-time value; mimalloc programs such as pop-launcher
     # crashed in their first constructor)
     "redox-ldso-tls-reloc.patch",
+    # ld.so: the TLS of dlopen'ed objects is allocated by __tls_get_addr in
+    # every thread. A thread that set its DTV up after the dlopen put them all
+    # at one place in its static block instead, so their thread-locals shared
+    # memory (Mesa's current GL context with radeonsi's: wgpu clients such as
+    # cosmic-app-library crashed in eglMakeCurrent on their render thread)
+    "redox-ldso-dlopen-tls.patch",
     # fork: the child's address space is selected through an fd opened after the
     # file table is copied for the child. Opened before, the copy kept it open and
     # the kernel had not switched the child over when its signal state was set up:
