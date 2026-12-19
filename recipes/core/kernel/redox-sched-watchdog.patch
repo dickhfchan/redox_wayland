@@ -1,0 +1,206 @@
+diff --git a/src/context/context.rs b/src/context/context.rs
+index ab062c0c..834dac98 100644
+--- a/src/context/context.rs
++++ b/src/context/context.rs
+@@ -146,6 +146,8 @@ pub struct Context {
+     pub syscall_tail: SyscallFrame,
+     /// Context should wake up at specified time
+     pub wake: Option<u128>,
++    /// DIAGNOSTIC: last futex address waited on (userspace virtual).
++    pub dbg_futex_addr: usize,
+     /// The architecture specific context
+     pub arch: arch::Context,
+     /// Kernel FX - used to store SIMD and FPU registers on context switch
+@@ -238,6 +240,7 @@ impl Context {
+             syscall_head: SyscallFrame::Free(RaiiFrame::allocate()?),
+             syscall_tail: SyscallFrame::Free(RaiiFrame::allocate()?),
+             wake: None,
++            dbg_futex_addr: 0,
+             arch: arch::Context::new(),
+             kfx: super::arch::new_kfx()?,
+             kstack,
+diff --git a/src/context/mod.rs b/src/context/mod.rs
+index fe9f51ac..601ad360 100644
+--- a/src/context/mod.rs
++++ b/src/context/mod.rs
+@@ -66,6 +66,8 @@ pub mod signal;
+ /// Timeout handling
+ pub mod timeout;
+ 
++pub mod watchdog;
++
+ pub use self::switch::switch_finish_hook;
+ 
+ /// Maximum context files
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 044e4667..28b0b8a9 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -316,6 +316,14 @@ fn schedule(
+             }
+         });
+ 
++        // Timers whose context was locked elsewhere are still due. Put them back in the run
++        // queue so the next schedule() retries them: `timers` is cleared on the next call, so
++        // leaving them there would lose the timeout and leave the context blocked forever.
++        if !timers.is_empty() {
++            let mut run_queue = percpu.switch_internals.run_queue.lock();
++            run_queue.timers.extend(timers.drain(..));
++        }
++
+         // Drain from percpu
+         {
+             let mut local_wake = percpu.switch_internals.local_wakeup_list.borrow_mut();
+diff --git a/src/context/timeout.rs b/src/context/timeout.rs
+index 1387f42e..e82afc41 100644
+--- a/src/context/timeout.rs
++++ b/src/context/timeout.rs
+@@ -51,6 +51,7 @@ pub fn register(
+ pub fn trigger(token: &mut CleanLockToken) {
+     let mono = time::monotonic(token);
+     let real = time::realtime(token);
++    crate::context::watchdog::scan(mono, token);
+ 
+     let mut i = 0;
+     loop {
+diff --git a/src/context/watchdog.rs b/src/context/watchdog.rs
+new file mode 100644
+index 00000000..e28cd8dd
+--- /dev/null
++++ b/src/context/watchdog.rs
+@@ -0,0 +1,125 @@
++//! DIAGNOSTIC (not for upstream): report userspace contexts that are runnable but are not
++//! scheduled. Run from the BSP timer interrupt every `PERIOD_NS`; a context is reported when it
++//! is runnable, not running, and its `switch_time` is unchanged since the previous scan.
++
++use alloc::vec::Vec;
++use core::sync::atomic::Ordering;
++
++use crate::{
++    cpu_set::LogicalCpuId,
++    percpu::get_percpu_block,
++    sync::CleanLockToken,
++};
++
++const PERIOD_NS: u128 = 500_000_000;
++
++struct State {
++    last_scan: u128,
++    dumped: bool,
++    // (context pointer, switch_time) of runnable, not-running contexts seen in the last scan
++    seen: Vec<(usize, u128)>,
++}
++
++static STATE: spin::Mutex<State> = spin::Mutex::new(State {
++    last_scan: 0,
++    dumped: false,
++    seen: Vec::new(),
++});
++
++pub fn scan(now: u128, token: &mut CleanLockToken) {
++    let Some(mut state) = STATE.try_lock() else {
++        return;
++    };
++    if now.saturating_sub(state.last_scan) < PERIOD_NS {
++        return;
++    }
++    state.last_scan = now;
++
++    let Some(mut list) = contexts_try(token) else {
++        return;
++    };
++    let (list, mut token) = list.token_split();
++
++    // Once, 45 s after boot: every xhcid/usbhidd thread with what it is blocked on.
++    if !state.dumped && now > 45_000_000_000 {
++        state.dumped = true;
++        for context_ref in list.iter() {
++            let Some(c) = context_ref.try_read(token.token()) else {
++                println!("WATCHDOG dump: <locked context>");
++                continue;
++            };
++            if !(c.name.contains("xhcid") || c.name.contains("usbhid")) {
++                continue;
++            }
++            println!(
++                "WATCHDOG dump {} id={} status={:?} reason={} running={} cpu={:?} futex={:#x} wake={:?} since_ms={}",
++                c.name,
++                c.debug_id,
++                c.status,
++                c.status_reason,
++                c.running,
++                c.cpu_id.map(|id| id.get()),
++                c.dbg_futex_addr,
++                c.wake.map(|w| w as i128 - now as i128),
++                now.saturating_sub(c.switch_time) / 1_000_000,
++            );
++        }
++    }
++
++    let mut seen = Vec::new();
++    for context_ref in list.iter() {
++        let Some(c) = context_ref.try_read(token.token()) else {
++            continue;
++        };
++        if c.userspace
++            && c.status.is_soft_blocked()
++            && c.wake.is_some_and(|w| now > w + 100_000_000)
++        {
++            println!(
++                "WATCHDOG overdue-timer {} id={} reason={} overdue_ms={} cpu={:?}",
++                c.name,
++                c.debug_id,
++                c.status_reason,
++                (now - c.wake.unwrap()) / 1_000_000,
++                c.cpu_id.map(|id| id.get()),
++            );
++        }
++        if !c.userspace || !c.status.is_runnable() || c.running {
++            continue;
++        }
++        let ptr = alloc::sync::Arc::as_ptr(&context_ref.0) as usize;
++        let key = (ptr, c.switch_time);
++        if state.seen.contains(&key) {
++            let cpu = c.cpu_id.map(|id| id.get());
++            let (qlen, idle) = cpu
++                .and_then(|id| get_percpu_block(LogicalCpuId::new(id)))
++                .map(|p| {
++                    (
++                        p.switch_internals.queue_len.load(Ordering::Relaxed),
++                        p.stats.get_state() as u8,
++                    )
++                })
++                .unwrap_or((usize::MAX, u8::MAX));
++            println!(
++                "WATCHDOG stranded {} id={} cpu={:?} queued={} sched={} wake={:?} age_ms={} cpu_qlen={} cpu_state={}",
++                c.name,
++                c.debug_id,
++                cpu,
++                c.queue_key.is_some(),
++                c.currently_scheduled,
++                c.wake.map(|w| w as i128 - now as i128),
++                now.saturating_sub(c.switch_time) / 1_000_000,
++                qlen,
++                idle,
++            );
++        }
++        seen.push(key);
++    }
++    state.seen = seen;
++}
++
++fn contexts_try(
++    token: &mut CleanLockToken,
++) -> Option<crate::sync::RwLockReadGuard<'_, crate::sync::L2, alloc::collections::BTreeSet<super::ContextRef>>> {
++    super::CONTEXTS.try_read(token.downgrade::<crate::sync::L1>())
++}
+--- a/src/syscall/futex.rs
++++ b/src/syscall/futex.rs
+@@ -168,6 +168,7 @@
+                     {
+                         return Err(Error::new(EINTR));
+                     }
++                    context.dbg_futex_addr = addr;
+                     context.block("futex");
+                     // Do not return early until rollback handled
+                 }

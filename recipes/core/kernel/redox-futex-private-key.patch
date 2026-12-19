@@ -1,0 +1,106 @@
+--- a/src/syscall/futex.rs
++++ b/src/syscall/futex.rs
+@@ -32,9 +32,25 @@
+ 
+ use super::usercopy::UserSlice;
+ 
+-// Physical address used as key, required if synchronizing across address spaces
+-// (necessitates MAP_SHARED since CoW would invalidate this address).
+-type FutexList = HashMap<PhysicalAddress, Vec<FutexEntry>>;
++/// What waiters and wakers of one futex agree on.
++#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
++enum FutexKey {
++    /// Shared or borrowed memory: the frame, which every address space that maps it sees.
++    Frame(PhysicalAddress),
++    /// Private (copy-on-write) memory: the address space and the virtual address.
++    ///
++    /// Not the frame: a fork makes the page copy-on-write again, and the next write to it moves
++    /// the address to a new frame. A thread that was already waiting had registered under the
++    /// old one; the wake looked under the new one, woke nobody, and the waiter slept forever
++    /// (a thread waiting for a mutex, a channel or an unpark in a process that forks: xhcid
++    /// spawning a HID driver, a shell running a pipeline).
++    ///
++    /// The waiter keeps its address space alive, so the pointer names it for as long as an entry
++    /// exists.
++    Private(usize, usize),
++}
++
++type FutexList = HashMap<FutexKey, Vec<FutexEntry>>;
+ 
+ pub struct FutexEntry {
+     // Context to wake up, and compare address spaces.
+@@ -119,6 +135,13 @@
+     let target_physaddr = validate_and_translate_virt(&addr_space_guard, target_virtaddr)
+         .ok_or(Error::new(EFAULT))?;
+ 
++    // `needs_correction` is true exactly for private memory (Provider::Allocated)
++    let key = if needs_correction {
++        FutexKey::Private(Arc::as_ptr(&current_addrsp) as usize, addr)
++    } else {
++        FutexKey::Frame(target_physaddr)
++    };
++
+     match op {
+         // TODO: FUTEX_WAIT_MULTIPLE?
+         FUTEX_WAIT | FUTEX_WAIT64 => {
+@@ -149,11 +172,10 @@
+                     // Do not return early until rollback handled
+                 }
+ 
+-                // Target target_physaddr
+                 let futexes = FUTEXES.lock(token.token());
+                 let (mut futexes, mut lock_token) = futexes.into_split();
+                 futexes
+-                    .entry(target_physaddr)
++                    .entry(key)
+                     .or_insert_with(Vec::new)
+                     .push(FutexEntry {
+                         context_lock: Arc::downgrade(&context_lock),
+@@ -208,12 +230,15 @@
+ 
+                 drop(addr_space_guard);
+ 
+-                if new_target_physaddr.is_none_or(|new| new != target_physaddr)
+-                    || fetched != expected
+-                {
++                // A frame key no longer names the memory if the address moved to another frame;
++                // a private key does not depend on the frame (the value was read from the new one)
++                let moved = match key {
++                    FutexKey::Frame(frame) => new_target_physaddr != Some(frame),
++                    FutexKey::Private(..) => new_target_physaddr.is_none(),
++                };
++                if moved || fetched != expected {
+                     // The value or physical address is changed before switching, rollback
+-                    // TODO: Changing physical address should still be allowed, but our futex can't handle remap
+-                    if let Entry::Occupied(futexes_entry) = futexes.entry(target_physaddr) {
++                    if let Entry::Occupied(futexes_entry) = futexes.entry(key) {
+                         if let Some(futex) = remove_futex_entry(futexes_entry) {
+                             drop(futexes);
+                             if let Some(ctx) = futex.context_lock.upgrade() {
+@@ -241,7 +266,7 @@
+             let awaken_by_futex_wake = {
+                 let mut futexes_lock = FUTEXES.lock(token.token());
+                 let (futexes_map, _) = futexes_lock.token_split();
+-                match futexes_map.entry(target_physaddr) {
++                match futexes_map.entry(key) {
+                     Entry::Occupied(futexes) => remove_futex_entry(futexes).is_none(),
+                     Entry::Vacant(_) => true,
+                 }
+@@ -278,7 +303,7 @@
+                 let mut futexes_map = FUTEXES.lock(token.token());
+                 let (futexes_map, mut token) = futexes_map.token_split();
+ 
+-                if let Entry::Occupied(mut futexes_entry) = futexes_map.entry(target_physaddr) {
++                if let Entry::Occupied(mut futexes_entry) = futexes_map.entry(key) {
+                     let futexes = futexes_entry.get_mut();
+                     // TODO: Use something like retain, once it is possible to tell it when to stop iterating...
+                     while !futexes.is_empty() && woken < val {
+@@ -303,7 +328,7 @@
+ }
+ 
+ fn remove_futex_entry(
+-    mut futexes_entry: OccupiedEntry<'_, PhysicalAddress, Vec<FutexEntry>>,
++    mut futexes_entry: OccupiedEntry<'_, FutexKey, Vec<FutexEntry>>,
+ ) -> Option<FutexEntry> {
+     let current_lock = context::current();
+     let futexes = futexes_entry.get_mut();

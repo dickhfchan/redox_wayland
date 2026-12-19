@@ -294,7 +294,9 @@ run() {
 say "BEGIN phase $phase"
 case "$phase" in
 pre)
-    say "display schemes: $(ls /scheme | tr '\n' ' ')"
+    # Under the watchdog like the tests: listing /scheme asks every scheme, and
+    # one that does not answer would hold the session up for good
+    run schemes 20 bash -c 'echo "display schemes: $(ls /scheme | tr "\n" " ")"'
     # The name server relibc uses: the one DHCP gave, once dhcpd has run
     run net-dns 5 cat /etc/net/dns
     # The network stack end to end (DNS, TCP, TLS): retried while DHCP may still be running
@@ -312,6 +314,8 @@ pre)
     run poll-test 60 poll-test
     run spawn-test 60 spawn-test
     run spawn-test2 60 spawn-test2
+    # A thread waiting on a futex is still woken after the process forks
+    run futex-fork 60 futex-fork-test
     run coreutils-smoke 180 coreutils-smoke
     ;;
 session)

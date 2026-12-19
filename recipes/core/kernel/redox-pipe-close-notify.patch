@@ -1,0 +1,49 @@
+diff --git a/src/scheme/pipe.rs b/src/scheme/pipe.rs
+index d31671a1..a0b15bef 100644
+--- a/src/scheme/pipe.rs
++++ b/src/scheme/pipe.rs
+@@ -135,7 +135,7 @@ impl KernelScheme for PipeScheme {
+         let can_remove = if is_write_not_read {
+             pipe.writer_is_alive.store(false, Ordering::SeqCst);
+             event::trigger(scheme_id, key, EVENT_READ | EVENT_HUP, token);
+-            pipe.read_condition.notify(token);
++            pipe.notify_closed(&pipe.read_condition, token);
+ 
+             !pipe.reader_is_alive.load(Ordering::SeqCst)
+         } else {
+@@ -146,7 +146,7 @@ impl KernelScheme for PipeScheme {
+                 EVENT_WRITE | EVENT_ERR,
+                 token,
+             );
+-            pipe.write_condition.notify(token);
++            pipe.notify_closed(&pipe.write_condition, token);
+ 
+             !pipe.writer_is_alive.load(Ordering::SeqCst)
+         };
+@@ -529,3 +529,26 @@ pub struct Pipe {
+     has_run_dup: AtomicBool,
+     fd_queue: Mutex<L1, VecDeque<Arc<LockedFileDescription>>>,
+ }
++
++impl Pipe {
++    /// Wake the waiters of `condition` after `reader_is_alive` or `writer_is_alive` was cleared.
++    ///
++    /// A waiter checks the flag and joins the wait list while it holds `queue` (bytes) or
++    /// `fd_queue` (file descriptors). Notified without those locks, a waiter on another CPU that
++    /// had just seen the other end alive joined the list after the notify and slept forever: a
++    /// reader never got end-of-file though the writer had exited (the last stages of a shell
++    /// pipeline hung). Taking each lock before notifying means such a waiter is on the list by
++    /// then; one that comes later sees the flag.
++    fn notify_closed(&self, condition: &WaitCondition, token: &mut CleanLockToken) {
++        {
++            let guard = self.queue.lock(token.token());
++            let (_guard, mut token) = guard.into_split();
++            condition.notify_locked(token.token());
++        }
++        {
++            let guard = self.fd_queue.lock(token.token());
++            let (_guard, mut token) = guard.into_split();
++            condition.notify_locked(token.token());
++        }
++    }
++}

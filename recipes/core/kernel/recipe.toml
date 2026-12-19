@@ -3,6 +3,24 @@ description = "The Redox microkernel"
 
 [source]
 git = "https://gitlab.redox-os.org/redox-os/kernel.git"
+# Pinned to the revision the patch was made against
+rev = "85743b656f69ced98f0236d08f284ef12f2620ab"
+patches = [
+    # futex: key waiters on private memory by address space and virtual address,
+    # not by frame. A fork makes the page copy-on-write again and the next write
+    # moves it to a new frame, so the wake missed every thread already waiting
+    # (threads asleep for good in any process that forks: xhcid, shells, ...)
+    "redox-futex-private-key.patch",
+    # Scheduler: timers whose context was locked when they came due are put back
+    # instead of being dropped. Plus the DIAGNOSTIC watchdog (not for upstream):
+    # serial reports of runnable contexts that are not scheduled, overdue timed
+    # waits, and one dump of the xhcid/usbhidd threads 45 s after boot
+    "redox-sched-watchdog.patch",
+    # pipe: notify the waiters of a closed end under the pipe's locks. Without
+    # them a reader that had just seen the writer alive missed the notify and
+    # never got end-of-file (the last stages of a shell pipeline hung)
+    "redox-pipe-close-notify.patch",
+]
 
 [build]
 template = "custom"
