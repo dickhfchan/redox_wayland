@@ -1,0 +1,68 @@
+--- a/src/ld_so/linker.rs
++++ b/src/ld_so/linker.rs
+@@ -767,8 +767,8 @@
+                 }
+ 
+                 tcb.append_masters(tcb_masters);
+-                // Copy the master data into the static TLS block.
+-                tcb.copy_masters().map_err(|_| DlError::Malformed)?;
++                // The master data is copied into the static TLS block after
++                // the objects are relocated (below).
+                 tcb.activate(
+                     #[cfg(target_os = "redox")]
+                     Some(thr_fd),
+@@ -791,6 +791,22 @@
+             obj.relocate(objects_data[i].as_deref(), resolve).unwrap();
+         }
+ 
++        if !dlopened {
++            // Copy the master data into the static TLS block, now that it is
++            // relocated. Copied before, a thread-local initialised with an
++            // address (`_Thread_local int *p = &x;`) kept its link-time value
++            // in the main thread of a position-independent program: mimalloc's
++            // default heap pointer is one, and programs using it crashed in
++            // their first constructor. Other threads copy the masters later
++            // and were not affected.
++            unsafe {
++                Tcb::current()
++                    .expect("failed to get current tcb")
++                    .copy_masters()
++                    .map_err(|_| DlError::Malformed)?;
++            }
++        }
++
+         for obj in &new_objects {
+             // SAFETY: `obj` and its dependencies have been successfuly loaded.
+             unsafe {
+--- a/tests/expected/bins_dynamic/tls.stdout
++++ b/tests/expected/bins_dynamic/tls.stdout
+@@ -1,2 +1,4 @@
+ 0 == 0
+ 1 == 1
++1 == 1
++7 == 7
+--- a/tests/expected/bins_static/tls.stdout
++++ b/tests/expected/bins_static/tls.stdout
+@@ -1,2 +1,4 @@
+ 0 == 0
+ 1 == 1
++1 == 1
++7 == 7
+--- a/tests/tls.c
++++ b/tests/tls.c
+@@ -3,8 +3,15 @@
+ _Thread_local int tbss = 0;
+ _Thread_local int tdata = 1;
+ 
++// Initialised with an address: the loader has to relocate the TLS image
++// before it copies it into the main thread's block
++static int target = 7;
++_Thread_local int *tptr = &target;
++
+ int main(void) {
+     printf("%d == 0\n", tbss);
+     printf("%d == 1\n", tdata);
++    printf("%d == 1\n", tptr == &target);
++    printf("%d == 7\n", *tptr);
+     return 0;
+ }

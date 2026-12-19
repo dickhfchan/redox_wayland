@@ -43,6 +43,11 @@ patches = [
     # slot its relibc table thought free, and its next open/dup there failed with EEXIST
     # (cosmic-panel's dock applets)
     "redox-fork-filetable-race.patch",
+    # ld.so: copy the TLS initial image into the main thread's block after the
+    # objects are relocated, not before (a thread-local initialised with an
+    # address kept its link-time value; mimalloc programs such as pop-launcher
+    # crashed in their first constructor)
+    "redox-ldso-tls-reloc.patch",
 ]
 
 [build]
