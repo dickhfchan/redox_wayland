@@ -19,6 +19,49 @@ index 127b87e..bc98f0d 100644
      {
          window_settings.platform_specific.application_id = App::APP_ID.to_string();
      }
+diff --git a/src/app/cosmic.rs b/src/app/cosmic.rs
+--- a/src/app/cosmic.rs
++++ b/src/app/cosmic.rs
+@@ -522,14 +522,16 @@
+         // popup pipeline. Drained before the creation queue so a
+         // destroy-then-recreate (a second right-click reusing the same id)
+         // keeps its order.
+-        #[cfg(all(wayland_platform, target_os = "linux"))]
++        // Redox too (and the two gates below): the right-click menu of text
++        // widgets is such a popup, and nothing else drains these queues
++        #[cfg(all(wayland_platform, any(target_os = "linux", target_os = "redox")))]
+         for id in crate::widget::text_context_menu::take_popup_destroys() {
+             task = task.chain(iced_winit::commands::popup::destroy_popup(id));
+         }
+ 
+         // Drain any text context-menu popup requests queued by widgets during
+         // `app.update()` and create them through the normal popup pipeline.
+-        #[cfg(all(wayland_platform, target_os = "linux"))]
++        #[cfg(all(wayland_platform, any(target_os = "linux", target_os = "redox")))]
+         for req in crate::widget::text_context_menu::take_popup_requests() {
+             let (live_settings, settings, view) =
+                 crate::widget::text_context_menu::into_popup_view::<T::Message>(req);
+@@ -714,7 +716,7 @@
+         // Drives the text context-menu popup queues: a right-click queues a
+         // popup but publishes no message, so this re-emits `Action::None` to
+         // make `update()` run and drain the queue.
+-        #[cfg(all(wayland_platform, target_os = "linux"))]
++        #[cfg(all(wayland_platform, any(target_os = "linux", target_os = "redox")))]
+         subscriptions.push(crate::widget::text_context_menu::wake_subscription::<
+             T::Message,
+         >());
+@@ -735,7 +737,10 @@
+     #[cfg(feature = "multi-window")]
+     pub fn view(&self, id: window::Id) -> Element<'_, crate::Action<T::Message>> {
+         crate::widget::text_context_menu::set_current_window_id(id);
+-        #[cfg(all(wayland_platform, target_os = "linux"))]
++        // Redox too: a popup opened by a surface action (an applet's tooltip)
++        // has its view here and nowhere else; without it the popup is drawn
++        // with view_window(), which panics in an app that has none
++        #[cfg(all(wayland_platform, any(target_os = "linux", target_os = "redox")))]
+         if let Some((_, _, _, Some(v))) = self.surface_views.get(&id) {
+             return v(&self.app);
+         }
 diff --git a/iced/build_helpers/src/lib.rs b/iced/build_helpers/src/lib.rs
 index a0f567d8..b00ae975 100644
 --- a/iced/build_helpers/src/lib.rs
