@@ -25,7 +25,8 @@
 # to be pulled and put back, then blanks the screen; PASS is "M1c2 RESULT:
 # PASS" with all of that seen on the monitor.
 # With --stage cosmic it boots the cosmic-amdgpu image (4 CPUs, 8 GiB, an
-# emulated USB keyboard and tablet that nothing drives): the COSMIC desktop on
+# emulated USB keyboard and mouse fed from the host's own through evdev, which
+# QEMU grabs for the run; INPUT=0 to leave them): the COSMIC desktop on
 # amdgpud. No RESULT line: the run ends HOLD (90) seconds after amdgpud scans
 # out the compositor's tiled buffer, or after 300 seconds.
 #
@@ -66,8 +67,9 @@ case "${STAGE}" in
     # the desktop: no RESULT line; done when cosmic-comp's (tiled) buffer is
     # scanned out, then HOLD seconds to look at it
     cosmic) CONFIG=cosmic-amdgpu; HOLD="${HOLD:-90}"; DEFAULT_DURATION=300
-        VM="-smp 4 -m 8192"; VM_DEV="-device qemu-xhci -device usb-kbd -device usb-tablet"
-        DONE='M1c2 scanout: tiled framebuffer|direct GPU scanout unavailable|wayland.log. ---- 50 s later|amdgpud: M5a stops serving|M[2-5][a-c]? step .*FAILED' ;;
+        VM="-smp 4 -m 8192"; VM_DEV="-device qemu-xhci -device usb-kbd -device usb-mouse"
+        WANT_INPUT=1
+        DONE='M1c2 scanout: tiled framebuffer|direct GPU scanout unavailable|amdgpud: M5a stops serving|M[2-5][a-c]? step .*FAILED' ;;
     *) echo "--stage takes M1a, M1b, M1c, M1c2 or cosmic, not '${STAGE}'" >&2; exit 1 ;;
 esac
 VM="${VM:--smp 1 -m 4096}"
@@ -301,12 +303,44 @@ say "VFIO has ${FUNCS}"
 
 if [ "${DURATION}" = 0 ]; then say "hand-back test: no VM"; sleep 3; exit 0; fi
 
+# The host's keyboards and mice for the guest (stage cosmic): QEMU reads their
+# evdev nodes and feeds its emulated USB keyboard and mouse. It grabs them, so
+# the host gets no input from them until QEMU exits (both Ctrl keys together
+# toggle the grab). INPUT=0 leaves them alone.
+host_input() {
+    local n=0 dev seen=" " real
+    for dev in /dev/input/by-id/*-event-kbd /dev/input/by-id/*-event-mouse; do
+        [ -e "${dev}" ] || continue
+        real="$(readlink -f "${dev}")"
+        case "${seen}" in *" ${real} "*) continue ;; esac
+        seen="${seen}${real} "
+        case "${dev}" in
+            *-event-kbd) INPUT_ARGS+=(-object "input-linux,id=in${n},evdev=${dev},grab_all=on,repeat=on") ;;
+            *) INPUT_ARGS+=(-object "input-linux,id=in${n},evdev=${dev}") ;;
+        esac
+        say "input for the guest: ${dev##*/}"
+        n=$((n + 1))
+    done
+    [ "${n}" != 0 ] || say "no keyboard or mouse under /dev/input/by-id: the guest gets no input"
+}
+INPUT_ARGS=()
+if [ -n "${WANT_INPUT:-}" ] && [ "${INPUT:-1}" != 0 ]; then host_input; fi
+
+# HOLD seconds to look at (or use) the guest; over at once if QEMU exits.
+hold() {
+    local i
+    for i in $(seq "${HOLD}"); do
+        kill -0 "${QEMU_PID}" 2>/dev/null || { say "QEMU exited"; return; }
+        sleep 1
+    done
+}
+
 qemu-system-x86_64 -name "redox amdgpu test" -machine q35 -enable-kvm -cpu host ${VM} \
     -bios /usr/share/ovmf/OVMF.fd -serial "file:${SERIAL}" -display none -vga std -nic none \
     -drive "file=${IMG},format=raw,if=none,id=drv0" -device nvme,drive=drv0,serial=NVME_SERIAL \
     -monitor "unix:${OUT}/monitor.sock,server,nowait" \
     -acpitable "file=${VFCT}" \
-    -device "vfio-pci,host=${GPU},bus=pcie.0,addr=${GUEST_SLOT}.0,romfile=${ROM}" ${VM_DEV:-} > "${OUT}/qemu.log" 2>&1 &
+    -device "vfio-pci,host=${GPU},bus=pcie.0,addr=${GUEST_SLOT}.0,romfile=${ROM}" ${VM_DEV:-} "${INPUT_ARGS[@]}" > "${OUT}/qemu.log" 2>&1 &
 QEMU_PID=$!
 menu_done=""
 for _ in $(seq "${DURATION}"); do
@@ -321,8 +355,8 @@ for _ in $(seq "${DURATION}"); do
     # Done when amdgpud stops after the stage, or panicked
     if grep -qaE "${DONE}|amdgpu.*panicked" "${SERIAL}"; then
         if [ "${STAGE}" = cosmic ]; then
-            say "cosmic: $(grep -aoE "${DONE}" "${SERIAL}" | head -n 1). Look at the monitor; handing back in ${HOLD} s"
-            sleep "${HOLD}"
+            say "cosmic: $(grep -aoE "${DONE}" "${SERIAL}" | head -n 1). The desktop is yours for ${HOLD} s (HOLD=seconds for longer)"
+            hold
         elif [ "${STAGE}" != M1a ]; then
             say "${STAGE} done: $(grep -aoE "${STAGE} RESULT: [A-Z]+" "${SERIAL}" | tail -n 1). Look at the monitor; handing back in ${HOLD} s"
             sleep "${HOLD}"
