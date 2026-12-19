@@ -180,6 +180,14 @@ impl Device {
         self.alloc_vram_aligned(bytes, 4096)
     }
 
+    /// VRAM the CPU never maps (NO_CPU_ACCESS BOs), from the part BAR0
+    /// does not show when there is room. Not cleared: nothing here can
+    /// write it (Linux clears with the GPU).
+    pub fn alloc_vram_hidden(&mut self, bytes: u64, align: u64) -> Option<VramBo> {
+        let g = self.gpu.as_mut()?;
+        g.m2.setup.alloc_hidden_aligned(bytes, align).ok()
+    }
+
     /// [`Self::alloc_vram`] at a multiple of `align` bytes.
     pub fn alloc_vram_aligned(&mut self, bytes: u64, align: u64) -> Option<(VramBo, NonNull<u8>)> {
         let g = self.gpu.as_mut()?;

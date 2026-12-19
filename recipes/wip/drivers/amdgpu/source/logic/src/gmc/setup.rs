@@ -213,7 +213,26 @@ impl McSetup {
     ) -> Result<VramBo, AllocError> {
         let visible = self.layout.visible_vram_size >> PAGE_SHIFT;
         let req = visible_request(bytes, align_bytes, visible)?;
-        let id = self.vram.alloc(&req)?;
+        self.alloc_contiguous(&req)
+    }
+
+    /// `bytes` of contiguous VRAM for a BO the CPU never maps
+    /// (`AMDGPU_GEM_CREATE_NO_CPU_ACCESS`: tiled textures, scanout
+    /// buffers): anywhere in VRAM, from the top, so the part behind BAR0
+    /// is the last to be used.
+    pub fn alloc_hidden_aligned(
+        &mut self,
+        bytes: u64,
+        align_bytes: u64,
+    ) -> Result<VramBo, AllocError> {
+        let mut req = visible_request(bytes, align_bytes, 0)?;
+        req.limit_pages = None;
+        req.top_down = true;
+        self.alloc_contiguous(&req)
+    }
+
+    fn alloc_contiguous(&mut self, req: &AllocRequest) -> Result<VramBo, AllocError> {
+        let id = self.vram.alloc(req)?;
         let found = first_byte(&self.vram, id).and_then(|o| Some((o, self.mc_addr(o)?)));
         let Some((offset, mc_addr)) = found else {
             let _ = self.vram.free(id);

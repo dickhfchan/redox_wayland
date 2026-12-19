@@ -10,11 +10,11 @@
 use std::alloc::{self, Layout};
 use std::fmt;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use amdgpu_logic::gem::{
-    domain, validate_create, wants_release_digest, GemCreateIn, GemCreatePlan, GemLimits,
+    create, domain, validate_create, wants_release_digest, GemCreateIn, GemCreatePlan, GemLimits,
 };
 use amdgpu_logic::gmc::setup::VramBo;
 use amdgpu_logic::mem::AllocId;
@@ -26,7 +26,7 @@ use amdgpu_logic::uapi::gem_meta::BoMeta;
 use amdgpu_logic::vm::pte::Domain as PteDomain;
 use common::dma::Dma;
 use driver_graphics::{Buffer, DriverClient};
-use syscall::{Error, ENOENT, ENOMEM, PAGE_SIZE};
+use syscall::{Error, ENOENT, ENOMEM, EPERM, PAGE_SIZE};
 
 use crate::adapter::AmdgpuAdapter;
 use crate::vram::wc_flush;
@@ -51,9 +51,19 @@ impl Accounting {
 }
 
 enum Backing {
-    Host { ptr: NonNull<u8>, layout: Layout },
-    Gtt { mem: Dma<[u8]> },
-    Vram { bo: VramBo, ptr: NonNull<u8> },
+    Host {
+        ptr: NonNull<u8>,
+        layout: Layout,
+    },
+    Gtt {
+        mem: Dma<[u8]>,
+    },
+    /// `ptr`: the BAR0 mapping; `None` for a BO the CPU never maps
+    /// (NO_CPU_ACCESS), which may lie outside what BAR0 shows.
+    Vram {
+        bo: VramBo,
+        ptr: Option<NonNull<u8>>,
+    },
 }
 
 /// A GEM object.
@@ -162,7 +172,7 @@ impl GemBo {
     pub fn scanout(bo: VramBo, ptr: NonNull<u8>, acct: Arc<Accounting>) -> Self {
         let size = usize::try_from(bo.bytes).unwrap_or(usize::MAX);
         Self::new(
-            Backing::Vram { bo, ptr },
+            Backing::Vram { bo, ptr: Some(ptr) },
             size,
             Some(acct),
             create_info(size, domain::VRAM),
@@ -181,7 +191,8 @@ impl GemBo {
     /// pages with the client's mmap).
     pub fn ptr(&self) -> *mut u8 {
         match &self.backing {
-            Backing::Host { ptr, .. } | Backing::Vram { ptr, .. } => ptr.as_ptr(),
+            Backing::Host { ptr, .. } => ptr.as_ptr(),
+            Backing::Vram { ptr, .. } => ptr.map_or(std::ptr::null_mut(), NonNull::as_ptr),
             Backing::Gtt { mem } => mem.virt().cast::<u8>(),
         }
     }
@@ -228,11 +239,11 @@ impl Drop for GemBo {
             Backing::Vram { bo, ptr } => {
                 // A digest reads the BO through uncached BAR0: only for
                 // the small BOs amdgpu-info checks, not Mesa's MiB ones.
-                if wants_release_digest(self.size) {
+                if let Some(ptr) = ptr.filter(|_| wants_release_digest(self.size)) {
                     log::info!(
                         "amdgpud: VRAM BO at {:#x} released, contents through BAR0: {:#010x}",
                         bo.offset,
-                        vram_digest(*ptr, self.size)
+                        vram_digest(ptr, self.size)
                     );
                 } else {
                     log::debug!(
@@ -283,12 +294,40 @@ pub fn create(
     let size = usize::try_from(plan.size).map_err(|_| err(ENOMEM))?;
     let acct = Some(a.dev.accounting());
     let mut placed = None;
-    if plan.domains & domain::VRAM != 0 {
+    let align = plan.page_align.saturating_mul(PAGE_SIZE as u64);
+    // A BO the CPU never maps (radeonsi's tiled textures) takes VRAM that
+    // BAR0 does not show: 256 MiB of the card's VRAM is CPU-visible, and
+    // that part is needed for everything that is mapped.
+    if plan.domains & domain::VRAM != 0 && plan.flags & create::NO_CPU_ACCESS != 0 {
+        let info = info_of(&plan, size);
+        placed = a
+            .dev
+            .alloc_vram_hidden(plan.size, align)
+            .map(|bo| {
+                static SAID: AtomicU32 = AtomicU32::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
+                    log::info!(
+                        "amdgpud: client {}: {size} byte NO_CPU_ACCESS BO at VRAM {:#x} (not behind BAR0)",
+                        client.id,
+                        bo.offset
+                    );
+                }
+                GemBo::new(Backing::Vram { bo, ptr: None }, size, acct.clone(), info)
+            });
+    }
+    if placed.is_none() && plan.domains & domain::VRAM != 0 {
         let info = info_of(&plan, size);
         placed = a
             .dev
             .alloc_vram_aligned(plan.size, plan.page_align.saturating_mul(PAGE_SIZE as u64))
-            .map(|(bo, ptr)| GemBo::new(Backing::Vram { bo, ptr }, size, acct.clone(), info));
+            .map(|(bo, ptr)| {
+                GemBo::new(
+                    Backing::Vram { bo, ptr: Some(ptr) },
+                    size,
+                    acct.clone(),
+                    info,
+                )
+            });
     }
     // CPU-domain BOs are system pages in Linux too; here contiguous ones,
     // so the GPU can reach them through the VM later.
@@ -307,7 +346,14 @@ pub fn create(
         placed = a
             .dev
             .alloc_vram_aligned(plan.size, plan.page_align.saturating_mul(PAGE_SIZE as u64))
-            .map(|(bo, ptr)| GemBo::new(Backing::Vram { bo, ptr }, size, acct.clone(), info));
+            .map(|(bo, ptr)| {
+                GemBo::new(
+                    Backing::Vram { bo, ptr: Some(ptr) },
+                    size,
+                    acct.clone(),
+                    info,
+                )
+            });
         if placed.is_some() {
             a.dev.gtt_in_vram = a.dev.gtt_in_vram.saturating_add(1);
             if a.dev.gtt_in_vram <= 4 {
@@ -367,6 +413,10 @@ pub fn clear_vram(ptr: NonNull<u8>, bytes: usize) {
 /// `amdgpu_gem_mmap_ioctl`: the fake offset driver-graphics resolves.
 pub fn mmap(client: DriverClient<'_, AmdgpuAdapter>, payload: &mut [u8]) -> syscall::Result<usize> {
     let handle = decode_gem_mmap(payload).map_err(|e| err(e.errno()))?;
+    // amdgpu_mode_dumb_mmap: -EPERM for a NO_CPU_ACCESS BO.
+    if client.buffer(handle).is_some_and(|bo| bo.ptr().is_null()) {
+        return Err(err(EPERM));
+    }
     let offset = client.map_offset(handle)?;
     encode_gem_mmap_out(payload, offset).map_err(|e| err(e.errno()))?;
     Ok(0)

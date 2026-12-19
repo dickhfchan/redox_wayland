@@ -279,6 +279,29 @@ fn readback_checks_of_nothing_is_nothing() {
 }
 
 #[test]
+fn buffers_the_cpu_never_maps_come_from_the_top_of_vram() {
+    // 2 GiB of VRAM, 256 MiB of it behind BAR0: tiled textures
+    // (NO_CPU_ACCESS) must not use up the part the CPU can reach.
+    let mut s = mc_setup(&inputs()).unwrap();
+    let a = s.alloc_hidden_aligned(32 * MIB, 2 * MIB).unwrap();
+    let b = s.alloc_hidden_aligned(32 * MIB, 2 * MIB).unwrap();
+    for bo in [a, b] {
+        assert!(bo.offset >= 256 * MIB, "outside what BAR0 shows");
+        assert!(bo.offset + bo.bytes <= 2048 * MIB);
+        assert_eq!(bo.offset % (2 * MIB), 0);
+        assert_eq!(bo.mc_addr, 0xF4_0000_0000 + bo.offset);
+    }
+    assert!(a.offset + a.bytes <= b.offset || b.offset + b.bytes <= a.offset);
+    // More than the visible part in all, and the visible part is untouched.
+    let before = s.vram.usage().visible_used_pages;
+    for _ in 0..10 {
+        s.alloc_hidden_aligned(32 * MIB, 2 * MIB).unwrap();
+    }
+    assert_eq!(s.vram.usage().visible_used_pages, before);
+    assert!(s.alloc_hidden_aligned(4096 * MIB, 4096).is_err());
+}
+
+#[test]
 fn visible_vram_buffers_honour_the_requested_alignment() {
     // A 2D-tiled surface's base must be aligned (addrlib's base alignment)
     // or the CRTC reads other bytes than the GPU wrote.

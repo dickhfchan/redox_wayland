@@ -16,6 +16,13 @@ patches = [
     # ids on Redox); PCI bus info only from a PCI device; drm.h's ioctl macros from
     # sys/ioctl.h; no open_memstream (debug dumps skipped); LLVM 21's setTargetTriple
     "redox-radeonsi.patch",
+    # The DRI megadriver keeps amdgpu_winsys_create, radeon_drm_winsys_create and
+    # ac_init_shared_llvm_once to itself (upstream exports them to share one winsys with the
+    # video drivers, which are not built here). relibc maps the file once per name it is
+    # opened by (swrast_dri.so, radeonsi_dri.so) and looks symbols up in the global scope
+    # first, so a second copy got its winsys from the first one's code and crashed in it
+    # once that copy was dlclosed (wgpu re-creating its EGL display for a Wayland window)
+    "redox-dri-local-winsys.patch",
 ]
 [build]
 template = "custom"
