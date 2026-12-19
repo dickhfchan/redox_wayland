@@ -68,7 +68,7 @@ new file mode 100644
 index 0000000..2b910da
 --- /dev/null
 +++ b/src/backend/redox.rs
-@@ -0,0 +1,1467 @@
+@@ -0,0 +1,1606 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +//! Native Redox OS backend.
@@ -274,6 +274,10 @@ index 0000000..2b910da
 +    size: (u32, u32),
 +    refresh_mhz: u32,
 +    mode: drm::control::Mode,
++    /// The display reads the buffer on screen all the time, and takes another
++    /// framebuffer of the same shape at the next vblank (amdgpu). Otherwise a
++    /// flush shows new contents (virtio-gpu).
++    flips: bool,
 +}
 +
 +impl std::fmt::Debug for Scanout {
@@ -284,6 +288,7 @@ index 0000000..2b910da
 +
 +impl Scanout {
 +    fn new(drm: RedoxDrm) -> Result<Self> {
++        let flips = drm.scheme().as_deref() == Some("display.amdgpu");
 +        let res = drm
 +            .resource_handles()
 +            .context("Failed to get DRM resources")?;
@@ -344,6 +349,7 @@ index 0000000..2b910da
 +            size: (w.into(), h.into()),
 +            refresh_mhz,
 +            mode,
++            flips,
 +        })
 +    }
 +
@@ -458,12 +464,37 @@ index 0000000..2b910da
 +        }
 +    }
 +
-+    /// Scan out a GPU buffer instead of the dumb buffer: the renderer draws
-+    /// straight into it (a virgl resource shared through a dmabuf), so frames
-+    /// no longer go through the CPU.
++    /// Scan out GPU buffers instead of the dumb buffer: the renderer draws
++    /// straight into them (a virgl resource shared through a dmabuf, VRAM on
++    /// amdgpu), so frames no longer go through the CPU.
 +    fn gpu_scanout(&self, renderer: &mut GlowRenderer) -> Result<GpuScanout> {
 +        let gbm = GbmDevice::new(RedoxDrm(self.drm.0.try_clone()?))
 +            .context("Failed to open GBM device")?;
++        let count = if self.flips { FLIP_BUFFERS } else { 1 };
++        let mut buffers = Vec::with_capacity(count);
++        for _ in 0..count {
++            match self.gpu_buffer(&gbm, renderer) {
++                Ok(buffer) => buffers.push(buffer),
++                Err(err) => {
++                    for buffer in &buffers {
++                        let _ = self.drm.destroy_framebuffer(buffer.fb);
++                    }
++                    return Err(err);
++                }
++            }
++        }
++        self.drm
++            .set_crtc(self.crtc, Some(buffers[0].fb), (0, 0), &[self.connector], Some(self.mode))
++            .context("Failed to scan out GPU framebuffer")?;
++        Ok(GpuScanout {
++            _gbm: gbm,
++            buffers,
++            front: 0,
++            frame: 0,
++        })
++    }
++
++    fn gpu_buffer(&self, gbm: &GbmDevice<RedoxDrm>, renderer: &mut GlowRenderer) -> Result<GpuBuffer> {
 +        let bo = gbm
 +            .create_buffer_object::<()>(
 +                self.size.0,
@@ -474,7 +505,7 @@ index 0000000..2b910da
 +            .context("Failed to allocate scanout buffer")?;
 +        let bo = GbmBuffer::from_bo(bo, true);
 +        let mut dmabuf = bo.export().context("Failed to export scanout buffer")?;
-+        // Make sure we can draw into it before switching the display over.
++        // Make sure we can draw into it before the display shows it.
 +        renderer
 +            .bind(&mut dmabuf)
 +            .context("Failed to bind scanout buffer")?;
@@ -482,30 +513,78 @@ index 0000000..2b910da
 +            .drm
 +            .add_framebuffer(&bo, 24, 32)
 +            .context("Failed to add GPU framebuffer")?;
-+        self.drm
-+            .set_crtc(self.crtc, Some(fb), (0, 0), &[self.connector], Some(self.mode))
-+            .context("Failed to scan out GPU framebuffer")?;
-+        Ok(GpuScanout {
-+            _gbm: gbm,
++        Ok(GpuBuffer {
 +            _bo: bo,
 +            dmabuf,
 +            fb,
++            drawn: None,
 +        })
 +    }
 +}
 +
-+/// The GPU buffer on screen (see [`Scanout::gpu_scanout`]). Single-buffered:
-+/// virtio-gpu only shows new contents on a flush, after the frame is done.
++/// Buffers of a flipping display. The display has no flip-done event, so the
++/// buffer drawn next is the one that left the screen two flips ago: with
++/// three, neither the one on screen nor the one a pending flip still shows.
++const FLIP_BUFFERS: usize = 3;
++
++/// The GPU buffers of the screen (see [`Scanout::gpu_scanout`]). One buffer
++/// where the display only shows new contents on a flush, after the frame is
++/// done (virtio-gpu). [`FLIP_BUFFERS`] where it reads the buffer all the time
++/// (amdgpu): drawing into the one on screen shows half-drawn frames, so each
++/// frame goes into a buffer that is off screen and is then flipped to.
 +struct GpuScanout {
 +    _gbm: GbmDevice<RedoxDrm>,
++    buffers: Vec<GpuBuffer>,
++    /// The buffer on screen
++    front: usize,
++    /// Frames shown so far
++    frame: u64,
++}
++
++struct GpuBuffer {
 +    _bo: GbmBuffer,
 +    dmabuf: Dmabuf,
 +    fb: framebuffer::Handle,
++    /// The frame it holds: the value of [`GpuScanout::frame`] when it was drawn
++    drawn: Option<u64>,
++}
++
++impl GpuScanout {
++    /// The buffer the next frame is drawn into
++    fn back(&self) -> usize {
++        (self.front + 1) % self.buffers.len()
++    }
++
++    /// The age of the back buffer for the damage tracker: how many frames
++    /// old its contents are, 0 if it holds none.
++    fn age(&self) -> usize {
++        self.buffers[self.back()]
++            .drawn
++            .map_or(0, |drawn| (self.frame - drawn) as usize)
++    }
++
++    /// A frame was drawn into the back buffer and is on screen (or is once
++    /// the flip happens).
++    fn shown(&mut self) {
++        let back = self.back();
++        self.buffers[back].drawn = Some(self.frame);
++        self.frame += 1;
++        self.front = back;
++    }
++
++    fn destroy(self, drm: &RedoxDrm) {
++        for buffer in &self.buffers {
++            let _ = drm.destroy_framebuffer(buffer.fb);
++        }
++    }
 +}
 +
 +impl std::fmt::Debug for GpuScanout {
 +    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-+        f.debug_struct("GpuScanout").field("fb", &self.fb).finish()
++        f.debug_struct("GpuScanout")
++            .field("buffers", &self.buffers.len())
++            .field("front", &self.front)
++            .finish()
 +    }
 +}
 +
@@ -640,7 +719,11 @@ index 0000000..2b910da
 +        let Some(pointer) = seat.get_pointer() else {
 +            return false;
 +        };
-+        let location = pointer.current_location() - self.output.current_location().to_f64();
++        // The plane takes device pixels: the image at the output's scale
++        // (rounded up), the position scaled from logical coordinates
++        let scale = self.output.current_scale();
++        let location = (pointer.current_location() - self.output.current_location().to_f64())
++            .to_physical(scale.fractional_scale());
 +
 +        let frame = {
 +            let status = seat.cursor_image_status();
@@ -653,7 +736,7 @@ index 0000000..2b910da
 +                (Some(icon), _) => Some(
 +                    cursor_state
 +                        .get_named_cursor(icon)
-+                        .get_image(1, common.clock.now().as_millis()),
++                        .get_image(scale.integer_scale() as u32, common.clock.now().as_millis()),
 +                ),
 +                (None, CursorImageStatus::Hidden) => None,
 +                // A client-drawn cursor surface: the frame draws it
@@ -739,13 +822,23 @@ index 0000000..2b910da
 +            None
 +        };
 +        let dump = dump_scale.is_some();
-+        let age = if self.rendered_once { 1 } else { 0 };
-+        let gpu_fb = self.gpu.as_ref().map(|gpu| gpu.fb);
++        let age = match &self.gpu {
++            Some(gpu) => gpu.age(),
++            None if self.rendered_once => 1,
++            None => 0,
++        };
++        let gpu_fb = self.gpu.as_ref().map(|gpu| gpu.buffers[gpu.back()].fb);
++        let flips = self.gpu.as_ref().is_some_and(|gpu| gpu.buffers.len() > 1);
++        let mut shown = false;
++        // The back buffer holds a frame that never got on screen
++        let mut redraw = false;
 +        let mut fb = match &mut self.gpu {
-+            Some(gpu) => self
-+                .renderer
-+                .bind(&mut gpu.dmabuf)
-+                .with_context(|| "Failed to bind scanout buffer")?,
++            Some(gpu) => {
++                let back = gpu.back();
++                self.renderer
++                    .bind(&mut gpu.buffers[back].dmabuf)
++                    .with_context(|| "Failed to bind scanout buffer")?
++            }
 +            None => self
 +                .renderer
 +                .bind(&mut self.offscreen)
@@ -781,7 +874,7 @@ index 0000000..2b910da
 +                        .and_then(|r| r.intersection(full))
 +                        .unwrap_or(full);
 +                    if let Some(gpu_fb) = gpu_fb.filter(|_| !bbox.is_empty()) {
-+                        // Finish drawing before the flush shows the buffer.
++                        // Finish drawing before the flush or flip shows the buffer.
 +                        let finish_start = Instant::now();
 +                        std::borrow::BorrowMut::<GlesRenderer>::borrow_mut(&mut self.renderer)
 +                            .with_context(|gl| unsafe { gl.Finish() })
@@ -806,8 +899,28 @@ index 0000000..2b910da
 +                                )
 +                            })
 +                            .collect();
-+                        if let Err(err) = self.scanout.drm.dirty_framebuffer(gpu_fb, &clips) {
-+                            warn!(?err, "dirty_framebuffer failed");
++                        if flips {
++                            // Taken at the next vblank; the frame before it
++                            // stays on screen until then.
++                            let scanout = &self.scanout;
++                            match scanout.drm.set_crtc(
++                                scanout.crtc,
++                                Some(gpu_fb),
++                                (0, 0),
++                                &[scanout.connector],
++                                Some(scanout.mode),
++                            ) {
++                                Ok(()) => shown = true,
++                                Err(err) => {
++                                    warn!(?err, "page flip failed");
++                                    redraw = true;
++                                }
++                            }
++                        } else {
++                            if let Err(err) = self.scanout.drm.dirty_framebuffer(gpu_fb, &clips) {
++                                warn!(?err, "dirty_framebuffer failed");
++                            }
++                            shown = true;
 +                        }
 +                        self.stats.phases([rendered, finished, flush_start.elapsed()]);
 +                        self.stats.frame(started.elapsed());
@@ -848,6 +961,14 @@ index 0000000..2b910da
 +                }
 +                std::mem::drop(fb);
 +                self.rendered_once = true;
++                if let Some(gpu) = &mut self.gpu {
++                    if shown {
++                        gpu.shown();
++                    } else if redraw {
++                        let back = gpu.back();
++                        gpu.buffers[back].drawn = None;
++                    }
++                }
 +
 +                tracing::trace!("redox: send frames");
 +                state.send_frames(&self.output, None);
@@ -897,7 +1018,7 @@ index 0000000..2b910da
 +                Ok(gpu) => self.gpu = Some(gpu),
 +                Err(err) => warn!("Redox: direct GPU scanout unavailable after resize ({err:#}), copying frames"),
 +            }
-+            let _ = self.scanout.drm.destroy_framebuffer(old.fb);
++            old.destroy(&self.scanout.drm);
 +        }
 +        let mode = Mode {
 +            size: (w, h).into(),
@@ -942,6 +1063,17 @@ index 0000000..2b910da
 +        self.screen_filter_state.filter = screen_filter.clone();
 +        Ok(())
 +    }
++}
++
++/// The output scale: `COSMIC_COMP_SCALE` (1 to 4, e.g. `1.5`) if set, else
++/// 200% on a display of 4K or more and 100% on a smaller one. The display
++/// doesn't tell its physical size, so the pixel count has to do.
++fn output_scale((w, h): (i32, i32)) -> f64 {
++    std::env::var("COSMIC_COMP_SCALE")
++        .ok()
++        .and_then(|s| s.trim().parse::<f64>().ok())
++        .filter(|s| (1.0..=4.0).contains(s))
++        .unwrap_or(if w >= 3840 && h >= 2160 { 2.0 } else { 1.0 })
 +}
 +
 +/// A GL renderer on the display's own EGL device (virgl on virtio-gpu), unless
@@ -1077,16 +1209,23 @@ index 0000000..2b910da
 +    let output = Output::new(name, props);
 +    output.add_mode(mode);
 +    output.set_preferred(mode);
++    let scale = output_scale((w, h));
++    info!("Redox: output scale {scale}");
 +    output.change_current_state(
 +        Some(mode),
 +        Some(Transform::Normal),
-+        Some(Scale::Integer(1)),
++        Some(if scale.fract() == 0.0 {
++            Scale::Integer(scale as i32)
++        } else {
++            Scale::Fractional(scale)
++        }),
 +        Some((0, 0).into()),
 +    );
 +    output.user_data().insert_if_missing(|| {
 +        RefCell::new(OutputConfig {
 +            mode: ((w, h), None),
 +            transform: TransformDef::Normal,
++            scale,
 +            ..Default::default()
 +        })
 +    });

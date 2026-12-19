@@ -66,6 +66,7 @@ type = "oneshot_async"
 """
 
 # Debugging switches for the compositor, one per line:
+#   COSMIC_COMP_SCALE=1.5        output scale (default: 2 at 4K and up, else 1)
 #   COSMIC_COMP_NO_CLIENT_GPU=1  Wayland clients render in software
 #   COSMIC_COMP_READBACK=1       scan out a linear copy of each frame instead of
 #                                the tiled buffer (about 14 s a frame at 4K)
