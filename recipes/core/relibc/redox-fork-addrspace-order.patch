@@ -1,0 +1,24 @@
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -1286,8 +1286,6 @@
+ 
+         // CoW-duplicate address space.
+         {
+-            let new_addr_space_sel_fd = new_thr_fd.dup_into_upper(b"current-addrspace")?;
+-
+             let cur_addr_space_fd = cur_thr_fd.dup_into_upper(b"addrspace")?;
+             let (new_ft, new_addr_space_fd) = snapshot_filetable_and_addr_space(
+                 &cur_filetable_fd,
+@@ -1321,6 +1319,12 @@
+                 __relibc_internal_fork_ret as *const () as usize,
+                 initial_rsp as usize,
+             );
++            // Opened only now, after the file table was copied for the child. Opened
++            // before, the copy held a second reference to it, so closing it below was
++            // not the last close and the kernel had not yet given the child its address
++            // space when the `sighandler` write that follows looked the control pages
++            // up in it (seen as fork: EINVAL in every bash, "no grant" for the TCB page).
++            let new_addr_space_sel_fd = new_thr_fd.dup_into_upper(b"current-addrspace")?;
+             new_addr_space_sel_fd.write(&buf)?;
+         }
+         {
