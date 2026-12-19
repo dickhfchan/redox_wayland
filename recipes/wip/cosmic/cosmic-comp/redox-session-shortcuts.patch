@@ -1,0 +1,16 @@
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -713,7 +713,12 @@
+             .unwrap();
+ 
+         let clock = Clock::new();
+-        let config = Config::load(&handle, kiosk_command.is_some());
++        // A command on the command line means kiosk mode upstream, which loads
++        // no keyboard shortcuts. On Redox that command is the session itself
++        // (`cosmic-comp wayland-session`: there is no cosmic-session to start
++        // the compositor and its clients), so the shortcuts stay.
++        let kiosk_mode = kiosk_command.is_some() && !cfg!(target_os = "redox");
++        let config = Config::load(&handle, kiosk_mode);
+         let compositor_state = CompositorState::new::<Self>(dh);
+         let corner_radius_state = CornerRadiusState::new::<Self>(dh);
+         let data_device_state = DataDeviceState::new::<Self>(dh);

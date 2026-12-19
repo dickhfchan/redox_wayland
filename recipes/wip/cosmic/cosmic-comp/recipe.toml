@@ -26,6 +26,9 @@ rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-fork.patch"
 # Native Redox backend (inputd + DRM display, no Orbital)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-backend.patch"
+# Keep the keyboard shortcuts when started with the session command (upstream
+# takes a command as kiosk mode and loads none: Super, Super+T, ... were dead)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-session-shortcuts.patch"
 # smithay at the locked revision, with Redox patches (Orbital EGL surface for
 # the winit backend, no dma-buf sync ioctl / eventfd, siginfo layout)
 CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
