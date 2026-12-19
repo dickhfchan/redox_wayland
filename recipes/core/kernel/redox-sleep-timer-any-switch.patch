@@ -1,0 +1,44 @@
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -1190,6 +1190,28 @@
+     SwitchResult::Switched
+ }
+ 
++/// Queues a timer on this CPU for a context that is being switched away from while it sleeps
++/// until a wake-up time.
++///
++/// Every such context needs one, whichever way it is left. schedule() queues one only for the
++/// context that owns the timeslice. A context that was direct-switched to (a scheme's handler
++/// serving a call) and then sleeps, and any context left through a direct switch, had none: it
++/// stayed blocked past its wake-up time until a walk of a run queue happened to find it
++/// (amdgpud's nanosleep: up to 51 s late). A second entry for the same wake-up is the same set
++/// element.
++fn queue_sleep_timer(percpu: &PercpuBlock, context_lock: &Arc<ContextLock>, context: &Context) {
++    if context.status.is_soft_blocked()
++        && let Some(wake) = context.wake
++    {
++        percpu
++            .switch_internals
++            .run_queue
++            .lock()
++            .timers
++            .insert((wake, WeakContextRef(Arc::downgrade(context_lock))));
++    }
++}
++
+ // SAFETY:
+ //
+ // - percpu must be the current hardware thread's
+@@ -1230,6 +1252,12 @@
+         }
+     }
+ 
++    queue_sleep_timer(
++        percpu,
++        ArcRwLockWriteGuard::rwlock(&prev_context_guard),
++        &prev_context_guard,
++    );
++
+     // Update context states and prepare for the switch.
+     let prev_context = &mut *prev_context_guard;
+     let next_context = &mut *next_context_guard;

@@ -25,6 +25,11 @@ patches = [
     # the process never finished exiting and kept its pipes open (`sort | paste`
     # hung with one of sort's worker threads asleep)
     "redox-kill-no-block.patch",
+    # Scheduler: every context that is switched away from while it sleeps until a
+    # wake-up time gets a timer, not only the owner of the timeslice. A scheme
+    # handler that slept while serving a direct-switched call had none and woke
+    # late (amdgpud's nanosleep: up to 51 s)
+    "redox-sleep-timer-any-switch.patch",
 ]
 
 [build]
