@@ -279,6 +279,23 @@ fn readback_checks_of_nothing_is_nothing() {
 }
 
 #[test]
+fn visible_vram_buffers_honour_the_requested_alignment() {
+    // A 2D-tiled surface's base must be aligned (addrlib's base alignment)
+    // or the CRTC reads other bytes than the GPU wrote.
+    let mut s = mc_setup(&inputs()).unwrap();
+    let _odd = s.alloc_visible(3 * 4096).unwrap();
+    let a = s.alloc_visible_aligned(MIB, 2 * MIB).unwrap();
+    assert_eq!(a.offset % (2 * MIB), 0);
+    assert_eq!(a.mc_addr % (2 * MIB), 0, "VRAM starts on a 2 MiB boundary");
+    let b = s.alloc_visible_aligned(8192, 64 * 1024).unwrap();
+    assert_eq!(b.offset % (64 * 1024), 0);
+    // Not a power of two: rounded up to one; 0 and 1 mean a page.
+    let c = s.alloc_visible_aligned(4096, 3 * 4096).unwrap();
+    assert_eq!(c.offset % (4 * 4096), 0);
+    assert!(s.alloc_visible_aligned(4096, 0).is_ok());
+}
+
+#[test]
 fn visible_vram_buffers_are_contiguous_page_aligned_and_cpu_reachable() {
     let mut s = mc_setup(&inputs()).unwrap();
     let a = s.alloc_visible(64 * 1024).unwrap();

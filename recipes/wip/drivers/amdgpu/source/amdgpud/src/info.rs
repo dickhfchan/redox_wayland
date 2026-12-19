@@ -88,6 +88,8 @@ pub struct Device {
     pub(crate) display: Option<crate::kms::Display>,
     /// HPD pins (bit n: pin n) whose interrupt came since the last rescan.
     pub(crate) hpd_events: u8,
+    /// System-memory BOs that had to go to VRAM (logged a few times).
+    pub(crate) gtt_in_vram: u32,
 }
 
 impl fmt::Debug for Device {
@@ -139,6 +141,7 @@ impl Device {
             emitted64,
             display: None,
             hpd_events: 0,
+            gtt_in_vram: 0,
         };
         (dev, result)
     }
@@ -174,8 +177,13 @@ impl Device {
 
     /// `bytes` of cleared, CPU-visible VRAM and its BAR0 mapping.
     pub fn alloc_vram(&mut self, bytes: u64) -> Option<(VramBo, NonNull<u8>)> {
+        self.alloc_vram_aligned(bytes, 4096)
+    }
+
+    /// [`Self::alloc_vram`] at a multiple of `align` bytes.
+    pub fn alloc_vram_aligned(&mut self, bytes: u64, align: u64) -> Option<(VramBo, NonNull<u8>)> {
         let g = self.gpu.as_mut()?;
-        let bo = g.m2.setup.alloc_visible(bytes).ok()?;
+        let bo = g.m2.setup.alloc_visible_aligned(bytes, align).ok()?;
         let Some(ptr) = g.m2.bar0.range_ptr(bo.offset, bo.bytes) else {
             let _ = g.m2.setup.vram.free(bo.id);
             return None;

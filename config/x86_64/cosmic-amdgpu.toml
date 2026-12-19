@@ -1,21 +1,19 @@
 # COSMIC dev desktop (cosmic-dev.toml) plus amdgpud and Mesa's radeonsi, for a
 # machine with an AMD GCN 1.0 GPU (the Mac Pro 2013's FirePro D300/D500/D700):
 #   make image CONFIG_NAME=cosmic-amdgpu
-#   sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-cosmic.sh   (VFIO)
+#   sudo recipes/wip/drivers/amdgpu/source/tools/vfio-gpu-display-test.sh --take-host-display --stage cosmic
 #
-# amdgpud is render-only (no display until M1): the screen, VTs and the
-# compositor's scanout stay on vesad (or virtio-gpu in QEMU), and amdgpud
-# serves /scheme/display.amdgpu as a render node. pcid starts it only when
-# it finds an SI GPU, so on other machines this is cosmic-dev.
+# With a monitor on the card amdgpud is the system display (M1c): inputd
+# hands it to the console and then to cosmic-comp, whose Redox backend
+# renders with radeonsi on that device, scans out a GBM buffer (2D tiled)
+# and puts the pointer on the cursor plane. Without a monitor amdgpud is a
+# render node only and the desktop stays on vesad (or virtio-gpu in QEMU).
+# pcid starts amdgpud only when it finds an SI GPU, so on other machines
+# this is cosmic-dev.
 #
-# What renders on amdgpud:
-# - GBM/EGL clients that open the render node (amdgpu-gl-test, run at boot
-#   by amdgpu-info with amdgpu-drm-test; "[amdgpu-info] RESULT: PASS|FAIL"
-#   on the serial console).
-# - Not yet Wayland GL clients or cosmic-comp: cosmic-comp's Redox backend
-#   renders on the EGL device of the display scheme (vesad has none, so
-#   llvmpipe) and advertises linux-dmabuf only then; clients follow it. It
-#   needs a render-node choice (see recipes/wip/drivers/amdgpu/PLAN.md, M5d2).
+# The compositor logs to /tmp/wayland.log; amdgpu-cosmic-log copies the
+# lines that say how it renders to the serial console a few times.
+# The render node tests (amdgpu-info) are in the amdgpu-test image.
 
 include = ["cosmic-dev.toml"]
 
@@ -35,19 +33,45 @@ llvm21 = "source"
 elfutils = "source"
 mesa = "source"
 
-# The render node checks at boot (amdgpu-info, then amdgpu-drm-test and
-# amdgpu-gl-test), as in the amdgpu-test image. Without the GPU amdgpu-info
-# finds no node and reports FAIL; nothing else depends on it.
 [[files]]
-path = "/usr/lib/init.d/90_amdgpu-info.service"
+path = "/usr/bin/amdgpu-cosmic-log"
+mode = 0o755
+data = """
+#!/usr/bin/env bash
+# The compositor's log on the serial console (bash builtins only), twice
+for t in 50 60; do
+    sleep $t
+    echo "[wayland.log] ---- $t s later"
+    n=0
+    while IFS= read -r l && [ $n -lt 400 ]; do
+        n=$((n+1))
+        printf '[wayland.log] %s\n' "${l:0:400}"
+    done < /tmp/wayland.log
+    ls -l /tmp/wayland.log
+done > /scheme/debug 2>&1
+"""
+
+[[files]]
+path = "/usr/lib/init.d/90_amdgpu-cosmic-log.service"
 data = """
 [unit]
-description = "amdgpu render node test (amdgpu-info)"
+description = "compositor log excerpts on the serial console"
 requires_weak = [
     "00_pcid-spawner.service",
 ]
 
 [service]
-cmd = "/usr/bin/amdgpu-info"
+cmd = "/usr/bin/amdgpu-cosmic-log"
 type = "oneshot_async"
+"""
+
+# Diagnosis (2026-12-18): Wayland clients render in software, so the picture
+# shows the compositor's own radeonsi rendering and the tiled scanout alone.
+# Remove to let clients render on the GPU (linux-dmabuf).
+# Add COSMIC_COMP_READBACK=1 to scan out a linear copy of each frame instead of
+# the tiled buffer (about 14 s a frame at 4K).
+[[files]]
+path = "/home/root/session-env"
+data = """
+COSMIC_COMP_NO_CLIENT_GPU=1
 """

@@ -123,8 +123,13 @@ fn gart_size(chip: Chip) -> u64 {
 }
 
 /// One contiguous, page-aligned, CPU-visible VRAM allocation.
-fn visible_request(bytes: u64, visible_pages: u64) -> Result<AllocRequest, AllocError> {
-    let mut req = AllocRequest::from_bytes(bytes, PAGE_SIZE)?;
+fn visible_request(
+    bytes: u64,
+    align_bytes: u64,
+    visible_pages: u64,
+) -> Result<AllocRequest, AllocError> {
+    let align = align_bytes.max(PAGE_SIZE).checked_next_power_of_two();
+    let mut req = AllocRequest::from_bytes(bytes, align.ok_or(AllocError::BadAlignment)?)?;
     req.contiguous = true;
     req.limit_pages = Some(visible_pages);
     Ok(req)
@@ -162,7 +167,7 @@ pub fn mc_setup(inputs: &SetupInputs) -> Result<McSetup, SetupError> {
     let mut vram = RangeAllocator::new(layout.real_vram_size >> PAGE_SHIFT, visible_pages)
         .map_err(SetupError::Alloc)?;
     reserve_all(&mut vram, &reservations).map_err(SetupError::Alloc)?;
-    let scratch = visible_request(PAGE_SIZE, visible_pages)
+    let scratch = visible_request(PAGE_SIZE, PAGE_SIZE, visible_pages)
         .and_then(|req| vram.alloc(&req))
         .map_err(SetupError::Alloc)?;
     let scratch_offset =
@@ -196,7 +201,18 @@ impl McSetup {
     /// `bytes` (rounded up to pages) of contiguous VRAM the CPU reaches
     /// through BAR0, e.g. for DMA engine tests.
     pub fn alloc_visible(&mut self, bytes: u64) -> Result<VramBo, AllocError> {
-        let req = visible_request(bytes, self.layout.visible_vram_size >> PAGE_SHIFT)?;
+        self.alloc_visible_aligned(bytes, PAGE_SIZE)
+    }
+
+    /// [`Self::alloc_visible`] at a multiple of `align_bytes` (rounded up
+    /// to a power of two, at least a page): a BO's GEM_CREATE alignment.
+    pub fn alloc_visible_aligned(
+        &mut self,
+        bytes: u64,
+        align_bytes: u64,
+    ) -> Result<VramBo, AllocError> {
+        let visible = self.layout.visible_vram_size >> PAGE_SHIFT;
+        let req = visible_request(bytes, align_bytes, visible)?;
         let id = self.vram.alloc(&req)?;
         let found = first_byte(&self.vram, id).and_then(|o| Some((o, self.mc_addr(o)?)));
         let Some((offset, mc_addr)) = found else {

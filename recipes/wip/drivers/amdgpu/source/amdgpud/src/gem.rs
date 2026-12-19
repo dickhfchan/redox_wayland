@@ -287,7 +287,7 @@ pub fn create(
         let info = info_of(&plan, size);
         placed = a
             .dev
-            .alloc_vram(plan.size)
+            .alloc_vram_aligned(plan.size, plan.page_align.saturating_mul(PAGE_SIZE as u64))
             .map(|(bo, ptr)| GemBo::new(Backing::Vram { bo, ptr }, size, acct.clone(), info));
     }
     // CPU-domain BOs are system pages in Linux too; here contiguous ones,
@@ -296,7 +296,26 @@ pub fn create(
         let used = a.dev.accounting().gtt_bytes.load(Ordering::Relaxed);
         // Linux's GTT manager: never more than gtt_size in GTT.
         if used.saturating_add(plan.size) <= gtt_size {
-            placed = gtt(size, acct, info_of(&plan, size));
+            placed = gtt(size, acct.clone(), info_of(&plan, size));
+        }
+    }
+    // The kernel hands out at most 4 MiB of contiguous pages, so a larger
+    // system-memory BO (a 4K texture upload is 33 MiB) goes to CPU-visible
+    // VRAM instead, until GTT BOs are made of scattered pages.
+    if placed.is_none() && plan.domains & domain::VRAM == 0 {
+        let info = info_of(&plan, size);
+        placed = a
+            .dev
+            .alloc_vram_aligned(plan.size, plan.page_align.saturating_mul(PAGE_SIZE as u64))
+            .map(|(bo, ptr)| GemBo::new(Backing::Vram { bo, ptr }, size, acct.clone(), info));
+        if placed.is_some() {
+            a.dev.gtt_in_vram = a.dev.gtt_in_vram.saturating_add(1);
+            if a.dev.gtt_in_vram <= 4 {
+                log::info!(
+                    "amdgpud: client {}: {size} byte system-memory BO placed in VRAM (no contiguous pages)",
+                    client.id
+                );
+            }
         }
     }
     let Some(bo) = placed else {

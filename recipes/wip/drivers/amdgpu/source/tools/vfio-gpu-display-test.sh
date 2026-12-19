@@ -24,8 +24,12 @@
 # seconds, inverts the colours for 3, waits 25 seconds for the monitor's cable
 # to be pulled and put back, then blanks the screen; PASS is "M1c2 RESULT:
 # PASS" with all of that seen on the monitor.
+# With --stage cosmic it boots the cosmic-amdgpu image (4 CPUs, 8 GiB, an
+# emulated USB keyboard and tablet that nothing drives): the COSMIC desktop on
+# amdgpud. No RESULT line: the run ends HOLD (90) seconds after amdgpud scans
+# out the compositor's tiled buffer, or after 300 seconds.
 #
-#   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b|M1c|M1c2] [seconds]
+#   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b|M1c|M1c2|cosmic] [seconds]
 #   (seconds: test window, default 120)
 #
 # THE HOST LOSES ITS SCREEN while this runs: 06:00.0 drives the monitor. Run
@@ -59,9 +63,15 @@ case "${STAGE}" in
     # the client holds its picture itself, then reports
     M1c2) CONFIG=amdgpu-display-m1c2; HOLD="${HOLD:-5}"
         DONE='M1c2 RESULT: |M1c RESULT: FAIL|amdgpud: M5a stops serving|M[2-5][a-c]? step .*FAILED' ;;
-    *) echo "--stage takes M1a, M1b, M1c or M1c2, not '${STAGE}'" >&2; exit 1 ;;
+    # the desktop: no RESULT line; done when cosmic-comp's (tiled) buffer is
+    # scanned out, then HOLD seconds to look at it
+    cosmic) CONFIG=cosmic-amdgpu; HOLD="${HOLD:-90}"; DEFAULT_DURATION=300
+        VM="-smp 4 -m 8192"; VM_DEV="-device qemu-xhci -device usb-kbd -device usb-tablet"
+        DONE='M1c2 scanout: tiled framebuffer|direct GPU scanout unavailable|wayland.log. ---- 50 s later|amdgpud: M5a stops serving|M[2-5][a-c]? step .*FAILED' ;;
+    *) echo "--stage takes M1a, M1b, M1c, M1c2 or cosmic, not '${STAGE}'" >&2; exit 1 ;;
 esac
-DURATION="${1:-120}"
+VM="${VM:--smp 1 -m 4096}"
+DURATION="${1:-${DEFAULT_DURATION:-120}}"
 HOLD="${HOLD:-30}"
 GPU=0000:06:00.0
 FUNCS="0000:06:00.0 0000:06:00.1"
@@ -217,6 +227,15 @@ give_back() {
     say "serial log: ${SERIAL}"
     grep -aE 'amdgpu|panicked' "${SERIAL}" | tail -n 100 || true
     local verdict
+    if [ "${STAGE}" = cosmic ]; then
+        grep -a -F '[wayland.log]' "${SERIAL}" | tail -n 60 || true
+        if grep -qa 'M1c2 scanout: tiled framebuffer' "${SERIAL}"; then
+            say "cosmic: amdgpud scanned out a tiled (GPU) framebuffer; what was on the monitor decides"
+        else
+            say "cosmic: no tiled framebuffer was scanned out (see the [wayland.log] lines)"
+        fi
+        return
+    fi
     verdict="$(grep -aoE "${STAGE} RESULT: [A-Z]+.*" "${SERIAL}" | tail -n 1 | tr -d '\r')"
     case "${verdict}" in
         "${STAGE} RESULT: PASS"*) say "PASS: ${verdict}" ;;
@@ -282,12 +301,12 @@ say "VFIO has ${FUNCS}"
 
 if [ "${DURATION}" = 0 ]; then say "hand-back test: no VM"; sleep 3; exit 0; fi
 
-qemu-system-x86_64 -name "redox amdgpu test" -machine q35 -enable-kvm -cpu host -smp 1 -m 4096 \
+qemu-system-x86_64 -name "redox amdgpu test" -machine q35 -enable-kvm -cpu host ${VM} \
     -bios /usr/share/ovmf/OVMF.fd -serial "file:${SERIAL}" -display none -vga std -nic none \
     -drive "file=${IMG},format=raw,if=none,id=drv0" -device nvme,drive=drv0,serial=NVME_SERIAL \
     -monitor "unix:${OUT}/monitor.sock,server,nowait" \
     -acpitable "file=${VFCT}" \
-    -device "vfio-pci,host=${GPU},bus=pcie.0,addr=${GUEST_SLOT}.0,romfile=${ROM}" > "${OUT}/qemu.log" 2>&1 &
+    -device "vfio-pci,host=${GPU},bus=pcie.0,addr=${GUEST_SLOT}.0,romfile=${ROM}" ${VM_DEV:-} > "${OUT}/qemu.log" 2>&1 &
 QEMU_PID=$!
 menu_done=""
 for _ in $(seq "${DURATION}"); do
@@ -301,7 +320,10 @@ for _ in $(seq "${DURATION}"); do
     fi
     # Done when amdgpud stops after the stage, or panicked
     if grep -qaE "${DONE}|amdgpu.*panicked" "${SERIAL}"; then
-        if [ "${STAGE}" != M1a ]; then
+        if [ "${STAGE}" = cosmic ]; then
+            say "cosmic: $(grep -aoE "${DONE}" "${SERIAL}" | head -n 1). Look at the monitor; handing back in ${HOLD} s"
+            sleep "${HOLD}"
+        elif [ "${STAGE}" != M1a ]; then
             say "${STAGE} done: $(grep -aoE "${STAGE} RESULT: [A-Z]+" "${SERIAL}" | tail -n 1). Look at the monitor; handing back in ${HOLD} s"
             sleep "${HOLD}"
         else

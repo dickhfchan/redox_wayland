@@ -273,7 +273,17 @@ What cosmic-comp's Redox backend asks of its display: one GBM scanout BO (radeon
 - Result (06:00.0): "M1c2 gamma: a client's ramp" twice with the inverted colours seen, "M1c2 output: blanked (BlankCRTC)" with the black screen seen, and with the cable pulled "M1c2 hotplug: DP-4: disconnected" then, 4 s later, the EDID read again and "DP-4: connected, 6 mode(s)": the HPD interrupt arrives on this card.
 - The unplug made fbcond and fbbootlogd panic (console-draw rebuilt its display list to nothing and unwrapped): `recipes/core/base/redox-console-hotplug.patch` keeps the console when no monitor is left. Built into the image; not yet run with a cable pull.
 
-- cosmic-comp on amdgpud as its display (radeonsi's 2D-tiled scanout BO; Mesa and LLVM for the image); full DPMS off; the M4c cp-load timeout warning;
+**M1c3: COSMIC on amdgpud (2026-12-18): the desktop is on the monitor.**
+
+Branch `amdgpu` is merged into `cosmic-wayland` (the COSMIC, Mesa and LLVM builds are there). Image `cosmic-amdgpu`; `tools/vfio-gpu-display-test.sh --take-host-display --stage cosmic` (4 CPUs, 8 GiB; ends 90 s after the compositor's buffer is scanned out; the compositor's log is copied to the serial console as "[wayland.log]").
+- cosmic-comp's Redox backend finds the EGL device of `display.amdgpu`, renders with radeonsi ("AMD Radeon R9 200 Series (radeonsi, pitcairn, ...)") into its GBM scanout BO (2D tiled, tile mode 12: tiling flags 0x6006a4) and amdgpud scans it out at 3840x2160 with the pointer on the cursor plane. Wallpaper, panel and dock seen, 1 to 15 ms a frame.
+- Fix, VRAM alignment: `GEM_CREATE`'s alignment was ignored (BOs were page aligned). A 2D-tiled surface whose base is not on addrlib's base alignment is scanned out scrambled at pixel level, because the CRTC reads it at its physical address while the GPU wrote it through an aligned VA (the scanout BO was at MC 0xf408f0c000; now 0xf409000000). 1D-tiled and linear scanout do not care, which is why M1c2a passed. `McSetup::alloc_visible_aligned`, used for every GEM BO in VRAM.
+- Fix, big system-memory BOs: a GTT BO is contiguous pages here and the kernel hands out at most 4 MiB (order 10), so the wallpaper's 33 MiB upload failed ("Failed to allocate a buffer", blank background). Such a BO now goes to CPU-visible VRAM ("system-memory BO placed in VRAM"). A stopgap: 256 MiB is visible. GTT BOs of scattered pages are the fix.
+- Not a fault: GB_ADDR_CONFIG reads 0x10000000 and DMIF_ADDR_CALC 0x10000000, DMIF_ADDR_CONFIG 0x10011003 after 0x12011003 is written. Linux's amdgpu on this card reads the same (debugfs `amdgpu_regs`), and its GB_TILE_MODE table matches ours.
+- Open: Wayland clients render in software (`COSMIC_COMP_NO_CLIENT_GPU=1` in the image's `/home/root/session-env`). On the GPU every panel applet dies in `eglMakeCurrent` -> `driUnbindContext` -> `st_glFlush` -> `tc_flush`, calling an unmapped address, right after wgpu's "Re-initializing Gles context due to Wayland window".
+- Open: no keyboard or mouse in the guest (the host's are not passed through); `COSMIC_COMP_READBACK=1` (linear scanout of a read-back frame) takes 14 s a frame at 4K, reading VRAM through BAR0; `pop-launcher` segfaults once at start.
+
+- GPU rendering for Wayland clients on amdgpud (the applet crash above); GTT BOs of scattered pages; full DPMS off; the M4c cp-load timeout warning;
 - check table revisions, PPLL limits, HPD GPIOs and watermark registers on the Mac Pro.
 - Linux: `dce_v6_0.c` (crtc/encoder/connector/plane, `dce_v6_0_crtc_do_set_base`),
   `atombios_crtc.c` (SetPixelClock, EnableCRTC, SetCRTC_Timing),
