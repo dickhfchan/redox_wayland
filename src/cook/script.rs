@@ -81,8 +81,25 @@ function DYNAMIC_STATIC_INIT {
     fi
 }
 
+# Downloads Redox's config.sub to "$1". The last good download is kept in
+# build/gnu-config.sub and used when the server cannot be reached or turns the
+# request away (gitlab.redox-os.org answers some networks with 403).
 function GNU_CONFIG_GET {
-  wget -O "$1" "https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/master/config.sub?inline=false"
+  local url="${GNU_CONFIG_URL:-https://gitlab.redox-os.org/redox-os/gnu-config/-/raw/master/config.sub?inline=false}"
+  local cache="${COOKBOOK_ROOT:+${COOKBOOK_ROOT}/build/gnu-config.sub}"
+  if wget -O "$1" "${url}" && grep -q '^# Configuration validation subroutine script' "$1"; then
+    if [ -n "${cache}" ]; then
+      mkdir -p "$(dirname "${cache}")"
+      cp "$1" "${cache}.tmp"
+      mv "${cache}.tmp" "${cache}"
+    fi
+  elif [ -n "${cache}" ] && [ -s "${cache}" ]; then
+    echo "GNU_CONFIG_GET: download failed, using the copy in ${cache}" >&2
+    cp "${cache}" "$1"
+  else
+    echo "GNU_CONFIG_GET: download failed and there is no copy in build/gnu-config.sub" >&2
+    return 1
+  fi
 }
 
 # This ensure REDOXER_RUSTFLAGS_KEY always available or fallback
@@ -535,3 +552,73 @@ fi
 
 killall sccache
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::SHARED_PRESCRIPT;
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+    const CONFIG_SUB: &str = "#! /bin/sh\n# Configuration validation subroutine script.\n";
+
+    /// Runs GNU_CONFIG_GET in `root` with a `wget` that writes `body` and
+    /// exits with `status`; returns whether it succeeded.
+    fn gnu_config_get(root: &Path, body: &str, status: i32) -> bool {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let wget = bin.join("wget");
+        fs::write(
+            &wget,
+            format!("#!/bin/sh\nprintf '%s' '{body}' > \"$2\"\nexit {status}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&wget, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        Command::new("bash")
+            .arg("-ec")
+            .arg(format!("{SHARED_PRESCRIPT}\nGNU_CONFIG_GET out/config.sub"))
+            .current_dir(root)
+            .env("PATH", path)
+            .env("COOKBOOK_ROOT", root)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn root(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("cookbook-gnu-config-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("out")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn gnu_config_get_keeps_a_good_download() {
+        let root = root("good");
+        assert!(gnu_config_get(&root, CONFIG_SUB, 0));
+        assert_eq!(fs::read_to_string(root.join("out/config.sub")).unwrap(), CONFIG_SUB);
+        assert_eq!(fs::read_to_string(root.join("build/gnu-config.sub")).unwrap(), CONFIG_SUB);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gnu_config_get_falls_back_to_the_kept_copy() {
+        let root = root("fallback");
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("build/gnu-config.sub"), CONFIG_SUB).unwrap();
+        // a refused download (wget exits 8 on a 403)
+        assert!(gnu_config_get(&root, "", 8));
+        assert_eq!(fs::read_to_string(root.join("out/config.sub")).unwrap(), CONFIG_SUB);
+        // a challenge page served with status 200 is not a config.sub either
+        assert!(gnu_config_get(&root, "<!DOCTYPE html>", 0));
+        assert_eq!(fs::read_to_string(root.join("out/config.sub")).unwrap(), CONFIG_SUB);
+        assert_eq!(fs::read_to_string(root.join("build/gnu-config.sub")).unwrap(), CONFIG_SUB);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gnu_config_get_fails_without_a_copy() {
+        let root = root("none");
+        assert!(!gnu_config_get(&root, "", 8));
+        fs::remove_dir_all(root).unwrap();
+    }
+}

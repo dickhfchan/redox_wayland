@@ -840,6 +840,10 @@ pub(crate) fn fetch_apply_patches(
         let mut command = Command::new("bash");
         command.arg("-ex");
         command.current_dir(source_dir_tmp);
+        // As for build scripts: GNU_CONFIG_GET keeps its copy under it
+        if let Ok(root) = Path::new(".").canonicalize() {
+            command.env("COOKBOOK_ROOT", root);
+        }
         run_command_stdin(
             command,
             format!("{SHARED_PRESCRIPT}\n{script}").as_bytes(),
