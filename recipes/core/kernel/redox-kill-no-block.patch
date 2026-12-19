@@ -1,0 +1,18 @@
+--- a/src/context/context.rs
++++ b/src/context/context.rs
+@@ -277,6 +277,15 @@
+ 
+     /// Block the context, and return true if it was runnable before being blocked
+     pub fn block(&mut self, reason: &'static str) -> bool {
++        // A context that is being killed does not go to sleep. ForceKill marks a context and
++        // wakes it once; if the context was running then (a thread about to wait on a futex or
++        // a pipe while another thread of its process exits), that wake found nothing to do, the
++        // context blocked right after it, and nobody woke it again: the process never finished
++        // exiting and kept its pipes open. Staying runnable, the context returns from its wait
++        // and exits at the end of the system call or at the next tick.
++        if self.being_sigkilled {
++            return false;
++        }
+         if self.status.is_runnable() {
+             self.status = Status::Blocked;
+             self.status_reason = reason;

@@ -316,6 +316,8 @@ pre)
     run spawn-test2 60 spawn-test2
     # A thread waiting on a futex is still woken after the process forks
     run futex-fork 60 futex-fork-test
+    # A process finishes exiting while its other threads are going to sleep
+    run exit-race 120 exit-race-test
     run coreutils-smoke 180 coreutils-smoke
     ;;
 session)

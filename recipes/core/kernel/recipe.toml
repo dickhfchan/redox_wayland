@@ -20,6 +20,11 @@ patches = [
     # them a reader that had just seen the writer alive missed the notify and
     # never got end-of-file (the last stages of a shell pipeline hung)
     "redox-pipe-close-notify.patch",
+    # A context that is being killed does not block. One that was running when
+    # its process exited blocked right after the kill's only wake and stayed:
+    # the process never finished exiting and kept its pipes open (`sort | paste`
+    # hung with one of sort's worker threads asleep)
+    "redox-kill-no-block.patch",
 ]
 
 [build]
