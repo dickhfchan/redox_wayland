@@ -1,9 +1,9 @@
 diff --git a/drivers/usb/xhcid/src/executor.rs b/drivers/usb/xhcid/src/executor.rs
 new file mode 100644
-index 00000000..7fd8ead2
+index 00000000..9c6d0b8f
 --- /dev/null
 +++ b/drivers/usb/xhcid/src/executor.rs
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,410 @@
 +//! `block_on` that survives a lost wakeup.
 +//!
 +//! xhcid's transfers are futures woken by the IRQ reactor thread. With
@@ -20,7 +20,8 @@ index 00000000..7fd8ead2
 +use std::future::Future;
 +use std::pin::pin;
 +use std::sync::atomic::{AtomicBool, Ordering};
-+use std::sync::Arc;
++use std::sync::mpsc::{Receiver, RecvTimeoutError};
++use std::sync::{Arc, Mutex};
 +use std::task::{Context, Poll, Wake, Waker};
 +use std::thread::{self, Thread};
 +use std::time::{Duration, Instant};
@@ -45,13 +46,22 @@ index 00000000..7fd8ead2
 +
 +/// Runs `fut` to completion on this thread; logs when a wakeup was lost
 +pub fn block_on<F: Future>(fut: F) -> F::Output {
-+    block_on_with(fut, RECHECK, || {
-+        log::warn!("xhcid: a transfer completed without waking its waiter (recovered)");
++    block_on_with(fut, RECHECK, |woke| {
++        if woke {
++            log::warn!("xhcid: a waiter slept through its wakeup (recovered)");
++        } else {
++            log::warn!("xhcid: a transfer completed without waking its waiter (recovered)");
++        }
 +    })
 +}
 +
-+/// `block_on` with the recheck interval and the lost-wakeup hook given
-+pub fn block_on_with<F: Future>(fut: F, recheck: Duration, mut lost: impl FnMut()) -> F::Output {
++/// `block_on` with the recheck interval and the lost-wakeup hook given; the
++/// hook learns whether the wake had come (and the park slept through it)
++pub fn block_on_with<F: Future>(
++    fut: F,
++    recheck: Duration,
++    mut lost: impl FnMut(bool),
++) -> F::Output {
 +    let notify = Arc::new(Notify {
 +        woken: AtomicBool::new(false),
 +        thread: thread::current(),
@@ -60,10 +70,11 @@ index 00000000..7fd8ead2
 +    let mut cx = Context::from_waker(&waker);
 +    let mut fut = pin!(fut);
 +    let mut timed_out = false;
++    let mut woke = false;
 +    loop {
 +        if let Poll::Ready(output) = fut.as_mut().poll(&mut cx) {
 +            if timed_out {
-+                lost();
++                lost(woke);
 +            }
 +            return output;
 +        }
@@ -75,8 +86,64 @@ index 00000000..7fd8ead2
 +        }
 +        let start = Instant::now();
 +        thread::park_timeout(recheck);
-+        notify.woken.store(false, Ordering::Release);
++        woke = notify.woken.swap(false, Ordering::Acquire);
 +        timed_out = start.elapsed() >= recheck;
++    }
++}
++
++/// One poll of a transfer future's event slot, which the IRQ reactor fills
++/// before it wakes `registered` (the waker the future gave the reactor, if
++/// it has registered). Returns the event if it is there; otherwise makes
++/// `current` the waker to wake, and looks once more in case the event came
++/// in between.
++///
++/// Each lock is taken and released in a statement of its own. With the
++/// first one as an `if let` condition, its guard lived through the `else`
++/// branches (edition 2018) and the second look locked the slot again: every
++/// poll that found no event yet deadlocked its thread, and the reactor then
++/// blocked on the slot with the event ring held. A transfer that waited
++/// longer than `RECHECK` (a quiet keyboard, or any transfer on a busy
++/// system) took the whole controller down that way.
++pub fn take_event<T>(
++    slot: &Mutex<Option<T>>,
++    registered: Option<&Mutex<Waker>>,
++    current: &Waker,
++) -> Option<T> {
++    let event = slot.lock().unwrap().take();
++    if event.is_some() {
++        return event;
++    }
++    registered?.lock().unwrap().clone_from(current);
++    let event = slot.lock().unwrap().take();
++    event
++}
++
++/// `rx.recv()` that survives a lost wakeup: a thread blocked in `recv` was
++/// sometimes not woken when a job was queued for it (the same Redox fault
++/// `block_on` works around), and the request it was to serve hung: a USB
++/// keyboard whose first read went to a sleeping endpoint worker stayed dead.
++/// Here the receiver looks again every `recheck`. Jobs carry the time they
++/// were queued; `late` is told how long a job waited when only a recheck
++/// found it and it had waited at least a quarter of `recheck`. Returns None
++/// once every sender is gone.
++pub fn recv_rechecked<T>(
++    rx: &Receiver<(Instant, T)>,
++    recheck: Duration,
++    mut late: impl FnMut(Duration),
++) -> Option<T> {
++    let mut timed_out = false;
++    loop {
++        match rx.recv_timeout(recheck) {
++            Ok((queued, job)) => {
++                let waited = queued.elapsed();
++                if timed_out && waited >= recheck / 4 {
++                    late(waited);
++                }
++                return Some(job);
++            }
++            Err(RecvTimeoutError::Timeout) => timed_out = true,
++            Err(RecvTimeoutError::Disconnected) => return None,
++        }
 +    }
 +}
 +
@@ -121,7 +188,7 @@ index 00000000..7fd8ead2
 +    #[test]
 +    fn ready_future_returns_without_lost_report() {
 +        let mut lost = 0;
-+        assert_eq!(block_on_with(async { 3 }, RECHECK, || lost += 1), 3);
++        assert_eq!(block_on_with(async { 3 }, RECHECK, |_| lost += 1), 3);
 +        assert_eq!(lost, 0);
 +    }
 +
@@ -136,7 +203,7 @@ index 00000000..7fd8ead2
 +        let mut lost = 0;
 +        // A long recheck: the wake must be what ends the wait
 +        let start = Instant::now();
-+        assert_eq!(block_on_with(fut, Duration::from_secs(10), || lost += 1), 7);
++        assert_eq!(block_on_with(fut, Duration::from_secs(10), |_| lost += 1), 7);
 +        assert!(start.elapsed() < Duration::from_secs(5));
 +        assert_eq!(lost, 0);
 +        t.join().unwrap();
@@ -150,11 +217,11 @@ index 00000000..7fd8ead2
 +            // Ready, but the wake never comes
 +            done.store(true, Ordering::SeqCst);
 +        });
-+        let mut lost = 0;
++        let mut lost = Vec::new();
 +        let start = Instant::now();
-+        assert_eq!(block_on_with(fut, Duration::from_millis(30), || lost += 1), 7);
++        assert_eq!(block_on_with(fut, Duration::from_millis(30), |w| lost.push(w)), 7);
 +        assert!(start.elapsed() < Duration::from_secs(2));
-+        assert_eq!(lost, 1);
++        assert_eq!(lost, [false]);
 +        t.join().unwrap();
 +    }
 +
@@ -168,7 +235,7 @@ index 00000000..7fd8ead2
 +            }
 +            done.store(true, Ordering::SeqCst);
 +        });
-+        block_on_with(fut, Duration::from_millis(10), || {});
++        block_on_with(fut, Duration::from_millis(10), |_| {});
 +        assert!(polls.load(Ordering::SeqCst) >= 3);
 +        t.join().unwrap();
 +    }
@@ -184,9 +251,167 @@ index 00000000..7fd8ead2
 +            done.store(true, Ordering::SeqCst);
 +        });
 +        let mut lost = 0;
-+        assert_eq!(block_on_with(fut, Duration::from_millis(30), || lost += 1), 7);
++        assert_eq!(block_on_with(fut, Duration::from_millis(30), |_| lost += 1), 7);
 +        assert_eq!(lost, 1);
 +        t.join().unwrap();
++    }
++
++    fn waker() -> Waker {
++        Waker::from(Arc::new(Notify {
++            woken: AtomicBool::new(false),
++            thread: thread::current(),
++        }))
++    }
++
++    /// Runs `f` on its own thread; panics if it has not returned in 2 s
++    fn within_2s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
++        let (tx, rx) = std::sync::mpsc::channel();
++        thread::spawn(move || tx.send(f()));
++        rx.recv_timeout(Duration::from_secs(2))
++            .expect("still blocked after 2 s: deadlock")
++    }
++
++    #[test]
++    fn take_event_returns_the_event_once() {
++        let slot = Mutex::new(Some(5));
++        assert_eq!(take_event(&slot, None, &waker()), Some(5));
++        assert_eq!(take_event(&slot, None, &waker()), None);
++    }
++
++    #[test]
++    fn take_event_before_registering_leaves_the_slot_unlocked() {
++        let slot: Mutex<Option<u32>> = Mutex::new(None);
++        assert_eq!(take_event(&slot, None, &waker()), None);
++        assert!(slot.try_lock().is_ok());
++    }
++
++    #[test]
++    fn repoll_before_the_event_does_not_deadlock() {
++        // The poll the executor's recheck makes while a device stays quiet
++        let got = within_2s(|| {
++            let slot: Mutex<Option<u32>> = Mutex::new(None);
++            let registered = Mutex::new(waker());
++            let first = take_event(&slot, Some(&registered), &waker());
++            let second = take_event(&slot, Some(&registered), &waker());
++            let unlocked = slot.try_lock().is_ok();
++            (first, second, unlocked)
++        });
++        assert_eq!(got, (None, None, true));
++    }
++
++    #[test]
++    fn repoll_makes_the_current_waker_the_registered_one() {
++        let got = within_2s(|| {
++            let slot: Mutex<Option<u32>> = Mutex::new(None);
++            let (old, new) = (waker(), waker());
++            let registered = Mutex::new(old.clone());
++            let event = take_event(&slot, Some(&registered), &new);
++            let now = registered.lock().unwrap();
++            (event, now.will_wake(&new), now.will_wake(&old))
++        });
++        assert_eq!(got, (None, true, false));
++    }
++
++    #[test]
++    fn transfer_that_outlasts_the_recheck_still_completes() {
++        // A future shaped like xhcid's: registers once, then only looks at
++        // its slot. The event comes after several rechecks.
++        struct Transfer {
++            slot: Arc<Mutex<Option<u32>>>,
++            registered: Option<Arc<Mutex<Waker>>>,
++            shared: Arc<Mutex<Option<Arc<Mutex<Waker>>>>>,
++        }
++        impl Future for Transfer {
++            type Output = u32;
++            fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context) -> Poll<u32> {
++                match take_event(&self.slot, self.registered.as_deref(), cx.waker()) {
++                    Some(event) => Poll::Ready(event),
++                    None => {
++                        if self.registered.is_none() {
++                            let waker = Arc::new(Mutex::new(cx.waker().clone()));
++                            *self.shared.lock().unwrap() = Some(Arc::clone(&waker));
++                            self.registered = Some(waker);
++                        }
++                        Poll::Pending
++                    }
++                }
++            }
++        }
++        let got = within_2s(|| {
++            let slot = Arc::new(Mutex::new(None));
++            let shared = Arc::new(Mutex::new(None::<Arc<Mutex<Waker>>>));
++            let (reactor_slot, reactor_shared) = (Arc::clone(&slot), Arc::clone(&shared));
++            let reactor = thread::spawn(move || {
++                thread::sleep(Duration::from_millis(60));
++                *reactor_slot.lock().unwrap() = Some(9);
++                let waker = reactor_shared.lock().unwrap().clone().unwrap();
++                let waker = waker.lock().unwrap().clone();
++                waker.wake();
++            });
++            let fut = Transfer { slot, registered: None, shared };
++            let got = block_on_with(fut, Duration::from_millis(10), |_| {});
++            reactor.join().unwrap();
++            got
++        });
++        assert_eq!(got, 9);
++    }
++
++    #[test]
++    fn recv_rechecked_returns_queued_jobs_in_order_without_report() {
++        let (tx, rx) = std::sync::mpsc::channel();
++        tx.send((Instant::now(), 1)).unwrap();
++        tx.send((Instant::now(), 2)).unwrap();
++        let mut late = 0;
++        assert_eq!(recv_rechecked(&rx, Duration::from_millis(20), |_| late += 1), Some(1));
++        assert_eq!(recv_rechecked(&rx, Duration::from_millis(20), |_| late += 1), Some(2));
++        assert_eq!(late, 0);
++    }
++
++    #[test]
++    fn recv_rechecked_waits_through_rechecks_for_a_job() {
++        let (tx, rx) = std::sync::mpsc::channel();
++        let t = thread::spawn(move || {
++            thread::sleep(Duration::from_millis(35));
++            tx.send((Instant::now(), 4)).unwrap();
++            // Keep the sender alive until the job is taken
++            thread::sleep(Duration::from_millis(50));
++        });
++        let mut late = 0;
++        let got = within_2s(move || {
++            let got = recv_rechecked(&rx, Duration::from_millis(10), |_| late += 1);
++            (got, late)
++        });
++        // Woken by the send itself: found at once, so not reported
++        assert_eq!(got, (Some(4), 0));
++        t.join().unwrap();
++    }
++
++    #[test]
++    fn recv_rechecked_reports_a_job_only_a_recheck_found() {
++        // A job that has waited (queued 30 ms "ago") when a recheck finds
++        // it: what a lost wakeup looks like to the receiver
++        let (tx, rx) = std::sync::mpsc::channel();
++        let t = thread::spawn(move || {
++            thread::sleep(Duration::from_millis(30));
++            tx.send((Instant::now() - Duration::from_millis(30), 6)).unwrap();
++            thread::sleep(Duration::from_millis(50));
++        });
++        let mut waits = Vec::new();
++        let got = within_2s(move || {
++            let got = recv_rechecked(&rx, Duration::from_millis(10), |w| waits.push(w));
++            (got, waits)
++        });
++        assert_eq!(got.0, Some(6));
++        assert_eq!(got.1.len(), 1);
++        assert!(got.1[0] >= Duration::from_millis(30));
++        t.join().unwrap();
++    }
++
++    #[test]
++    fn recv_rechecked_ends_when_the_senders_are_gone() {
++        let (tx, rx) = std::sync::mpsc::channel::<(Instant, u32)>();
++        drop(tx);
++        assert_eq!(recv_rechecked(&rx, Duration::from_millis(10), |_| {}), None);
 +    }
 +}
 diff --git a/drivers/usb/xhcid/src/main.rs b/drivers/usb/xhcid/src/main.rs
@@ -240,10 +465,10 @@ index fb9635fd..ab251793 100644
  fn main() {
 diff --git a/drivers/usb/xhcid/src/scheme_loop.rs b/drivers/usb/xhcid/src/scheme_loop.rs
 new file mode 100644
-index 00000000..3ed26d8e
+index 00000000..db13ed41
 --- /dev/null
 +++ b/drivers/usb/xhcid/src/scheme_loop.rs
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,109 @@
 +//! The usb scheme's request loop.
 +//!
 +//! A transfer on a data endpoint waits for the device: an interrupt IN read
@@ -257,14 +482,17 @@ index 00000000..3ed26d8e
 +use std::sync::mpsc::{channel, Sender};
 +use std::sync::Arc;
 +use std::thread;
++use std::time::Instant;
 +
 +use redox_scheme::scheme::{Op, SchemeState, SchemeSync};
 +use redox_scheme::{CallerCtx, RequestKind, Response, SignalBehavior, Socket};
 +use syscall::error::{Error, ENOSYS};
 +
++use crate::executor::{recv_rechecked, RECHECK};
 +use crate::xhci::Xhci;
 +
-+type Job = (Op, CallerCtx);
++/// A request for an endpoint worker, with the time it was queued
++type Job = (Instant, (Op, CallerCtx));
 +
 +pub fn serve<const N: usize>(socket: Arc<Socket>, hci: Arc<Xhci<N>>) -> ! {
 +    let mut state = SchemeState::new();
@@ -291,10 +519,10 @@ index 00000000..3ed26d8e
 +                            let worker = workers
 +                                .entry(fd)
 +                                .or_insert_with(|| spawn_worker(fd, &socket, &hci));
-+                            if let Err(err) = worker.send((op, caller)) {
++                            if let Err(err) = worker.send((Instant::now(), (op, caller))) {
 +                                // The worker is gone (it never exits on its own)
 +                                log::error!("xhcid: endpoint worker for fd {} gone", fd);
-+                                let (op, caller) = err.0;
++                                let (_, (op, caller)) = err.0;
 +                                respond(&socket, op.handle_sync(caller, &mut &*hci, &mut state));
 +                            }
 +                        }
@@ -331,7 +559,13 @@ index 00000000..3ed26d8e
 +        .spawn(move || {
 +            // Reads and writes keep no per-call scheme state
 +            let mut state = SchemeState::new();
-+            for (op, caller) in rx {
++            // Not `for job in rx`: see recv_rechecked
++            while let Some((op, caller)) = recv_rechecked(&rx, RECHECK, |waited| {
++                log::warn!(
++                    "xhcid: an endpoint worker slept {} ms through a queued request (recovered)",
++                    waited.as_millis()
++                );
++            }) {
 +                respond(&socket, op.handle_sync(caller, &mut &*hci, &mut state));
 +            }
 +        })
@@ -427,11 +661,140 @@ index 24b160ba..eb6961ed 100644
  
              let (event_trb, command_trb) = self
                  .execute_command(|trb, cycle| {
+diff --git a/drivers/usb/xhcid/src/xhci/device/descriptors.rs b/drivers/usb/xhcid/src/xhci/device/descriptors.rs
+index 85a618ca..12a41b8a 100644
+--- a/drivers/usb/xhcid/src/xhci/device/descriptors.rs
++++ b/drivers/usb/xhcid/src/xhci/device/descriptors.rs
+@@ -125,12 +125,14 @@ impl<const N: usize> Xhci<N> {
+                 .ring()
+                 .expect("no ring for the default control pipe");
+ 
++            // The setup TRB is not the xHC's until the waiter is registered
++            // (cycle bit inverted): see EventTrbFuture::registered
+             let first_index = ring.next_index();
+-            let (cmd, cycle) = (&mut ring.trbs[first_index], ring.cycle);
++            let (cmd, first_cycle) = (&mut ring.trbs[first_index], ring.cycle);
+             cmd.setup(
+                 usb::Setup::get_descriptor(kind, value, index, len as u16),
+                 TransferKind::In,
+-                cycle,
++                !first_cycle,
+             );
+ 
+             let (cmd, cycle) = ring.next();
+@@ -147,13 +149,15 @@ impl<const N: usize> Xhci<N> {
+             let ent = false;
+             cmd.status(interrupter, input, ioc, ch, ent, cycle);
+ 
+-            self.next_transfer_event_trb(
++            let future = self.next_transfer_event_trb(
+                 RingId::default_control_pipe(port),
+                 &ring,
+                 &ring.trbs[first_index],
+                 &ring.trbs[last_index],
+                 EventDoorbell::new(self, usize::from(slot), Self::def_control_endp_doorbell()),
+-            )
++            );
++            ring.trbs[first_index].set_cycle(first_cycle);
++            future
+         };
+ 
+         debug!("Waiting for the next transfer event TRB...");
+diff --git a/drivers/usb/xhcid/src/xhci/device/drivers.rs b/drivers/usb/xhcid/src/xhci/device/drivers.rs
+index 3164473f..a52ab713 100644
+--- a/drivers/usb/xhcid/src/xhci/device/drivers.rs
++++ b/drivers/usb/xhcid/src/xhci/device/drivers.rs
+@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
+ use std::convert::TryFrom;
+ use std::process;
+ 
+-use log::{debug, info, trace};
++use log::{debug, error, info, trace};
+ use serde::Deserialize;
+ use syscall::error::{Error, Result, EBADF, EBADMSG, ENOENT};
+ 
+@@ -117,20 +117,41 @@ impl<const N: usize> Xhci<N> {
+                 } else {
+                     "/usr/lib/drivers/".to_owned() + command
+                 };
+-                let process = process::Command::new(command)
+-                    .args(
+-                        args.into_iter()
+-                            .map(|arg| {
+-                                arg.replace("$SCHEME", &self.scheme_name)
+-                                    .replace("$PORT", &format!("{}", port))
+-                                    .replace("$IF_NUM", &format!("{}", ifdesc.number))
+-                                    .replace("$IF_PROTO", &format!("{}", ifdesc.protocol))
+-                            })
+-                            .collect::<Vec<_>>(),
+-                    )
+-                    .stdin(process::Stdio::null())
+-                    .spawn()
+-                    .or(Err(Error::new(ENOENT)))?;
++                let args = args
++                    .iter()
++                    .map(|arg| {
++                        arg.replace("$SCHEME", &self.scheme_name)
++                            .replace("$PORT", &format!("{}", port))
++                            .replace("$IF_NUM", &format!("{}", ifdesc.number))
++                            .replace("$IF_PROTO", &format!("{}", ifdesc.protocol))
++                    })
++                    .collect::<Vec<_>>();
++                // A spawn here failed now and then (seen with a second HID
++                // device attached while the first one's driver was starting),
++                // and that device then had no driver until the next boot.
++                // The error used to be reported as ENOENT whatever it was.
++                const SPAWN_TRIES: usize = 3;
++                let mut tries = 0;
++                let process = loop {
++                    tries += 1;
++                    match process::Command::new(&command)
++                        .args(&args)
++                        .stdin(process::Stdio::null())
++                        .spawn()
++                    {
++                        Ok(process) => break process,
++                        Err(err) => {
++                            error!(
++                                "xhcid: spawning {:?} for port {} (try {} of {}): {}",
++                                driver.command, port, tries, SPAWN_TRIES, err
++                            );
++                            if tries == SPAWN_TRIES {
++                                return Err(Error::new(err.raw_os_error().unwrap_or(ENOENT)));
++                            }
++                            std::thread::sleep(std::time::Duration::from_millis(50));
++                        }
++                    }
++                };
+                 self.drivers.alter(port, |children_opt| {
+                     let mut children = children_opt.unwrap_or_else(|| Vec::new());
+                     children.push(process);
 diff --git a/drivers/usb/xhcid/src/xhci/device/enumerator.rs b/drivers/usb/xhcid/src/xhci/device/enumerator.rs
-index 36fa0085..b9efba70 100644
+index 36fa0085..77d026b1 100644
 --- a/drivers/usb/xhcid/src/xhci/device/enumerator.rs
 +++ b/drivers/usb/xhcid/src/xhci/device/enumerator.rs
-@@ -109,7 +109,7 @@ impl<const N: usize> DeviceEnumerator<N> {
+@@ -27,10 +27,16 @@ impl<const N: usize> DeviceEnumerator<N> {
+     pub fn run(&mut self) {
+         loop {
+             debug!("Start Device Enumerator Loop");
+-            let request = match self.request_queue.recv() {
+-                Ok(req) => req,
+-                Err(err) => {
+-                    panic!("Failed to received an enumeration request! error: {}", err)
++            // Looks again every RECHECK: a thread blocked in recv was
++            // sometimes not woken for a queued request (see
++            // executor::recv_rechecked), and that port's device never came up
++            let request = loop {
++                match self.request_queue.recv_timeout(crate::executor::RECHECK) {
++                    Ok(req) => break req,
++                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
++                    Err(err) => {
++                        panic!("Failed to received an enumeration request! error: {}", err)
++                    }
+                 }
+             };
+ 
+@@ -109,7 +115,7 @@ impl<const N: usize> DeviceEnumerator<N> {
                      }
                  }
  
@@ -440,7 +803,7 @@ index 36fa0085..b9efba70 100644
                  match result {
                      Ok(_) => {
                          info!("Device on port {} was attached", port_id);
-@@ -128,7 +128,7 @@ impl<const N: usize> DeviceEnumerator<N> {
+@@ -128,7 +134,7 @@ impl<const N: usize> DeviceEnumerator<N> {
                      port_id,
                      self.hci.get_pls(port_id)
                  );
@@ -859,8 +1222,99 @@ index df722ebc..d90e45b9 100644
              }
          }
          Ok(buf.len())
+diff --git a/drivers/usb/xhcid/src/xhci/transfer.rs b/drivers/usb/xhcid/src/xhci/transfer.rs
+index c93f46e4..0141cf59 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer.rs
+@@ -57,17 +57,21 @@ impl<const N: usize> Xhci<N> {
+             debug!("Sending command with cycle bit {}", u8::from(cycle));
+ 
+             {
++                // Not the xHC's until its waiter is registered (cycle bit
++                // inverted): see EventTrbFuture::registered
+                 let command_trb = &mut command_ring.trbs[cmd_index];
+-                f(command_trb, cycle);
++                f(command_trb, !cycle);
+             }
+ 
+             // get the future here before awaiting, to destroy the lock before deadlock
+             let command_trb = &command_ring.trbs[cmd_index];
+-            self.next_command_completion_event_trb(
++            let future = self.next_command_completion_event_trb(
+                 &*command_ring,
+                 command_trb,
+                 EventDoorbell::new(self, 0, 0),
+-            )
++            );
++            command_ring.trbs[cmd_index].set_cycle(cycle);
++            future
+         };
+ 
+         let trbs = next_event.await;
+@@ -104,9 +108,11 @@ impl<const N: usize> Xhci<N> {
+ 
+             let ring = endpoint_state.ring().ok_or(Error::new(EIO))?;
+ 
++            // The setup TRB is not the xHC's until the waiter is registered
++            // (cycle bit inverted): see EventTrbFuture::registered
+             let first_index = ring.next_index();
+-            let (cmd, cycle) = (&mut ring.trbs[first_index], ring.cycle);
+-            cmd.setup(setup, tk, cycle);
++            let (cmd, first_cycle) = (&mut ring.trbs[first_index], ring.cycle);
++            cmd.setup(setup, tk, !first_cycle);
+ 
+             if tk != TransferKind::NoData {
+                 loop {
+@@ -129,13 +135,15 @@ impl<const N: usize> Xhci<N> {
+             let ent = false;
+             cmd.status(interrupter, input, ioc, ch, ent, cycle);
+ 
+-            self.next_transfer_event_trb(
++            let future = self.next_transfer_event_trb(
+                 RingId::default_control_pipe(port_num),
+                 ring,
+                 &ring.trbs[first_index],
+                 &ring.trbs[last_index],
+                 EventDoorbell::new(self, usize::from(slot), Self::def_control_endp_doorbell()),
+-            )
++            );
++            ring.trbs[first_index].set_cycle(first_cycle);
++            future
+         };
+ 
+         let trbs = future.await;
+@@ -201,13 +209,18 @@ impl<const N: usize> Xhci<N> {
+             ),
+         };
+ 
++        // The first TRB is not the xHC's until the waiter is registered
++        // (cycle bit inverted): see EventTrbFuture::registered
++        let mut first = None;
+         let future = loop {
+             let last_index = ring.next_index();
+             let (trb, cycle) = (&mut ring.trbs[last_index], ring.cycle);
++            let held_back = first.is_none();
++            let (first_index, first_cycle) = *first.get_or_insert((last_index, cycle));
+ 
+-            match d(trb, cycle) {
++            match d(trb, cycle != held_back) {
+                 ControlFlow::Break => {
+-                    break self.next_transfer_event_trb(
++                    let future = self.next_transfer_event_trb(
+                         RingId {
+                             port: port_num,
+                             endpoint_num: endp_num,
+@@ -227,6 +240,8 @@ impl<const N: usize> Xhci<N> {
+                             },
+                         ),
+                     );
++                    ring.trbs[first_index].set_cycle(first_cycle);
++                    break future;
+                 }
+                 ControlFlow::Continue => continue,
+             }
 diff --git a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
-index da5f70b1..9b5e9e4c 100644
+index da5f70b1..620138d6 100644
 --- a/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
 +++ b/drivers/usb/xhcid/src/xhci/transfer/irq_reactor.rs
 @@ -22,7 +22,9 @@ use crate::xhci::{EndpNum, PortId, Xhci};
@@ -886,7 +1340,15 @@ index da5f70b1..9b5e9e4c 100644
      }
  }
  
-@@ -556,6 +559,8 @@ struct FutureState {
+@@ -294,7 +297,6 @@ impl<const N: usize> IrqReactor<N> {
+             //hci_clone.event_handler_finished();
+             return EventProcessResult::EventRingFull;
+         }
+-
+         trace!("Handling requests");
+         self.handle_requests();
+         trace!("Requests handled");
+@@ -556,6 +558,8 @@ struct FutureState {
      message: Arc<Mutex<Option<NextEventTrb>>>,
      is_isoch_or_vf: bool,
      state_kind: StateKind,
@@ -895,7 +1357,55 @@ index da5f70b1..9b5e9e4c 100644
  }
  
  pub struct EventDoorbell {
-@@ -598,21 +603,36 @@ impl Future for EventTrbFuture {
+@@ -590,6 +594,47 @@ enum EventTrbFuture {
+     Finished,
+ }
+ 
++impl EventTrbFuture {
++    /// A future whose state the IRQ reactor already has when this returns.
++    ///
++    /// The state used to be sent on the first poll, after the TRB was in
++    /// the ring. An endpoint that is already running (an interrupt endpoint
++    /// its device keeps waking, or one another thread rings the doorbell
++    /// of) may take the TRB before that poll; its event then found no state
++    /// ("Lost event TRB") and the transfer waited forever: USB keyboards and
++    /// mice went dead under load. The caller keeps the TRB from the xHC
++    /// (first TRB written with the cycle bit inverted) until this returns,
++    /// then releases it with `Trb::set_cycle`.
++    fn registered(
++        state_kind: StateKind,
++        is_isoch_or_vf: bool,
++        sender: Sender<State>,
++        doorbell: EventDoorbell,
++    ) -> Self {
++        let message = Arc::new(Mutex::new(None));
++        // Replaced by the waiter's own waker on the first poll
++        let waker = Arc::new(Mutex::new(task::Waker::noop().clone()));
++        sender
++            .send(State {
++                message: Arc::clone(&message),
++                is_isoch_or_vf,
++                kind: state_kind,
++                waker: Arc::clone(&waker),
++            })
++            .expect("IRQ reactor thread unexpectedly stopped");
++        Self::Pending {
++            state: FutureState {
++                message,
++                is_isoch_or_vf,
++                state_kind,
++                waker: Some(waker),
++            },
++            sender,
++            doorbell_opt: Some(doorbell),
++        }
++    }
++}
++
+ impl Future for EventTrbFuture {
+     type Output = NextEventTrb;
+ 
+@@ -598,23 +643,36 @@ impl Future for EventTrbFuture {
          trace!("Start poll!");
          let message = match this {
              &mut Self::Pending {
@@ -907,38 +1417,47 @@ index da5f70b1..9b5e9e4c 100644
 -                Some(message) => message,
 -
 -                None => {
-+            } => {
-+                if let Some(message) = state.message.lock().unwrap().take() {
-+                    message
-+                } else if let Some(waker) = &state.waker {
-+                    // Polled again before the event came (a stray wakeup):
-+                    // keep the one registered state, with the current waker.
-+                    // Registering a second state used to leave a stale copy
-+                    // in the reactor; once the ring wrapped, it took the
-+                    // event of a later transfer at the same TRB address, and
-+                    // that transfer waited forever.
-+                    waker.lock().unwrap().clone_from(context.waker());
-+                    // The event may have come in between
-+                    match state.message.lock().unwrap().take() {
-+                        Some(message) => message,
-+                        None => return task::Poll::Pending,
-+                    }
-+                } else {
-                     // Register state with IRQ reactor
-                     trace!("Send state {:X?}", state.state_kind);
-+                    let waker = Arc::new(Mutex::new(context.waker().clone()));
-+                    state.waker = Some(Arc::clone(&waker));
-                     sender
-                         .send(State {
-                             message: Arc::clone(&state.message),
-                             is_isoch_or_vf: state.is_isoch_or_vf,
-                             kind: state.state_kind,
+-                    // Register state with IRQ reactor
+-                    trace!("Send state {:X?}", state.state_kind);
+-                    sender
+-                        .send(State {
+-                            message: Arc::clone(&state.message),
+-                            is_isoch_or_vf: state.is_isoch_or_vf,
+-                            kind: state.state_kind,
 -                            waker: context.waker().clone(),
-+                            waker,
-                         })
-                         .expect("IRQ reactor thread unexpectedly stopped");
+-                        })
+-                        .expect("IRQ reactor thread unexpectedly stopped");
++            } => {
++                if let Some(message) = crate::executor::take_event(
++                    &state.message,
++                    state.waker.as_deref(),
++                    context.waker(),
++                ) {
++                    message
++                } else {
++                    // A state is registered once: at creation for transfers
++                    // and commands (see `EventTrbFuture::registered`), here
++                    // for the rest. A second state for the same TRB used to
++                    // stay behind in the reactor; once the ring wrapped, it
++                    // took the event of a later transfer at the same TRB
++                    // address, and that transfer waited forever.
++                    if state.waker.is_none() {
++                        trace!("Send state {:X?}", state.state_kind);
++                        let waker = Arc::new(Mutex::new(context.waker().clone()));
++                        state.waker = Some(Arc::clone(&waker));
++                        sender
++                            .send(State {
++                                message: Arc::clone(&state.message),
++                                is_isoch_or_vf: state.is_isoch_or_vf,
++                                kind: state.state_kind,
++                                waker,
++                            })
++                            .expect("IRQ reactor thread unexpectedly stopped");
++                    }
  
-@@ -622,7 +642,7 @@ impl Future for EventTrbFuture {
+                     // Doorbell must be rung after sending state
+                     if let Some(doorbell) = doorbell_opt.take() {
+@@ -622,7 +680,7 @@ impl Future for EventTrbFuture {
                      }
                      return task::Poll::Pending;
                  }
@@ -947,23 +1466,64 @@ index da5f70b1..9b5e9e4c 100644
              &mut Self::Finished => panic!("Polling finished EventTrbFuture again."),
          };
          trace!("finished!");
-@@ -690,6 +710,7 @@ impl<const N: usize> Xhci<N> {
-                     last_phys_ptr,
-                 },
-                 message: Arc::new(Mutex::new(None)),
-+                waker: None,
+@@ -681,19 +739,16 @@ impl<const N: usize> Xhci<N> {
+         let is_isoch_or_vf = last_trb.trb_type() == TrbType::Isoch as u8;
+         let first_phys_ptr = ring.trb_phys_ptr(self.cap.ac64(), first_trb);
+         let last_phys_ptr = ring.trb_phys_ptr(self.cap.ac64(), last_trb);
+-        EventTrbFuture::Pending {
+-            state: FutureState {
+-                is_isoch_or_vf,
+-                state_kind: StateKind::Transfer {
+-                    ring_id,
+-                    first_phys_ptr,
+-                    last_phys_ptr,
+-                },
+-                message: Arc::new(Mutex::new(None)),
++        EventTrbFuture::registered(
++            StateKind::Transfer {
++                ring_id,
++                first_phys_ptr,
++                last_phys_ptr,
              },
-             sender: self.irq_reactor_sender.clone(),
-             doorbell_opt: Some(doorbell),
-@@ -716,6 +737,7 @@ impl<const N: usize> Xhci<N> {
-                     phys_ptr: command_ring.trb_phys_ptr(self.cap.ac64(), trb),
-                 },
-                 message: Arc::new(Mutex::new(None)),
-+                waker: None,
+-            sender: self.irq_reactor_sender.clone(),
+-            doorbell_opt: Some(doorbell),
+-        }
++            is_isoch_or_vf,
++            self.irq_reactor_sender.clone(),
++            doorbell,
++        )
+     }
+     pub fn next_command_completion_event_trb(
+         &self,
+@@ -708,18 +763,16 @@ impl<const N: usize> Xhci<N> {
+         if !trb.is_command_trb() {
+             panic!("Invalid TRB type given to next_command_completion_event_trb(): {} (TRB {:?}. Expected command TRB.", trb.trb_type(), trb)
+         }
+-        EventTrbFuture::Pending {
+-            state: FutureState {
+-                // This is only possible for transfers if they are isochronous, or for Force Event TRBs (virtualization).
+-                is_isoch_or_vf: false,
+-                state_kind: StateKind::CommandCompletion {
+-                    phys_ptr: command_ring.trb_phys_ptr(self.cap.ac64(), trb),
+-                },
+-                message: Arc::new(Mutex::new(None)),
++        // is_isoch_or_vf is only possible for transfers if they are
++        // isochronous, or for Force Event TRBs (virtualization).
++        EventTrbFuture::registered(
++            StateKind::CommandCompletion {
++                phys_ptr: command_ring.trb_phys_ptr(self.cap.ac64(), trb),
              },
-             sender: self.irq_reactor_sender.clone(),
-             doorbell_opt: Some(doorbell),
-@@ -741,6 +763,7 @@ impl<const N: usize> Xhci<N> {
+-            sender: self.irq_reactor_sender.clone(),
+-            doorbell_opt: Some(doorbell),
+-        }
++            false,
++            self.irq_reactor_sender.clone(),
++            doorbell,
++        )
+     }
+     pub fn next_misc_event_trb(
+         &self,
+@@ -741,6 +794,7 @@ impl<const N: usize> Xhci<N> {
                  is_isoch_or_vf: false,
                  state_kind: StateKind::Other(trb_type),
                  message: Arc::new(Mutex::new(None)),
@@ -971,3 +1531,20 @@ index da5f70b1..9b5e9e4c 100644
              },
              sender: self.irq_reactor_sender.clone(),
              doorbell_opt: None,
+diff --git a/drivers/usb/xhcid/src/xhci/transfer/trb.rs b/drivers/usb/xhcid/src/xhci/transfer/trb.rs
+index 485594c2..0c92cb14 100644
+--- a/drivers/usb/xhcid/src/xhci/transfer/trb.rs
++++ b/drivers/usb/xhcid/src/xhci/transfer/trb.rs
+@@ -399,6 +399,12 @@ impl Trb {
+         self.control.readf(0x01)
+     }
+ 
++    /// Sets the cycle bit alone. A TRB written with the bit inverted is not
++    /// the xHC's yet; setting it to the ring's cycle state hands it over.
++    pub fn set_cycle(&mut self, cycle: bool) {
++        self.control.writef(0x01, cycle);
++    }
++
+     pub fn status(
+         &mut self,
+         interrupter: u16,
