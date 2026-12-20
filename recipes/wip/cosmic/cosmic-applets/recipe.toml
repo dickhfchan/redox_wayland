@@ -61,10 +61,22 @@ PATCH
 redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
 COOKBOOK_CARGO_FLAGS=()
-# The applets of upstream's panel and dock that need no Linux service:
-# minimized windows, tiling, keyboard layouts, accessibility; notifications
-# talks to cosmic-notifications, which the image has
-cookbook_cargo_packages cosmic-app-list cosmic-applet-time cosmic-applet-workspaces cosmic-panel-button \\
+# The app list, the clock and the workspaces applet render on the GPU
+cookbook_cargo_packages cosmic-app-list cosmic-applet-time cosmic-applet-workspaces
+# The rest render in software (tiny-skia), as upstream builds every applet:
+# each GPU client takes CPU-visible VRAM, amdgpud has 256 MiB of it, and with
+# eleven GPU applets it ran out on the Mac Pro (every window came up
+# corrupted). These are the panel buttons and the applets of upstream's panel
+# and dock that need no Linux service: minimized windows, tiling, keyboard
+# layouts, accessibility; notifications talks to cosmic-notifications.
+python3 - ./src/Cargo.toml <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = ' "wgpu", "desktop",'
+assert s.count(a) == 1
+open(p, 'w').write(s.replace(a, ' "desktop",'))
+PY
+cookbook_cargo_packages cosmic-panel-button \\
     cosmic-applet-minimize cosmic-applet-tiling cosmic-applet-input-sources cosmic-applet-a11y cosmic-applet-notifications
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor"

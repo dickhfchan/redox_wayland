@@ -365,11 +365,25 @@ pub fn create(
         }
     }
     let Some(bo) = placed else {
-        log::warn!(
-            "amdgpud: client {}: GEM_CREATE of {size} bytes in domains {:#x}: no memory",
-            client.id,
-            plan.domains
-        );
+        // Which pool is full, said for the first refusals and then once in
+        // a thousand (a client retries in a loop): the desktop went wrong on
+        // the Mac Pro when eleven GPU clients filled CPU-visible VRAM
+        // (VFIO run of 2026-12-20, 3364 refusals)
+        static REFUSED: AtomicU32 = AtomicU32::new(0);
+        let n = REFUSED.fetch_add(1, Ordering::Relaxed);
+        if n < 8 || n % 1000 == 0 {
+            let (vram, visible, gtt) = a.dev.memory_in_use();
+            log::warn!(
+                "amdgpud: client {}: GEM_CREATE of {size} bytes in domains {:#x}: no memory \
+                 (refusal {}; in use: VRAM {} MiB, of it CPU-visible {} MiB, GTT {} MiB)",
+                client.id,
+                plan.domains,
+                n + 1,
+                vram >> 20,
+                visible >> 20,
+                gtt >> 20
+            );
+        }
         return Err(err(ENOMEM));
     };
     let kind = bo.domain();

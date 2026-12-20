@@ -200,6 +200,13 @@ impl Device {
         Some((bo, ptr))
     }
 
+    /// (all VRAM, CPU-visible VRAM, GTT) bytes in use, for a refused
+    /// allocation's log line
+    pub fn memory_in_use(&self) -> (u64, u64, u64) {
+        let live = self.live();
+        (live.vram_usage, live.vis_vram_usage, live.gtt_usage)
+    }
+
     fn live(&self) -> LiveState {
         let mut live = LiveState::default();
         if let Some(g) = &self.gpu {
