@@ -115,7 +115,8 @@ lock = os.path.join(os.path.dirname(manifest), "Cargo.lock")
 
 # repo name -> patches applied to its copy
 REPOS = {
-    "pop-os/libcosmic": ["libcosmic-redox-wayland.patch", "libcosmic-redox-gpu.patch"],
+    "pop-os/libcosmic": ["libcosmic-redox-wayland.patch", "libcosmic-redox-gpu.patch",
+                         "libcosmic-redox-config-watch.patch"],
     "pop-os/winit": ["winit-redox-wayland.patch"],
     "iced-rs/cryoglyph": ["cryoglyph-int-attribs.patch"],
     "pop-os/softbuffer": ["softbuffer-redox-wayland.patch"],

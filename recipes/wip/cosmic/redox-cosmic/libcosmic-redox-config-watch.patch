@@ -1,0 +1,41 @@
+diff --git a/cosmic-config/src/lib.rs b/cosmic-config/src/lib.rs
+--- a/cosmic-config/src/lib.rs
++++ b/cosmic-config/src/lib.rs
+@@ -356,11 +356,17 @@
+             return Err(Error::NoConfigDirectory);
+         };
+         let user_path_clone = user_path.clone();
+-        let mut watcher =
+-            notify::recommended_watcher(move |event_res: Result<notify::Event, notify::Error>| {
++        let handler =
++            (move |event_res: Result<notify::Event, notify::Error>| {
+                 match event_res {
+                     Ok(event) => {
+                         match &event.kind {
++                            // Redox: notify has no kernel file events there and polls;
++                            // a key that was written again shows as a new write time
++                            #[cfg(target_os = "redox")]
++                            EventKind::Modify(ModifyKind::Metadata(
++                                notify::event::MetadataKind::WriteTime,
++                            )) => {}
+                             EventKind::Access(_)
+                             | EventKind::Modify(ModifyKind::Metadata(_))
+                             | EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+@@ -395,7 +401,16 @@
+                         //TODO: handle errors
+                     }
+                 }
+-            })?;
++            });
++        #[cfg(not(target_os = "redox"))]
++        let mut watcher = notify::recommended_watcher(handler)?;
++        // Redox: the polling watcher looks every 30 s by default; a changed
++        // setting should show at once
++        #[cfg(target_os = "redox")]
++        let mut watcher = <RecommendedWatcher as notify::Watcher>::new(
++            handler,
++            notify::Config::default().with_poll_interval(std::time::Duration::from_secs(2)),
++        )?;
+         watcher.watch(user_path, notify::RecursiveMode::Recursive)?;
+         Ok(watcher)
+     }
