@@ -42,6 +42,9 @@ patches = [
     # console-draw (fbcond, fbbootlogd): a hotplug event with no monitor left
     # keeps the console instead of panicking (amdgpud reports unplugs)
     "redox-console-hotplug.patch",
+    # Debugging: usbhidd logs every mouse button change (clicks that need a
+    # second try on the real machine; compare with cosmic-comp's button lines)
+    "redox-usbhidd-button-log.patch",
 ]
 
 [build]

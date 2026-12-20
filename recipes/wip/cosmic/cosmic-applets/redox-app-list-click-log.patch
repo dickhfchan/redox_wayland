@@ -1,0 +1,47 @@
+diff -ru a/cosmic-app-list/src/app.rs b/cosmic-app-list/src/app.rs
+--- a/cosmic-app-list/src/app.rs	2026-12-19 16:29:15.383219528 -0800
++++ b/cosmic-app-list/src/app.rs	2026-12-19 16:29:15.434281172 -0800
+@@ -1452,6 +1452,7 @@
+                         token,
+                         gpu_override,
+                     } => {
++                        eprintln!("app-list: launching {} (token: {})", entry.appid, token.is_some());
+                         let Some(conn) = SHARED_ZBUS_SESSION.get().unwrap() else {
+                             return Task::none();
+                         };
+@@ -1492,6 +1493,8 @@
+                 self.seat.take();
+             }
+             Message::Exec(entry, action, gpu_override) => {
++                // Debugging (clicks that need a second try on the real machine)
++                eprintln!("app-list: launch asked for {}", entry.appid);
+                 if let Some(tx) = self.wayland_sender.as_ref() {
+                     let _ = tx.send(WaylandRequest::TokenRequest {
+                         entry,
+@@ -1703,6 +1706,7 @@
+                 return Task::batch(cmds);
+             }
+             Message::Pressed(id) => {
++                eprintln!("app-list: press seen");
+                 if self.popup.is_some() && self.core.main_window_id() == Some(id) {
+                     return self.close_popups();
+                 }
+diff -ru a/cosmic-app-list/src/wayland_handler.rs b/cosmic-app-list/src/wayland_handler.rs
+--- a/cosmic-app-list/src/wayland_handler.rs	2026-12-19 16:29:15.389546237 -0800
++++ b/cosmic-app-list/src/wayland_handler.rs	2026-12-19 16:29:15.434630593 -0800
+@@ -173,6 +173,7 @@
+ impl ActivationHandler for AppData {
+     type RequestData = ExecRequestData;
+     fn new_token(&mut self, token: String, data: &ExecRequestData) {
++        eprintln!("app-list: token received");
+         let _ = self.tx.unbounded_send(WaylandUpdate::ActivationToken {
+             entry: Arc::clone(&data.entry),
+             action: data.action.clone(),
+@@ -653,6 +654,7 @@
+                     action,
+                     gpu_override,
+                 } => {
++                    eprintln!("app-list: token requested");
+                     if let Some(activation_state) = state.activation_state.as_ref() {
+                         activation_state.request_token_with_data(
+                             &state.queue_handle,

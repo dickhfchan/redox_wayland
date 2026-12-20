@@ -1,0 +1,17 @@
+--- a/drivers/input/usbhidd/src/input/pointer.rs
++++ b/drivers/input/usbhidd/src/input/pointer.rs
+@@ -123,6 +123,14 @@ pub(crate) fn send_buttons(
+ ) {
+     if buttons != *last_buttons {
+         *last_buttons = buttons;
++        // Debugging (clicks that need a second try on the real machine): every
++        // button change this driver reads, to compare with what the compositor gets
++        log::info!(
++            "usbhidd: buttons left={} right={} middle={}",
++            buttons[0],
++            buttons[1],
++            buttons[2]
++        );
+ 
+         let button_event = orbclient::event::ButtonEvent {
+             left: buttons[0],

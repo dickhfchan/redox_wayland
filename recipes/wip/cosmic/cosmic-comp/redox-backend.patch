@@ -68,7 +68,7 @@ new file mode 100644
 index 0000000..2b910da
 --- /dev/null
 +++ b/src/backend/redox.rs
-@@ -0,0 +1,1606 @@
+@@ -0,0 +1,1622 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +//! Native Redox OS backend.
@@ -1598,6 +1598,21 @@ index 0000000..2b910da
 +    })
 +}
 +
++/// Debugging (clicks that need a second try on the real machine): every
++/// button change the compositor gets, on the serial console, to compare with
++/// usbhidd's lines. Best effort: no line if the console cannot be written.
++fn log_button(code: u32, pressed: bool, time: u64) {
++    use std::io::Write;
++    static CONSOLE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
++    let console = CONSOLE.get_or_init(|| {
++        std::fs::OpenOptions::new().write(true).open("/scheme/debug").ok()
++    });
++    if let Some(mut console) = console.as_ref() {
++        let state = if pressed { "down" } else { "up" };
++        let _ = writeln!(console, "cosmic-comp: button {code:#x} {state} at {time} us");
++    }
++}
++
 +#[derive(Debug, Default)]
 +struct InputTranslator {
 +    buttons: [bool; 3],
@@ -1661,6 +1676,7 @@ index 0000000..2b910da
 +                                pressed: now[i],
 +                            },
 +                        });
++                        log_button(CODES[i], now[i], time);
 +                    }
 +                }
 +            }

@@ -20,6 +20,9 @@ export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
 rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
 # App list: no memfd_create on Redox (window previews use a shm object instead)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-app-list.patch"
+# Debugging: the dock logs each step from a press to a launch (clicks that
+# need a second try on the real machine)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-app-list-click-log.patch"
 # Only keep the workspace members we build (the others need Linux-only crates)
 python3 - ./src/Cargo.toml <<'PY'
 import sys
