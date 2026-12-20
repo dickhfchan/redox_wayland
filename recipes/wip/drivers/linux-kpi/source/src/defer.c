@@ -24,6 +24,9 @@ static struct work_struct *works, *running_work;
 static struct kpi_sem *softirq_wake, *work_wake;
 static struct kpi_plat_thread *softirq_thread, *work_thread;
 static volatile int stopping;
+/* When the oldest waiting tasklet was scheduled, and the longest such wait
+ * (kpi_softirq_take_max_delay_ns); both under defer_lock */
+static uint64_t tasklets_since_ns, tasklet_max_delay_ns;
 static unsigned long timer_pass;      /* bumped per softirq timer pass */
 
 /* Caller holds defer_lock */
@@ -115,6 +118,8 @@ void tasklet_schedule(struct tasklet_struct *t)
 {
 	spin_lock(&defer_lock);
 	if (!(t->state & TASKLET_SCHED)) {
+		if (!tasklets)
+			tasklets_since_ns = kpi_plat_now_ns();
 		t->state |= TASKLET_SCHED;
 		t->next = tasklets;
 		tasklets = t;
@@ -155,6 +160,11 @@ static void run_tasklets(void)
 	spin_lock(&defer_lock);
 	struct tasklet_struct *batch = NULL, *t = tasklets;
 	tasklets = NULL;
+	if (t) {
+		uint64_t delay = kpi_plat_now_ns() - tasklets_since_ns;
+		if (delay > tasklet_max_delay_ns)
+			tasklet_max_delay_ns = delay ? delay : 1;
+	}
 	while (t) {                     /* reverse the LIFO list: FIFO order */
 		struct tasklet_struct *next = t->next;
 		t->next = batch;
@@ -170,6 +180,15 @@ static void run_tasklets(void)
 		t->func(t->data);
 		__atomic_store_n(&running_tasklet, NULL, __ATOMIC_RELEASE);
 	}
+}
+
+uint64_t kpi_softirq_take_max_delay_ns(void)
+{
+	spin_lock(&defer_lock);
+	uint64_t max = tasklet_max_delay_ns;
+	tasklet_max_delay_ns = 0;
+	spin_unlock(&defer_lock);
+	return max;
 }
 
 static int tasklets_pending(void)

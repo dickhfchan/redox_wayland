@@ -4,6 +4,8 @@
 //! Wi-Fi configuration file and the WPA2 supplicant.
 pub mod bars;
 pub mod cfg;
+pub mod irqguard;
+pub mod joinresult;
 pub mod pacing;
 pub mod rxqueue;
 pub mod wificonf;

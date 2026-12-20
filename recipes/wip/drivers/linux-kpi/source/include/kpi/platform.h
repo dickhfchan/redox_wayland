@@ -57,7 +57,11 @@ void kpi_plat_pci_disable(struct kpi_plat_pci *d);
 /* Maps the BAR that contains bus address addr; NULL if none does */
 volatile void *kpi_plat_pci_map(struct kpi_plat_pci *d, uint64_t addr, size_t len);
 void kpi_plat_pci_unmap(struct kpi_plat_pci *d, volatile void *va);
-/* Blocks until the device interrupts (0) or the IRQ is shut down (-1) */
+/* Blocks until the device interrupts (0) or the IRQ is shut down (-1). A
+ * platform that cannot trust every interrupt to reach it may also return
+ * KPI_IRQ_POLL now and then: no interrupt was reported, but the handler is
+ * to look at the device anyway (it is not acknowledged afterwards) */
+#define KPI_IRQ_POLL 1
 int kpi_plat_pci_irq_wait(struct kpi_plat_pci *d);
 void kpi_plat_pci_irq_ack(struct kpi_plat_pci *d);
 void kpi_plat_pci_irq_shutdown(struct kpi_plat_pci *d);

@@ -119,6 +119,12 @@ static int ssid_valid(const char *ssid)
 		}                                                           \
 	} while (0)
 
+/* The outcome of the attempt in progress (kpi_wl_join_result): written by
+ * wl's event path, read by the thread that started the attempt */
+static int join_result = KPI_WL_JOIN_PENDING;
+
+int kpi_wl_join_result(void) { return __atomic_load_n(&join_result, __ATOMIC_ACQUIRE); }
+
 /* Security mode, then association: the order wl_cfg80211_connect uses */
 static int associate(void *dev, const char *ssid, int wsec, int wpa_auth)
 {
@@ -131,6 +137,7 @@ static int associate(void *dev, const char *ssid, int wsec, int wpa_auth)
 	STEP("wpa_auth", set_var_int(dev, "wpa_auth", wpa_auth));
 	/* only 802.1X frames pass unencrypted once security is on */
 	STEP("wsec_restrict", set_var_int(dev, "wsec_restrict", 1));
+	__atomic_store_n(&join_result, KPI_WL_JOIN_PENDING, __ATOMIC_RELEASE);
 	STEP("WLC_SET_SSID", wl_ioc(dev, WLC_SET_SSID, &s, sizeof(s), 1));
 	return 0;
 }
@@ -264,5 +271,7 @@ void wl_event(struct wl_info *wl, char *ifname, wlc_event_t *e)
 			name, e->event.status, e->event.reason, e->event.auth_type, e->event.flags,
 			a[0], a[1], a[2], a[3], a[4], a[5]);
 	}
+	if (e && e->event.event_type == WLC_E_SET_SSID)
+		__atomic_store_n(&join_result, (int)e->event.status, __ATOMIC_RELEASE);
 	wl_event_glue(wl, ifname, e);
 }

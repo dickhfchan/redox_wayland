@@ -9,6 +9,7 @@ use std::fs::File;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use wl_kpid_logic::joinresult::{self, JoinResult};
 use wl_kpid_logic::wificonf::WifiConf;
 use wl_kpid_logic::wifictl::{Command, Network, State};
 use wl_kpid_logic::wpa::crypto;
@@ -21,8 +22,11 @@ use crate::supplicant::Session;
 pub const CONF_PATH: &str = "/etc/wl-kpid/wifi.conf";
 const SCAN_WAIT: Duration = Duration::from_secs(4);
 const MAX_BSS: usize = 64;
-const ASSOC_POLL: Duration = Duration::from_secs(1);
-const ASSOC_TIMEOUT_POLLS: u32 = 30;
+const ASSOC_POLL: Duration = Duration::from_millis(250);
+const ASSOC_TIMEOUT: Duration = Duration::from_secs(30);
+/// The pause before the next attempt when wl says one failed (it says so
+/// about 4 s in, and on the BCM4360 about every second attempt fails)
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
 const MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a wait goes on before it looks for a command
 const COMMAND_POLL: Duration = Duration::from_millis(250);
@@ -231,8 +235,15 @@ impl Worker {
             return;
         }
         log::info!("joining \"{name}\"");
-        for _ in 0..ASSOC_TIMEOUT_POLLS {
+        let started = Instant::now();
+        while started.elapsed() < ASSOC_TIMEOUT {
             if self.pump(ASSOC_POLL) {
+                return;
+            }
+            if let JoinResult::Failed(why) = joinresult::classify(unsafe { ffi::kpi_wl_join_result() }) {
+                log::warn!("\"{name}\": {why}; trying again");
+                self.update(|s| s.status.error = why.to_string());
+                self.pump(RETRY_PAUSE);
                 return;
             }
             let st = status(self.netdev);
@@ -263,7 +274,7 @@ impl Worker {
         } else {
             format!("associated to {} but no keys (wrong password?)", fmt_mac(&st.bssid))
         };
-        log::warn!("\"{name}\": not joined after {ASSOC_TIMEOUT_POLLS} s: {why}; retrying");
+        log::warn!("\"{name}\": not joined after {} s: {why}; retrying", ASSOC_TIMEOUT.as_secs());
         self.update(|s| s.status.error = why);
         self.pump(MONITOR_INTERVAL);
     }

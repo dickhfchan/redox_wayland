@@ -15,6 +15,7 @@ use common::MemoryType;
 use pcid_interface::{PciBar, PciFunctionHandle};
 use wl_kpid_logic::bars::{self, Bar};
 use wl_kpid_logic::cfg;
+use wl_kpid_logic::irqguard::{self, IrqGuard, Outcome, Source};
 use wl_kpid_logic::rxqueue::RxQueue;
 use wl_kpid_logic::wpa::eapol;
 
@@ -54,6 +55,8 @@ pub struct Platform {
     pci: Mutex<Pcid>,
     bars: Vec<Bar>,
     irq: File,
+    /// /scheme/time: the guard timer of the interrupt wait (irqguard)
+    irq_timer: File,
     irq_token: Mutex<[u8; 8]>,
     irq_shutdown: AtomicBool,
     enabled: AtomicBool,
@@ -91,6 +94,11 @@ fn memory_bars(handle: &PciFunctionHandle) -> Vec<Bar> {
 /// Installs the device and its interrupt; returns the pipe the main loop
 /// watches for received frames
 pub fn init(handle: PciFunctionHandle, irq: File) -> std::io::PipeReader {
+    let irq_timer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC))
+        .expect("wl-kpid: /scheme/time");
     let bars = memory_bars(&handle);
     let (reader, writer) = std::io::pipe().expect("wl-kpid: pipe");
     *RX.lock().unwrap() = Some(RxQueue::new(RX_QUEUE_FRAMES));
@@ -99,6 +107,7 @@ pub fn init(handle: PciFunctionHandle, irq: File) -> std::io::PipeReader {
         pci: Mutex::new(Pcid(handle)),
         bars,
         irq,
+        irq_timer,
         irq_token: Mutex::new([0; 8]),
         irq_shutdown: AtomicBool::new(false),
         enabled: AtomicBool::new(false),
@@ -292,49 +301,121 @@ pub extern "C" fn kpi_plat_pci_map(_d: *mut c_void, addr: u64, len: usize) -> *m
 #[no_mangle]
 pub extern "C" fn kpi_plat_pci_unmap(_d: *mut c_void, _va: *mut c_void) {}
 
+/// The IRQ thread's event queue, on the IRQ file and the guard timer
+struct IrqWait {
+    queue: event::RawEventQueue,
+    guard: IrqGuard,
+    /// The timer could not be armed (said once)
+    timer_failed: bool,
+    /// The first wait has looked for an interrupt from before the queue
+    primed: bool,
+}
+
+/// include/kpi/platform.h: no interrupt, but the handler is to look
+const KPI_IRQ_POLL: c_int = 1;
+
+const IRQ_EVENT: usize = 0;
+const TIMER_EVENT: usize = 1;
+
 thread_local! {
-    /// The IRQ thread's event queue on the IRQ fd (created on first wait)
-    static IRQ_EVENTS: std::cell::RefCell<Option<event::RawEventQueue>> = const { std::cell::RefCell::new(None) };
+    /// Created on the IRQ thread's first wait
+    static IRQ_WAIT: std::cell::RefCell<Option<IrqWait>> = const { std::cell::RefCell::new(None) };
+}
+
+fn irq_wait_new(p: &Platform) -> IrqWait {
+    let queue = event::RawEventQueue::new().expect("wl-kpid: IRQ event queue");
+    queue
+        .subscribe(p.irq.as_raw_fd() as usize, IRQ_EVENT, event::EventFlags::READ)
+        .expect("wl-kpid: subscribe to IRQ");
+    queue
+        .subscribe(p.irq_timer.as_raw_fd() as usize, TIMER_EVENT, event::EventFlags::READ)
+        .expect("wl-kpid: subscribe to the IRQ guard timer");
+    IrqWait { queue, guard: IrqGuard::default(), timer_failed: false, primed: false }
+}
+
+/// Sets the guard timer to fire GUARD from now
+fn arm_irq_timer(timer: &File) -> std::io::Result<()> {
+    let mut at = syscall::TimeSpec::default();
+    if (&*timer).read(&mut at)? < at.len() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "short time read"));
+    }
+    let nanos = i64::from(at.tv_nsec) + irqguard::GUARD.as_nanos() as i64;
+    at.tv_sec += nanos / 1_000_000_000;
+    at.tv_nsec = (nanos % 1_000_000_000) as i32;
+    (&*timer).write(&at)?;
+    Ok(())
 }
 
 /// Runs on linux-kpi's IRQ thread. As in every Redox driver, an IRQ file
 /// read does not block: it gives the 8-byte token when the interrupt fired
 /// and 0 bytes otherwise, so the thread sleeps on an event queue and only a
-/// full token counts. Known limit: kpi_plat_pci_irq_shutdown cannot wake
-/// the wait, so free_irq returns only after one more interrupt; on Redox
-/// the driver is never unloaded (the daemon exits instead).
+/// full token counts. The queue also has a timer, so an interrupt whose
+/// event never wakes the thread is still served within irqguard::GUARD, and
+/// when the timer finds none the handler is asked to look anyway (returns
+/// KPI_IRQ_POLL): the card does not interrupt for all its work.
+/// Known limit: kpi_plat_pci_irq_shutdown ends the wait only at the next
+/// wake-up, which the timer now bounds.
 #[no_mangle]
 pub extern "C" fn kpi_plat_pci_irq_wait(_d: *mut c_void) -> c_int {
     let p = platform();
-    IRQ_EVENTS.with(|cell| {
+    IRQ_WAIT.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let queue = slot.get_or_insert_with(|| {
-            let q = event::RawEventQueue::new().expect("wl-kpid: IRQ event queue");
-            q.subscribe(p.irq.as_raw_fd() as usize, 0, event::EventFlags::READ)
-                .expect("wl-kpid: subscribe to IRQ");
-            q
-        });
+        let wait = slot.get_or_insert_with(|| irq_wait_new(p));
+        if !wait.primed {
+            // An interrupt from before the queue existed has no event
+            wait.primed = true;
+            let mut token = [0u8; 8];
+            if matches!((&p.irq).read(&mut token), Ok(n) if n == token.len()) {
+                crate::stats::bump(&crate::stats::IRQS);
+                *p.irq_token.lock().unwrap() = token;
+                return 0;
+            }
+        }
         loop {
             if p.irq_shutdown.load(Ordering::Acquire) {
                 return -1;
             }
-            let mut token = [0u8; 8];
-            match (&p.irq).read(&mut token) {
-                Ok(n) if n == token.len() => {
-                    crate::stats::bump(&crate::stats::IRQS);
-                    *p.irq_token.lock().unwrap() = token;
-                    return 0;
+            let now = std::time::Instant::now();
+            if wait.guard.needs_arming(now) {
+                match arm_irq_timer(&p.irq_timer) {
+                    Ok(()) => wait.guard.armed(now),
+                    // Without the timer the wait is as it was: unguarded
+                    Err(err) => {
+                        if !wait.timer_failed {
+                            log::warn!("IRQ guard timer: {err}; interrupts are not guarded");
+                        }
+                        wait.timer_failed = true;
+                    }
                 }
-                Ok(_) => {}
+            }
+            let source = match wait.queue.next_event() {
+                Ok(event) if event.user_data == TIMER_EVENT => Source::Timer,
+                Ok(_) => Source::Irq,
+                Err(err) => {
+                    log::error!("IRQ event: {err}");
+                    return -1;
+                }
+            };
+            let mut token = [0u8; 8];
+            let pending = match (&p.irq).read(&mut token) {
+                Ok(n) => n == token.len(),
                 Err(err) => {
                     log::error!("IRQ read: {err}");
                     return -1;
                 }
+            };
+            match wait.guard.on_wake(source, pending, std::time::Instant::now()) {
+                Outcome::Handle => {}
+                Outcome::HandleFound => crate::stats::bump(&crate::stats::IRQS_FOUND),
+                Outcome::Stale => {
+                    crate::stats::bump(&crate::stats::IRQS_STALE);
+                    continue;
+                }
+                Outcome::Poll => return KPI_IRQ_POLL,
             }
-            if let Some(Err(err)) = queue.next() {
-                log::error!("IRQ event: {err}");
-                return -1;
-            }
+            crate::stats::bump(&crate::stats::IRQS);
+            *p.irq_token.lock().unwrap() = token;
+            return 0;
         }
     })
 }

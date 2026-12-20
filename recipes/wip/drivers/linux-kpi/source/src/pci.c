@@ -6,6 +6,7 @@
 #include <linux/slab.h>
 #include <asm/io.h>
 #include <kpi/platform.h>
+#include <kpi/driver.h>
 #include "internal.h"
 
 #define MAX_PCI 16
@@ -25,6 +26,8 @@ struct irq_line {
 	struct kpi_plat_thread *thread;
 };
 static struct irq_line irqs[MAX_IRQS];
+/* Polls whose handler found work (kpi_pci_take_polled_irqs) */
+static uint64_t polled_irqs;
 
 struct mapping { volatile void *va; struct kpi_plat_pci *plat; };
 static struct mapping maps[MAX_MAPS];
@@ -201,11 +204,17 @@ static void irq_main(void *arg)
 	struct irq_line *l = arg;
 	kpi_set_task_name("kpi-irq");
 	kpi_set_irq_context(1);
-	while (kpi_plat_pci_irq_wait(l->plat) == 0) {
-		l->handler((int)l->irq, l->dev);
-		kpi_plat_pci_irq_ack(l->plat);
+	int why;
+	while ((why = kpi_plat_pci_irq_wait(l->plat)) >= 0) {
+		irqreturn_t ret = l->handler((int)l->irq, l->dev);
+		if (why != KPI_IRQ_POLL)
+			kpi_plat_pci_irq_ack(l->plat);
+		else if (ret != IRQ_NONE)
+			__atomic_add_fetch(&polled_irqs, 1, __ATOMIC_RELAXED);
 	}
 }
+
+uint64_t kpi_pci_take_polled_irqs(void) { return __atomic_exchange_n(&polled_irqs, 0, __ATOMIC_RELAXED); }
 
 int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags, const char *name, void *dev)
 {

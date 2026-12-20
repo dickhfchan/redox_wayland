@@ -29,6 +29,11 @@ int kpi_wl_scan_results(void *netdev, struct kpi_wl_bss *out, int max);
 int kpi_wl_connect_wpa2_psk(void *netdev, const char *ssid);
 int kpi_wl_connect_open(void *netdev, const char *ssid);
 int kpi_wl_disconnect(void *netdev);
+/* How the attempt the last connect started ended: KPI_WL_JOIN_PENDING until
+ * wl says (its SET_SSID event, some seconds in), then 0 for joined or wl's
+ * WLC_E_STATUS_* (1 failed, 2 no answer in time, 3 network not found) */
+#define KPI_WL_JOIN_PENDING (-1)
+int kpi_wl_join_result(void);
 /* 802.11 power save: on (PM_FAST) lets the radio doze between beacons, so
  * the AP holds frames for it and round trips grow to ~100 ms; off keeps it
  * awake. 0 or a negative errno. */

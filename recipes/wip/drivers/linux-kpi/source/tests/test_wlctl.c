@@ -319,6 +319,31 @@ static void test_events_are_logged_and_passed_on(void)
 	KT_EQ(glue_calls, 8);
 }
 
+/* A join's outcome is wl's SET_SSID event: nothing before it, the status
+ * after, and a new connect starts over */
+static void test_join_result_follows_set_ssid(void)
+{
+	struct net_device *d = fake_dev();
+	wlc_event_t e;
+	memset(&e, 0, sizeof(e));
+	KT_EQ(kpi_wl_connect_wpa2_psk(d, "home"), 0);
+	KT_EQ(kpi_wl_join_result(), KPI_WL_JOIN_PENDING);
+	e.event.event_type = WLC_E_AUTH;               /* a step, not the outcome */
+	e.event.status = WLC_E_STATUS_TIMEOUT;
+	wl_event(NULL, "wlan0", &e);
+	KT_EQ(kpi_wl_join_result(), KPI_WL_JOIN_PENDING);
+	e.event.event_type = WLC_E_SET_SSID;
+	e.event.status = WLC_E_STATUS_NO_NETWORKS;
+	wl_event(NULL, "wlan0", &e);
+	KT_EQ(kpi_wl_join_result(), WLC_E_STATUS_NO_NETWORKS);
+	KT_EQ(kpi_wl_connect_open(d, "cafe"), 0);      /* the next attempt */
+	KT_EQ(kpi_wl_join_result(), KPI_WL_JOIN_PENDING);
+	e.event.status = WLC_E_STATUS_SUCCESS;
+	wl_event(NULL, "wlan0", &e);
+	KT_EQ(kpi_wl_join_result(), 0);
+	free_netdev(d);
+}
+
 static void test_up_scan_disconnect(void)
 {
 	struct net_device *d = fake_dev();
@@ -391,6 +416,7 @@ void test_wlctl(void)
 	KT_RUN(test_set_group_key_with_rsc);
 	KT_RUN(test_set_tkip_group_key);
 	KT_RUN(test_events_are_logged_and_passed_on);
+	KT_RUN(test_join_result_follows_set_ssid);
 	KT_RUN(test_ccmp_key_leaves_wsec_alone);
 	KT_RUN(test_set_key_validates_input);
 	KT_RUN(test_up_scan_disconnect);

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <kpi/mock.h>
+#include <kpi/platform.h>
 
 #define MAX_DEVS 8
 #define CFG_SIZE 256
@@ -15,7 +16,7 @@ struct kpi_plat_pci {
 	uint8_t *bar;
 	int enabled;
 	struct kpi_sem *irq;
-	int irq_acks, shutdown;
+	int irq_acks, shutdown, polls;
 };
 
 static struct kpi_plat_pci devs[MAX_DEVS];
@@ -59,6 +60,11 @@ uint8_t *kpi_mock_pci_bar(int idx) { return devs[idx].bar; }
 int kpi_mock_pci_enabled(int idx) { return devs[idx].enabled; }
 int kpi_mock_pci_irq_acks(int idx) { return devs[idx].irq_acks; }
 void kpi_mock_pci_raise_irq(int idx) { kpi_plat_sem_up(devs[idx].irq); }
+void kpi_mock_pci_poll_irq(int idx)
+{
+	__atomic_add_fetch(&devs[idx].polls, 1, __ATOMIC_SEQ_CST);
+	kpi_plat_sem_up(devs[idx].irq);
+}
 
 int kpi_plat_pci_enumerate(struct kpi_plat_pci **out, struct kpi_pci_info *info, int max)
 {
@@ -110,8 +116,13 @@ void kpi_plat_pci_unmap(struct kpi_plat_pci *d, volatile void *va) { (void)d; (v
 int kpi_plat_pci_irq_wait(struct kpi_plat_pci *d)
 {
 	kpi_plat_sem_down(d->irq);
-	if (!d->shutdown)
+	if (!d->shutdown) {
+		if (__atomic_load_n(&d->polls, __ATOMIC_SEQ_CST) > 0) {
+			__atomic_sub_fetch(&d->polls, 1, __ATOMIC_SEQ_CST);
+			return KPI_IRQ_POLL;
+		}
 		return 0;
+	}
 	d->shutdown = 0;   /* a later request_irq waits again */
 	return -1;
 }

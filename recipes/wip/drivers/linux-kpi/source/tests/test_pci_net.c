@@ -117,6 +117,41 @@ static void test_irq_delivery_and_ack(void)
 	KT_CHECK(request_irq(99, kt_isr, 0, "kt", &drv) != 0);   /* no such IRQ */
 }
 
+/* A poll (the platform has no interrupt to report but asks the handler
+ * anyway): work the handler finds is counted, and nothing is acknowledged.
+ * wl's interrupt came late on Redox with MSI (VFIO run 2026-12-19, second:
+ * auth answers handled after wl gave up, with no wake-up lost) */
+static irqreturn_t kt_quiet_isr(int irq, void *dev)
+{
+	(void)irq;
+	(void)dev;
+	irqs_seen++;
+	return IRQ_NONE;
+}
+static int one_irq(void) { return irqs_seen >= 1; }
+
+static void test_irq_poll_counts_found_work(void)
+{
+	int acks = kpi_mock_pci_irq_acks(1);
+	(void)kpi_pci_take_polled_irqs();
+	irqs_seen = 0;
+	KT_EQ(request_irq(probed->irq, kt_isr, IRQF_SHARED, "kt", &drv), 0);
+	kpi_mock_pci_poll_irq(1);
+	kt_wait_until(one_irq, 1000);
+	KT_EQ(irqs_seen, 1);
+	free_irq(probed->irq, &drv);
+	KT_EQ(kpi_pci_take_polled_irqs(), 1);
+	KT_EQ(kpi_pci_take_polled_irqs(), 0);          /* asking resets it */
+	KT_EQ(kpi_mock_pci_irq_acks(1), acks);         /* no interrupt: nothing to acknowledge */
+
+	irqs_seen = 0;                                 /* a poll that finds nothing */
+	KT_EQ(request_irq(probed->irq, kt_quiet_isr, IRQF_SHARED, "kt", &drv), 0);
+	kpi_mock_pci_poll_irq(1);
+	kt_wait_until(one_irq, 1000);
+	free_irq(probed->irq, &drv);
+	KT_EQ(kpi_pci_take_polled_irqs(), 0);
+}
+
 static int kt_open(struct net_device *dev) { netif_start_queue(dev); return 0; }
 static int kt_stop(struct net_device *dev) { netif_stop_queue(dev); return 0; }
 static netdev_tx_t kt_xmit(struct sk_buff *skb, struct net_device *dev)
@@ -179,6 +214,7 @@ void test_pci_net(void)
 	KT_RUN(test_ioremap_reaches_bar);
 	KT_RUN(test_dma_allocations_have_bus_addresses);
 	KT_RUN(test_irq_delivery_and_ack);
+	KT_RUN(test_irq_poll_counts_found_work);
 	KT_RUN(test_netdev_register_xmit_and_rx);
 	KT_RUN(test_unregister_removes_device);
 }

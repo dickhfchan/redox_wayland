@@ -50,6 +50,9 @@ extern "C" {
     pub fn kpi_wl_connect_wpa2_psk(netdev: *mut c_void, ssid: *const c_char) -> c_int;
     pub fn kpi_wl_connect_open(netdev: *mut c_void, ssid: *const c_char) -> c_int;
     pub fn kpi_wl_disconnect(netdev: *mut c_void) -> c_int;
+    pub fn kpi_wl_join_result() -> c_int;
+    pub fn kpi_softirq_take_max_delay_ns() -> u64;
+    pub fn kpi_pci_take_polled_irqs() -> u64;
     pub fn kpi_wl_status(netdev: *mut c_void, st: *mut KpiWlStatus) -> c_int;
     pub fn kpi_wl_set_power_save(netdev: *mut c_void, on: c_int) -> c_int;
     pub fn kpi_wl_assoc_req_ies(netdev: *mut c_void, out: *mut u8, max: usize) -> c_int;

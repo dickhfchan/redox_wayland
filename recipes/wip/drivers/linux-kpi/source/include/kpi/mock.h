@@ -13,6 +13,7 @@ uint8_t *kpi_mock_pci_bar(int idx);             /* KPI_MOCK_BAR_SIZE bytes */
 int kpi_mock_pci_enabled(int idx);              /* 0, 1 = memory, 2 = + bus master */
 void kpi_mock_pci_raise_irq(int idx);           /* delivers one interrupt */
 int kpi_mock_pci_irq_acks(int idx);
+void kpi_mock_pci_poll_irq(int idx);            /* one poll: no interrupt, ask the handler */
 /* Frames the driver delivered up the stack */
 int kpi_mock_net_rx_count(void);
 size_t kpi_mock_net_rx_last(void *buf, size_t max);

@@ -7,6 +7,12 @@ use std::time::{Duration, Instant};
 
 /// Interrupts the IRQ thread took
 pub static IRQS: AtomicU64 = AtomicU64::new(0);
+/// Interrupts the guard timer found, not their own event (irqguard), and
+/// IRQ events that came with nothing to read. A found interrupt whose event
+/// was only late is followed by a stale event; found well above stale means
+/// events were lost
+pub static IRQS_FOUND: AtomicU64 = AtomicU64::new(0);
+pub static IRQS_STALE: AtomicU64 = AtomicU64::new(0);
 /// Frames wl handed up (EAPOL excluded)
 pub static RX_PUSHED: AtomicU64 = AtomicU64::new(0);
 /// Frames the network stack read
@@ -67,8 +73,9 @@ pub fn queue_drained() {
 pub fn spawn() {
     START.get_or_init(Instant::now);
     std::thread::spawn(|| {
-        let counters = [&IRQS, &RX_PUSHED, &RX_POPPED, &WAKES, &RX_EVENTS, &TX, &RX_BIG, &TX_BIG];
-        let mut last = [0u64; 8];
+        let counters =
+            [&IRQS, &RX_PUSHED, &RX_POPPED, &WAKES, &RX_EVENTS, &TX, &RX_BIG, &TX_BIG, &IRQS_FOUND, &IRQS_STALE];
+        let mut last = [0u64; 10];
         let mut reports = 0;
         while reports < REPORTS_MAX {
             std::thread::sleep(Duration::from_secs(1));
@@ -78,10 +85,14 @@ pub fn spawn() {
             }
             let d: Vec<u64> = now.iter().zip(last).map(|(n, l)| n - l).collect();
             let wait_ms = MAX_WAIT_US.swap(0, Ordering::Relaxed) / 1000;
+            // SAFETY: takes linux-kpi's own lock; callable from any thread
+            let softirq_us = unsafe { crate::ffi::kpi_softirq_take_max_delay_ns() } / 1000;
+            // Polls that found work the card had not interrupted for
+            let polled = unsafe { crate::ffi::kpi_pci_take_polled_irqs() };
             log::info!(
-                "rxstats t={:.1}s irq +{} rx +{} read +{} wakes +{} rx-events +{} tx +{} max-queue-wait {} ms; >1000 B: rx +{} tx +{}; largest rx {} tx {}",
+                "rxstats t={:.1}s irq +{} (by guard +{}, stale +{}, by poll +{}) max-softirq-delay {} us rx +{} read +{} wakes +{} rx-events +{} tx +{} max-queue-wait {} ms; >1000 B: rx +{} tx +{}; largest rx {} tx {}",
                 now_us() as f64 / 1e6,
-                d[0], d[1], d[2], d[3], d[4], d[5], wait_ms, d[6], d[7],
+                d[0], d[8], d[9], polled, softirq_us, d[1], d[2], d[3], d[4], d[5], wait_ms, d[6], d[7],
                 RX_MAX.load(Ordering::Relaxed),
                 TX_MAX.load(Ordering::Relaxed)
             );

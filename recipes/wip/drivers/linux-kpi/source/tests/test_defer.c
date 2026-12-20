@@ -1,4 +1,5 @@
 /* Tests: timers, tasklets, work, completions, wait queues */
+#include <kpi/driver.h>
 #include "kt.h"
 #include <linux/timer.h>
 #include <linux/interrupt.h>
@@ -80,6 +81,24 @@ static void on_work(struct work_struct *w)
 	complete(&wh->done);
 }
 
+/* How long tasklets waited for the softirq thread is kept (the worst case
+ * since it was last asked for), so a daemon can report late wake-ups */
+static void test_tasklet_delay_is_measured(void)
+{
+	struct tasklet_struct t;
+	(void)kpi_softirq_take_max_delay_ns();
+	KT_EQ(kpi_softirq_take_max_delay_ns(), 0);
+	tasklet_runs = 0;
+	tasklet_init(&t, on_tasklet, 1);
+	tasklet_schedule(&t);
+	kt_wait_until(tasklet_ran, 1000);
+	uint64_t delay = kpi_softirq_take_max_delay_ns();
+	KT_CHECK(delay > 0);
+	KT_CHECK(delay < 1000000000ULL);
+	KT_EQ(kpi_softirq_take_max_delay_ns(), 0);   /* asking resets it */
+	tasklet_kill(&t);
+}
+
 static void test_work_and_completion(void)
 {
 	struct work_holder wh = { .runs = 0 };
@@ -113,6 +132,7 @@ void test_defer(void)
 	KT_RUN(test_timer_fires_once_after_expiry);
 	KT_RUN(test_timer_delete_and_rearm);
 	KT_RUN(test_tasklet_runs_with_data);
+	KT_RUN(test_tasklet_delay_is_measured);
 	KT_RUN(test_work_and_completion);
 	KT_RUN(test_wait_event_timeout);
 }
