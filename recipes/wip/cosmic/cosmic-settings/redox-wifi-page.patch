@@ -1,0 +1,66 @@
+diff -ru a/cosmic-settings/Cargo.toml b/cosmic-settings/Cargo.toml
+--- a/cosmic-settings/Cargo.toml	2026-12-19 15:56:09.658704541 -0800
++++ b/cosmic-settings/Cargo.toml	2026-12-19 15:56:20.587255724 -0800
+@@ -183,6 +183,8 @@
+ page-legacy-applications = ["cosmic-comp-config", "dep:cosmic-randr"]
+ page-networking = ["xdg-portal", "dep:nmrs", "dep:secret-service", "dep:zbus"]
+ page-power = ["dep:upower-zbus", "dep:zbus"]
++# Wi-Fi on Redox: the page of the Wi-Fi daemon's `wifi` scheme (no NetworkManager)
++page-wifi-redox = []
+ page-region = [
+     "gettext",
+     "dep:locales-rs",
+diff -ru a/cosmic-settings/src/app.rs b/cosmic-settings/src/app.rs
+--- a/cosmic-settings/src/app.rs	2026-12-19 15:56:09.660680089 -0800
++++ b/cosmic-settings/src/app.rs	2026-12-19 15:56:20.587851260 -0800
+@@ -233,6 +233,8 @@
+         app.insert_page::<networking::Page>();
+         #[cfg(feature = "page-bluetooth")]
+         app.insert_page::<bluetooth::Page>();
++        #[cfg(feature = "page-wifi-redox")]
++        app.insert_page::<crate::pages::wifi_redox::Page>();
+         #[cfg(feature = "page-accessibility")]
+         app.insert_page::<accessibility::Page>();
+         let desktop_id = app.insert_page::<desktop::Page>().id();
+@@ -742,6 +744,16 @@
+                         return page.update(message).map(Into::into);
+                     }
+                 }
++
++                #[cfg(feature = "page-wifi-redox")]
++                crate::pages::Message::WifiRedox(message) => {
++                    if let Some(page) = self.pages.page_mut::<crate::pages::wifi_redox::Page>() {
++                        return page
++                            .update(message)
++                            .map(crate::app::Message::from)
++                            .map(Into::into);
++                    }
++                }
+ 
+                 #[cfg(feature = "page-workspaces")]
+                 crate::pages::Message::Workspaces(message) => {
+diff -ru a/cosmic-settings/src/pages/mod.rs b/cosmic-settings/src/pages/mod.rs
+--- a/cosmic-settings/src/pages/mod.rs	2026-12-19 15:56:09.662713190 -0800
++++ b/cosmic-settings/src/pages/mod.rs	2026-12-19 15:56:20.587411287 -0800
+@@ -21,6 +21,12 @@
+ pub mod sound;
+ pub mod system;
+ pub mod time;
++#[cfg(feature = "page-wifi-redox")]
++pub mod wifi_redox;
++/// The `wifi` scheme's protocol: the Wi-Fi daemon's own file
++#[cfg(feature = "page-wifi-redox")]
++#[allow(dead_code)]
++mod wifictl;
+ 
+ pub type Element<'a> = cosmic::Element<'a, Message>;
+ 
+@@ -109,6 +115,8 @@
+     Vpn(networking::vpn::Message),
+     #[cfg(feature = "page-networking")]
+     WiFi(networking::wifi::Message),
++    #[cfg(feature = "page-wifi-redox")]
++    WifiRedox(wifi_redox::Message),
+     #[cfg(feature = "page-window-management")]
+     WindowManagement(desktop::window_management::Message),
+     #[cfg(feature = "page-networking")]

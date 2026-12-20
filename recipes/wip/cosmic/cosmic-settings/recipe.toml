@@ -1,5 +1,6 @@
 # COSMIC Settings, with only the pages that don't need Linux services (udev,
 # NetworkManager, BlueZ, PipeWire, UPower, accounts, timedated, ...).
+# Plus a Wi-Fi page of our own (redox-wifi-page.rs).
 # COSMIC 1.12 (epoch-1.12.0).
 [source]
 git = "https://github.com/pop-os/cosmic-settings"
@@ -16,6 +17,12 @@ script = """
 DYNAMIC_INIT
 export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
 rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+# Wi-Fi page for Redox: upstream's talks to NetworkManager; this one uses the
+# `wifi` scheme of the Wi-Fi daemon (wl-kpid in linux-kpi), whose protocol file
+# it takes as it is
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-wifi-page.patch"
+cp "${COOKBOOK_RECIPE}/redox-wifi-page.rs" ./src/cosmic-settings/src/pages/wifi_redox.rs
+cp "${COOKBOOK_RECIPE}/../../drivers/linux-kpi/source/redox/logic/src/wifictl.rs" ./src/cosmic-settings/src/pages/wifictl.rs
 # cosmic-comp-config's default "input" feature (libinput, udev) is only for the
 # input page, which isn't built
 python3 - ./src/Cargo.toml <<'PY'
@@ -45,7 +52,7 @@ redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
 # "systemd": 1.12 requires a service manager feature; it only runs systemctl
 # when /run/systemd/system exists (never on Redox), and pulls in no crates
-COOKBOOK_CARGO_FLAGS=(--no-default-features --features a11y,single-instance,systemd,wgpu,wayland,cosmic-comp-config,page-window-management,page-workspaces,page-default-apps,page-accessibility)
+COOKBOOK_CARGO_FLAGS=(--no-default-features --features a11y,single-instance,systemd,wgpu,wayland,cosmic-comp-config,page-window-management,page-workspaces,page-default-apps,page-accessibility,page-wifi-redox)
 cookbook_cargo_packages cosmic-settings
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor"
