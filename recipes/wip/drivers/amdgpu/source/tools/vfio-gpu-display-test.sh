@@ -29,6 +29,11 @@
 # QEMU grabs for the run; INPUT=0 to leave them): the COSMIC desktop on
 # amdgpud. No RESULT line: the run ends HOLD (90) seconds after amdgpud scans
 # out the compositor's tiled buffer, or after 300 seconds.
+# With WIFI=1 (stage cosmic) the guest also gets the host's Broadcom Wi-Fi
+# card, to join a network from Settings > Wi-Fi: THE HOST IS OFFLINE for the
+# run. Afterwards the card goes back to Linux's wl, the host's connection is
+# brought up again, and the network saved by Settings (with its password) is
+# removed from the image.
 #
 #   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b|M1c|M1c2|cosmic] [seconds]
 #   (seconds: test window, default 120)
@@ -89,10 +94,54 @@ declare -A HOST_DRIVER RESET_METHOD
 VTCONS=""   # framebuffer consoles unbound for the run
 HP_UNBOUND=""  # pciehp taken off the slot's port for the run
 HP_PORT=""
+WIFI_DEV=0000:0d:00.0   # BCM4360 on the Mac Pro 2013
+WIFI_TAKEN=""           # the Wi-Fi card is with VFIO
+WIFI_IFACE=""
+WIFI_CONN=""            # NetworkManager's connection on it before the run
+WIFI_ARGS=()
+KLOG_PID=""
+GIVEN_BACK=""
 
 say() {
     printf '\033[1;35m[vfio-gpu-display-test]\033[0m %s\n' "$*" 2>/dev/null
-    [ -d "${OUT}" ] && printf '%s %s\n' "$(date +%T)" "$*" >> "${OUT}/run.log"
+    [ -d "${OUT}" ] || return 0
+    printf '%s %s\n' "$(date +%T)" "$*" >> "${OUT}/run.log"
+    # On the disk before the next step: if that step kills the host, the last
+    # line of run.log names it
+    sync -d "${OUT}/run.log" 2>/dev/null || true
+}
+# The kernel's messages during the run, each on the disk as it arrives (the
+# journal loses its last minutes when the host dies)
+klog_start() {
+    : > "${OUT}/kernel.log"
+    ( dmesg -W 2>/dev/null | while IFS= read -r l; do
+        printf '%s\n' "${l}" >> "${OUT}/kernel.log"
+        sync -d "${OUT}/kernel.log" 2>/dev/null || true
+    done ) &
+    KLOG_PID=$!
+}
+klog_stop() {
+    [ -n "${KLOG_PID}" ] || return 0
+    pkill -P "${KLOG_PID}" 2>/dev/null
+    kill "${KLOG_PID}" 2>/dev/null
+    KLOG_PID=""
+}
+# Keeps the logs of the run before this one (cosmic-test.sh does the same
+# before it empties run.log)
+keep_previous_logs() {
+    local f
+    [ -s "${OUT}/run.log" ] || return 0
+    for f in run.log kernel.log serial.log qemu.log; do
+        [ -e "${OUT}/$f" ] && cp -f "${OUT}/$f" "${OUT}/$f.prev"
+    done
+    return 0
+}
+previous_run_verdict() {   # says so if the run before this one never finished
+    [ -s "${OUT}/run.log.prev" ] || return 0
+    grep -q 'run complete$' "${OUT}/run.log.prev" && return 0
+    say "the run before this one did not finish (the host died or the unit was killed); its last step was:"
+    say "  $(tail -n 1 "${OUT}/run.log.prev")"
+    say "  its logs: ${OUT}/run.log.prev and kernel.log.prev"
 }
 die() { say "error: $*"; exit 1; }
 sysdev() { echo "/sys/bus/pci/devices/$1"; }
@@ -184,10 +233,87 @@ open(out, "wb").write(table)
 PY
 }
 
+# Lends the host's Wi-Fi card to the guest (WIFI=1); see linux-kpi's
+# tools/vfio-wifi-test.sh, which tests the driver alone the same way.
+wifi_take() {
+    [ -e "$(sysdev "${WIFI_DEV}")" ] || { say "WIFI=1: no PCI device ${WIFI_DEV}: the guest gets no Wi-Fi"; return; }
+    WIFI_IFACE="$(ls "$(sysdev "${WIFI_DEV}")/net" 2>/dev/null | head -n 1)" || true
+    [ -n "${WIFI_IFACE}" ] || { say "WIFI=1: ${WIFI_DEV} has no network interface (is wl loaded?): the guest gets no Wi-Fi"; return; }
+    WIFI_CONN="$(nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null | sed -n "s/^\(.*\):${WIFI_IFACE}\$/\1/p" | head -n 1)" || true
+    say "taking the Wi-Fi card ${WIFI_DEV} (${WIFI_IFACE}${WIFI_CONN:+, \"${WIFI_CONN}\"}): the host is offline until the hand-back"
+    WIFI_TAKEN=1
+    # wl is unbound next: leave the network first, so it is not torn off an
+    # associated interface that NetworkManager is using
+    nmcli device disconnect "${WIFI_IFACE}" > /dev/null 2>&1 || true
+    echo vfio-pci > "$(sysdev "${WIFI_DEV}")/driver_override"
+    say "step: unbinding ${WIFI_DEV} from $(driver_of "${WIFI_DEV}")"
+    echo "${WIFI_DEV}" > "$(sysdev "${WIFI_DEV}")/driver/unbind"
+    say "step: binding ${WIFI_DEV} to vfio-pci"
+    echo "${WIFI_DEV}" > /sys/bus/pci/drivers_probe
+    [ "$(driver_of "${WIFI_DEV}")" = vfio-pci ] || die "vfio-pci did not bind ${WIFI_DEV}"
+    WIFI_ARGS=(-device "vfio-pci,host=${WIFI_DEV}")
+}
+
+wl_rebind() {   # wl cannot re-probe a device it was unbound from: reload it
+    modprobe -r wl 2>/dev/null
+    modprobe wl
+    for _ in $(seq 20); do ls "$(sysdev "${WIFI_DEV}")/net" > /dev/null 2>&1 && return 0; sleep 1; done
+    return 1
+}
+
+# The network Settings saved in the image carries its password: take it out
+wifi_forget_in_image() {
+    local mnt fs
+    mnt="$(mktemp -d)"
+    "${ROOT}/build/fstools/bin/redoxfs" "${IMG}" "${mnt}" > /dev/null 2>&1 &
+    fs=$!
+    for _ in $(seq 50); do mountpoint -q "${mnt}" && break; sleep 0.2; done
+    if mountpoint -q "${mnt}"; then
+        rm -f "${mnt}/etc/wl-kpid/wifi.conf"
+        sync
+        fusermount3 -u "${mnt}" 2>/dev/null || fusermount -u "${mnt}" || umount "${mnt}"
+        say "Wi-Fi network removed from the image"
+    else
+        say "could not mount ${IMG}: a network saved by Settings (with its password) may still be in it"
+    fi
+    wait "${fs}" 2>/dev/null
+    rmdir "${mnt}" 2>/dev/null
+}
+
+wifi_give_back() {
+    [ -n "${WIFI_TAKEN}" ] || return
+    wifi_forget_in_image   # first, so the password is gone even if the rest hangs
+    say "giving the Wi-Fi card ${WIFI_DEV} back to Linux"
+    echo > "$(sysdev "${WIFI_DEV}")/driver_override"
+    [ -e "$(sysdev "${WIFI_DEV}")/driver" ] && echo "${WIFI_DEV}" > "$(sysdev "${WIFI_DEV}")/driver/unbind"
+    if ! wl_rebind; then
+        say "wl did not bind: removing and rescanning ${WIFI_DEV}"
+        modprobe -r wl 2>/dev/null
+        echo 1 > "$(sysdev "${WIFI_DEV}")/remove"
+        sleep 1
+        echo 1 > /sys/bus/pci/rescan
+        wl_rebind || say "wl still not bound"
+    fi
+    for _ in $(seq 30); do ip link show "${WIFI_IFACE}" > /dev/null 2>&1 && break; sleep 1; done
+    [ -z "${WIFI_CONN}" ] || nmcli connection up "${WIFI_CONN}" > /dev/null 2>&1
+    for _ in $(seq 30); do ping -c 1 -W 2 1.1.1.1 > /dev/null 2>&1 && break; sleep 1; done
+    if ping -c 1 -W 2 1.1.1.1 > /dev/null 2>&1; then say "host is back online"; else say "host still offline: reboot to recover"; fi
+}
+
+finish() {   # the EXIT trap: the hand-back, once
+    [ -z "${GIVEN_BACK}" ] || return 0
+    GIVEN_BACK=1
+    trap '' INT TERM   # a second signal must not cut the hand-back short
+    give_back
+    say "run complete"
+    klog_stop
+}
+
 give_back() {
     set +e
     say "giving ${FUNCS} back to Linux"
     [ -n "${QEMU_PID}" ] && kill "${QEMU_PID}" 2>/dev/null && sleep 2 && kill -9 "${QEMU_PID}" 2>/dev/null
+    wifi_give_back
     local f gone=""
     # A failed reset can drop the card off the bus (pciehp "Card not present")
     for f in ${FUNCS}; do
@@ -255,15 +381,23 @@ pgrep -f "file=${IMG}" > /dev/null && die "a VM is using ${IMG}; stop it first"
 users=$(fuser $(dri_nodes) 2>&1 | tr -s ' ' || true)
 [ -z "$(fuser $(dri_nodes) 2>/dev/null)" ] || die "processes use the display GPU ($(dri_nodes | tr '\n' ' ')):${users}. Stop the desktop first (over SSH: sudo systemctl stop display-manager)"
 
-mkdir -p "${OUT}"
+keep_previous_logs
 : > "${OUT}/run.log"
 : > "${SERIAL}"
+previous_run_verdict
 for f in ${FUNCS}; do HOST_DRIVER[$f]="$(driver_of "$f")"; done
 say "host drivers: ${GPU} ${HOST_DRIVER[${GPU}]:-none}, 0000:06:00.1 ${HOST_DRIVER[0000:06:00.1]:-none}"
 say "stage ${STAGE}: taking the host's display GPU ${GPU}: the host screen goes dark until the hand-back"
 [ "${DURATION}" = 0 ] || { dump_vbios; guest_vfct; say "VFCT for guest 00:${GUEST_SLOT}.0: ${VFCT}"; }
 trap '' HUP
-trap give_back EXIT INT TERM
+# A signal ends the run through the EXIT trap. (With give_back as the signal's
+# own trap the script went on after it and handed back two or three times.)
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+klog_start
+# The steps below can take the host down with them: nothing unwritten is lost
+sync
 
 # No interrupt remapping on the Mac Pro's IOMMU (see vfio-wifi-test.sh)
 modprobe vfio_iommu_type1 allow_unsafe_interrupts=1
@@ -278,6 +412,7 @@ modprobe vfio-pci
 # dma-trap step). Take pciehp off the port for the run.
 HP_PORT="$(basename "$(dirname "$(readlink -f "$(sysdev "${GPU}")")")"):pcie004"
 if [ -e "/sys/bus/pci_express/drivers/pciehp/${HP_PORT}" ]; then
+    say "step: taking pciehp off ${HP_PORT}"
     echo "${HP_PORT}" > /sys/bus/pci_express/drivers/pciehp/unbind && HP_UNBOUND=1
     say "pciehp off ${HP_PORT} for the run"
 fi
@@ -289,17 +424,24 @@ for f in ${FUNCS}; do
     [ -z "${RESET_METHOD[$f]}" ] || echo > "$(sysdev "$f")/reset_method"
 done
 # The framebuffer console sits on amdgpu's fbdev: unbind it first
+say "step: unbinding the framebuffer console"
 for v in /sys/class/vtconsole/vtcon*; do
     grep -qs "frame buffer" "$v/name" && [ "$(cat "$v/bind")" = 1 ] \
         && echo 0 > "$v/bind" && VTCONS="${VTCONS} $v"
 done
 for f in ${FUNCS}; do
     echo vfio-pci > "$(sysdev "$f")/driver_override"
-    [ -e "$(sysdev "$f")/driver" ] && echo "$f" > "$(sysdev "$f")/driver/unbind"
+    if [ -e "$(sysdev "$f")/driver" ]; then
+        say "step: unbinding $f from $(driver_of "$f")"
+        echo "$f" > "$(sysdev "$f")/driver/unbind"
+    fi
+    say "step: binding $f to vfio-pci"
     echo "$f" > /sys/bus/pci/drivers_probe
     [ "$(driver_of "$f")" = vfio-pci ] || die "vfio-pci did not bind $f"
 done
 say "VFIO has ${FUNCS}"
+
+if [ "${STAGE}" = cosmic ] && [ "${WIFI:-0}" = 1 ]; then wifi_take; fi
 
 if [ "${DURATION}" = 0 ]; then say "hand-back test: no VM"; sleep 3; exit 0; fi
 
@@ -335,13 +477,16 @@ hold() {
     done
 }
 
+say "step: starting QEMU (it resets the buses of the cards it opens)"
 qemu-system-x86_64 -name "redox amdgpu test" -machine q35 -enable-kvm -cpu host ${VM} \
     -bios /usr/share/ovmf/OVMF.fd -serial "file:${SERIAL}" -display none -vga std -nic none \
     -drive "file=${IMG},format=raw,if=none,id=drv0" -device nvme,drive=drv0,serial=NVME_SERIAL \
     -monitor "unix:${OUT}/monitor.sock,server,nowait" \
     -acpitable "file=${VFCT}" \
-    -device "vfio-pci,host=${GPU},bus=pcie.0,addr=${GUEST_SLOT}.0,romfile=${ROM}" ${VM_DEV:-} "${INPUT_ARGS[@]}" > "${OUT}/qemu.log" 2>&1 &
+    -device "vfio-pci,host=${GPU},bus=pcie.0,addr=${GUEST_SLOT}.0,romfile=${ROM}" ${VM_DEV:-} "${INPUT_ARGS[@]}" "${WIFI_ARGS[@]}" > "${OUT}/qemu.log" 2>&1 &
 QEMU_PID=$!
+sleep 3
+if kill -0 "${QEMU_PID}" 2>/dev/null; then say "QEMU is up and has the cards"; fi
 menu_done=""
 for _ in $(seq "${DURATION}"); do
     kill -0 "${QEMU_PID}" 2>/dev/null || break
