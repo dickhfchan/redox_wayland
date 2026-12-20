@@ -1,0 +1,37 @@
+diff -ruN a/cosmic-viewer/Cargo.toml b/cosmic-viewer/Cargo.toml
+--- a/cosmic-viewer/Cargo.toml	2026-12-19 21:25:33.894337375 -0800
++++ b/cosmic-viewer/Cargo.toml	2026-12-19 21:25:33.925868716 -0800
+@@ -35,7 +35,6 @@
+ dirs = "6.0.0"
+ notify = "8.2.0"
+ trash = "5.2.5"
+-wallpaper = "3.2"
+ smol_str = "0.3"
+ paste = "1.0"
+ 
+@@ -51,3 +50,8 @@
+ 
+ [lints]
+ workspace = true
++
++# The wallpaper crate does not build for Redox (it locks redox_syscall 0.1);
++# there the desktop is always COSMIC, whose own setting is written instead
++[target.'cfg(not(target_os = "redox"))'.dependencies]
++wallpaper = "3.2"
+diff -ruN a/cosmic-viewer/src/app.rs b/cosmic-viewer/src/app.rs
+--- a/cosmic-viewer/src/app.rs	2026-12-19 21:25:33.896201873 -0800
++++ b/cosmic-viewer/src/app.rs	2026-12-19 21:25:33.927003417 -0800
+@@ -4267,7 +4267,12 @@
+     result
+ }
+ 
+-#[cfg(not(target_os = "linux"))]
++#[cfg(target_os = "redox")]
++fn set_wallpaper_portable(path: &std::path::Path) -> Result<(), String> {
++    set_wallpaper_cosmic_on(path, None)
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "redox")))]
+ fn set_wallpaper_portable(path: &std::path::Path) -> Result<(), String> {
+     wallpaper::set_from_path(
+         path.to_str()

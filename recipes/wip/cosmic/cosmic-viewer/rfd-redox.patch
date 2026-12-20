@@ -1,0 +1,87 @@
+diff -ruN a/src/backend/redox.rs b/src/backend/redox.rs
+--- a/src/backend/redox.rs	1969-12-31 16:00:00.000000000 -0800
++++ b/src/backend/redox.rs	2026-12-19 21:24:29.728750254 -0800
+@@ -0,0 +1,71 @@
++//! Redox has no desktop portal and no native dialogs: every dialog comes
++//! back as cancelled (files are opened from the file manager or the command
++//! line instead).
++use crate::backend::{
++    AsyncFilePickerDialogImpl, AsyncFileSaveDialogImpl, AsyncFolderPickerDialogImpl,
++    AsyncMessageDialogImpl, DialogFutureType, FilePickerDialogImpl, FileSaveDialogImpl,
++    FolderPickerDialogImpl, MessageDialogImpl,
++};
++use crate::message_dialog::{MessageDialog, MessageDialogResult};
++use crate::{FileDialog, FileHandle};
++use std::path::PathBuf;
++
++impl FilePickerDialogImpl for FileDialog {
++    fn pick_file(self) -> Option<PathBuf> {
++        None
++    }
++    fn pick_files(self) -> Option<Vec<PathBuf>> {
++        None
++    }
++}
++
++impl FileSaveDialogImpl for FileDialog {
++    fn save_file(self) -> Option<PathBuf> {
++        None
++    }
++}
++
++impl FolderPickerDialogImpl for FileDialog {
++    fn pick_folder(self) -> Option<PathBuf> {
++        None
++    }
++    fn pick_folders(self) -> Option<Vec<PathBuf>> {
++        None
++    }
++}
++
++impl MessageDialogImpl for MessageDialog {
++    fn show(self) -> MessageDialogResult {
++        MessageDialogResult::Cancel
++    }
++}
++
++impl AsyncFilePickerDialogImpl for FileDialog {
++    fn pick_file_async(self) -> DialogFutureType<Option<FileHandle>> {
++        Box::pin(async { None })
++    }
++    fn pick_files_async(self) -> DialogFutureType<Option<Vec<FileHandle>>> {
++        Box::pin(async { None })
++    }
++}
++
++impl AsyncFolderPickerDialogImpl for FileDialog {
++    fn pick_folder_async(self) -> DialogFutureType<Option<FileHandle>> {
++        Box::pin(async { None })
++    }
++    fn pick_folders_async(self) -> DialogFutureType<Option<Vec<FileHandle>>> {
++        Box::pin(async { None })
++    }
++}
++
++impl AsyncFileSaveDialogImpl for FileDialog {
++    fn save_file_async(self) -> DialogFutureType<Option<FileHandle>> {
++        Box::pin(async { None })
++    }
++}
++
++impl AsyncMessageDialogImpl for MessageDialog {
++    fn show_async(self) -> DialogFutureType<MessageDialogResult> {
++        Box::pin(async { MessageDialogResult::Cancel })
++    }
++}
+diff -ruN a/src/backend.rs b/src/backend.rs
+--- a/src/backend.rs	2026-12-19 21:24:29.702886994 -0800
++++ b/src/backend.rs	2026-12-19 21:24:29.728652645 -0800
+@@ -14,6 +14,8 @@
+ mod gtk4;
+ #[cfg(target_os = "macos")]
+ mod macos;
++#[cfg(target_os = "redox")]
++mod redox;
+ #[cfg(target_family = "wasm")]
+ mod wasm;
+ #[cfg(target_os = "windows")]

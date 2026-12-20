@@ -1,0 +1,43 @@
+diff -ruN a/viewer-core/Cargo.toml b/viewer-core/Cargo.toml
+--- a/viewer-core/Cargo.toml	2026-12-19 20:59:29.145465483 -0800
++++ b/viewer-core/Cargo.toml	2026-12-19 20:59:29.171613186 -0800
+@@ -15,7 +15,6 @@
+ fast_image_resize.workspace = true
+ image.workspace = true
+ kamadak-exif.workspace = true
+-libheif-rs.workspace = true
+ lru.workspace = true
+ rayon.workspace = true
+ resvg.workspace = true
+@@ -29,3 +28,7 @@
+ 
+ [lints]
+ workspace = true
++
++# No libheif on Redox: HEIF/HEIC files are reported as unsupported there
++[target.'cfg(not(target_os = "redox"))'.dependencies]
++libheif-rs.workspace = true
+diff -ruN a/viewer-core/src/loader.rs b/viewer-core/src/loader.rs
+--- a/viewer-core/src/loader.rs	2026-12-19 20:59:29.145662175 -0800
++++ b/viewer-core/src/loader.rs	2026-12-19 20:59:29.171985776 -0800
+@@ -4,6 +4,7 @@
+ use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image as FirImage};
+ use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
+ use image::{AnimationDecoder, DynamicImage, Frame, RgbaImage};
++#[cfg(not(target_os = "redox"))]
+ use libheif_rs::{ColorSpace as HeifColorSpace, HeifContext, LibHeif, RgbChroma};
+ use resvg::{tiny_skia, usvg};
+ use std::time::Duration;
+@@ -822,6 +823,12 @@
+     convert_frames_to_loaded_image(path, frames)
+ }
+ 
++#[cfg(target_os = "redox")]
++fn load_heif(_path: &Path) -> Result<LoadedImage, LoadError> {
++    Err(LoadError::UnsupportedFormat("HEIF: not supported on Redox".into()))
++}
++
++#[cfg(not(target_os = "redox"))]
+ fn load_heif(path: &Path) -> Result<LoadedImage, LoadError> {
+     let name = path
+         .to_str()

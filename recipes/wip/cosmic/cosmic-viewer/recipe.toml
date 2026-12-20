@@ -1,0 +1,54 @@
+# COSMIC Viewer (image viewer) as a native Wayland client for cosmic-comp on
+# Redox. COSMIC 1.12, the revision Pop!_OS ships, with upstream's Cargo.lock
+# and the shared Redox crate patches (../redox-cosmic/redox-cosmic.sh).
+# HEIF/HEIC is left out (redox-no-heif.patch): there is no libheif recipe.
+[source]
+git = "https://github.com/pop-os/cosmic-viewer.git"
+rev = "9b5836653587684981ef7606347c393ec3344a2a"
+
+[build]
+template = "custom"
+dependencies = [
+    "gettext",
+    "libjpeg",
+    "libwayland",
+    "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
+# libturbojpeg from the libjpeg package, not a copy built by cmake
+export TURBOJPEG_SOURCE=explicit TURBOJPEG_DYNAMIC=1
+export TURBOJPEG_LIB_DIR="${COOKBOOK_SYSROOT}/usr/lib" TURBOJPEG_INCLUDE_DIR="${COOKBOOK_SYSROOT}/usr/include"
+# C code built for the host by build dependencies needs the host compiler
+HOST_TRIPLE="${COOKBOOK_HOST_TARGET//-/_}"
+export "CC_${HOST_TRIPLE}=cc" "AR_${HOST_TRIPLE}=ar" "CFLAGS_${HOST_TRIPLE}="
+
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-no-heif.patch"
+# "Set as wallpaper" writes COSMIC's own setting (the wallpaper crate does not build for Redox)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-wallpaper.patch"
+. "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
+# rfd (libcosmic's file chooser) has no Redox backend: one that cancels every
+# dialog, so "Open" in the menu does nothing; files come from the file
+# manager or the command line
+REDOX_COSMIC_EXTRA="rfd:0\\.18\\.:${COOKBOOK_RECIPE}/rfd-redox.patch" redox_cosmic ./src/Cargo.toml
+COOKBOOK_SOURCE="${PWD}/src"
+cookbook_cargo_packages cosmic-viewer
+
+APPID="com.system76.CosmicViewer"
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications/" "${COOKBOOK_STAGE}/usr/share/metainfo/" "${COOKBOOK_STAGE}/usr/share/icons/"
+cp -v "${COOKBOOK_SOURCE}/res/${APPID}.desktop" "${COOKBOOK_STAGE}/usr/share/applications/"
+cp -v "${COOKBOOK_SOURCE}/res/${APPID}.metainfo.xml" "${COOKBOOK_STAGE}/usr/share/metainfo/"
+cp -rv "${COOKBOOK_SOURCE}/res/icons/hicolor/" "${COOKBOOK_STAGE}/usr/share/icons/"
+"""
+
+[package]
+description = "Image viewer from COSMIC desktop (Wayland)"
+dependencies = [
+    # libEGL/libGLESv2 for wgpu (loaded at run time)
+    "mesa",
+    "libjpeg",
+    "libwayland",
+    "libxkbcommon",
+]
