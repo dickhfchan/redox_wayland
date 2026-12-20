@@ -33,7 +33,9 @@
 # card, to join a network from Settings > Wi-Fi: THE HOST IS OFFLINE for the
 # run. Afterwards the card goes back to Linux's wl, the host's connection is
 # brought up again, and the network saved by Settings (with its password) is
-# removed from the image.
+# removed from the image. If build/wifi.conf exists on the host (ssid= and
+# psk= lines, as wl-kpid's wifi.conf; outside git), it is put into the image
+# for the run, so the guest joins that network at boot.
 #
 #   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b|M1c|M1c2|cosmic] [seconds]
 #   (seconds: test window, default 120)
@@ -99,6 +101,7 @@ WIFI_TAKEN=""           # the Wi-Fi card is with VFIO
 WIFI_IFACE=""
 WIFI_CONN=""            # NetworkManager's connection on it before the run
 WIFI_ARGS=()
+WIFI_CONF="${WIFI_CONF:-${ROOT}/build/wifi.conf}"   # the network to join at boot, if the file is there
 KLOG_PID=""
 GIVEN_BACK=""
 
@@ -261,23 +264,68 @@ wl_rebind() {   # wl cannot re-probe a device it was unbound from: reload it
     return 1
 }
 
-# The network Settings saved in the image carries its password: take it out
-wifi_forget_in_image() {
-    local mnt fs
+# Runs "$@" with the image's filesystem mounted and its path as the last
+# argument; fails if the image cannot be mounted
+with_image_mounted() {
+    local mnt ret=1
     mnt="$(mktemp -d)"
-    "${ROOT}/build/fstools/bin/redoxfs" "${IMG}" "${mnt}" > /dev/null 2>&1 &
-    fs=$!
+    # redoxfs puts itself in the background once the image is mounted; its
+    # daemon is found by the mount point, which no other process has
+    timeout 20 "${ROOT}/build/fstools/bin/redoxfs" "${IMG}" "${mnt}" > /dev/null 2>&1
     for _ in $(seq 50); do mountpoint -q "${mnt}" && break; sleep 0.2; done
     if mountpoint -q "${mnt}"; then
-        rm -f "${mnt}/etc/wl-kpid/wifi.conf"
+        "$@" "${mnt}" && ret=0
         sync
-        fusermount3 -u "${mnt}" 2>/dev/null || fusermount -u "${mnt}" || umount "${mnt}"
+    fi
+    image_unmount "${mnt}" || ret=2
+    rmdir "${mnt}" 2>/dev/null
+    return "${ret}"
+}
+
+# Unmounts MNT and waits for the redoxfs daemon behind it to let go of the
+# image. Fails (the image may still be open for writing on the host) if
+# either does not happen in 15 s.
+image_unmount() {
+    local mnt="$1"
+    for _ in $(seq 15); do
+        if mountpoint -q "${mnt}"; then
+            fusermount3 -u "${mnt}" 2>/dev/null || fusermount -u "${mnt}" 2>/dev/null || umount "${mnt}" 2>/dev/null
+        elif ! pgrep -f "redoxfs ${IMG} ${mnt}" > /dev/null; then
+            return 0
+        else
+            pkill -f "redoxfs ${IMG} ${mnt}"   # a mount that never came up, or a daemon slow to leave
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+wifi_conf_install() { install -D -m 600 "${WIFI_CONF}" "$1/etc/wl-kpid/wifi.conf"; }
+wifi_conf_remove() { rm -f "$1/etc/wl-kpid/wifi.conf"; }
+
+# A network kept on the host (WIFI_CONF, wl-kpid's wifi.conf format: ssid=
+# and psk= lines) goes into the image for the run, so the guest joins it at
+# boot with nothing typed. The file stays on the host only: it is outside
+# git, and the image's copy is removed again at the hand-back.
+wifi_preset_in_image() {
+    [ -s "${WIFI_CONF}" ] || { say "no ${WIFI_CONF}: join a network from Settings > Wi-Fi"; return 0; }
+    local ret=0
+    with_image_mounted wifi_conf_install || ret=$?
+    case "${ret}" in
+        0) say "Wi-Fi network \"$(sed -n 's/^ssid=//p' "${WIFI_CONF}" | head -n 1)\" set in the image from ${WIFI_CONF}" ;;
+        2) say "${IMG} is still mounted on the host: not starting the guest on it"; return 1 ;;
+        *) say "could not put ${WIFI_CONF} into ${IMG}: join a network from Settings > Wi-Fi" ;;
+    esac
+}
+
+# The network in the image (preset, or saved by Settings) carries its
+# password: take it out
+wifi_forget_in_image() {
+    if with_image_mounted wifi_conf_remove; then
         say "Wi-Fi network removed from the image"
     else
-        say "could not mount ${IMG}: a network saved by Settings (with its password) may still be in it"
+        say "could not mount ${IMG}: a Wi-Fi network (with its password) may still be in it"
     fi
-    wait "${fs}" 2>/dev/null
-    rmdir "${mnt}" 2>/dev/null
 }
 
 wifi_give_back() {
@@ -442,6 +490,7 @@ done
 say "VFIO has ${FUNCS}"
 
 if [ "${STAGE}" = cosmic ] && [ "${WIFI:-0}" = 1 ]; then wifi_take; fi
+[ -z "${WIFI_TAKEN}" ] || wifi_preset_in_image || exit 1   # the EXIT trap hands the cards back
 
 if [ "${DURATION}" = 0 ]; then say "hand-back test: no VM"; sleep 3; exit 0; fi
 
