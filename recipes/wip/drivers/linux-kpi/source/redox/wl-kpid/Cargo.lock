@@ -715,8 +715,10 @@ dependencies = [
  "libredox",
  "log",
  "pcid",
+ "redox-scheme",
  "redox_event",
  "redox_syscall",
+ "scheme-utils",
  "wl-kpid-logic",
 ]
 

@@ -1,6 +1,8 @@
 //! Wi-Fi bring-up on its own thread (the main thread serves the network
-//! scheme): scan and log what is in range, then join the configured
-//! network and keep it joined. For WPA2-PSK networks this thread also runs
+//! scheme): scan, then join the chosen network and keep it joined. The
+//! network comes from wifi.conf at start and from the `wifi` scheme's
+//! commands after (ctl.rs); what this thread knows is kept in ctl::Shared
+//! for that scheme's readers. For WPA2-PSK networks this thread also runs
 //! the key handshakes (supplicant.rs), during association and after.
 use std::ffi::{c_void, CString};
 use std::fs::File;
@@ -8,8 +10,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use wl_kpid_logic::wificonf::WifiConf;
+use wl_kpid_logic::wifictl::{Command, Network, State};
 use wl_kpid_logic::wpa::crypto;
 
+use crate::ctl::{self, Shared, SharedRef};
 use crate::ffi::{self, KpiWlBss, KpiWlStatus};
 use crate::plat::fmt_mac;
 use crate::supplicant::Session;
@@ -20,6 +24,8 @@ const MAX_BSS: usize = 64;
 const ASSOC_POLL: Duration = Duration::from_secs(1);
 const ASSOC_TIMEOUT_POLLS: u32 = 30;
 const MONITOR_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a wait goes on before it looks for a command
+const COMMAND_POLL: Duration = Duration::from_millis(250);
 
 /// What the bring-up thread needs, gathered on the main thread before it
 /// enters the null namespace
@@ -31,6 +37,9 @@ pub struct Setup {
     pub eapol: Receiver<Vec<u8>>,
     /// /scheme/rand for handshake nonces; None if it could not be opened
     pub rand: Option<File>,
+    /// Commands written to the `wifi` scheme
+    pub commands: Receiver<Command>,
+    pub shared: SharedRef,
 }
 
 // SAFETY: netdev is wl's registered net_device; wl serializes its ioctls
@@ -45,11 +54,23 @@ pub fn spawn(setup: Setup) {
 }
 
 /// The network to keep joined, and its handshake state if it has a passphrase
-struct Link {
-    netdev: *mut c_void,
+struct Target {
+    name: String,
     ssid: CString,
     session: Option<Session>,
+    joined: bool,
+}
+
+struct Worker {
+    netdev: *mut c_void,
+    mac: [u8; 6],
     eapol: Receiver<Vec<u8>>,
+    rand: Option<File>,
+    commands: Receiver<Command>,
+    shared: SharedRef,
+    target: Option<Target>,
+    /// A command that ended a wait, for the main loop
+    pending: Option<Command>,
 }
 
 fn run(setup: Setup) {
@@ -57,131 +78,257 @@ fn run(setup: Setup) {
     if unsafe { ffi::kpi_wl_up(setup.netdev) } != 0 {
         log::error!("wl up failed");
     }
-    scan(setup.netdev);
-    let Some(conf) = setup.conf else {
-        log::info!("no {CONF_PATH}: not joining a network");
-        return;
+    let mut worker = Worker {
+        netdev: setup.netdev,
+        mac: setup.mac,
+        eapol: setup.eapol,
+        rand: setup.rand,
+        commands: setup.commands,
+        shared: setup.shared,
+        target: None,
+        pending: None,
     };
-    let Ok(ssid) = CString::new(conf.ssid.as_bytes()) else { return };
-    let session = match (&conf.psk, setup.rand) {
-        (None, _) => None,
-        (Some(psk), Some(rand)) => {
-            let pmk = crypto::pmk(psk, conf.ssid.as_bytes());
-            Some(Session::new(setup.netdev, setup.mac, pmk, rand))
-        }
-        (Some(_), None) => {
-            log::error!("no random source: cannot join a WPA2 network");
-            return;
-        }
-    };
-    let mut link = Link { netdev: setup.netdev, ssid, session, eapol: setup.eapol };
+    worker.scan();
+    match setup.conf {
+        Some(conf) => worker.choose(conf.ssid, conf.psk),
+        None => log::info!("no {CONF_PATH}: not joining a network until told to"),
+    }
     loop {
-        if join(&mut link, &conf.ssid) {
-            monitor(&mut link);
+        while let Some(command) = worker.pending.take().or_else(|| worker.commands.try_recv().ok()) {
+            worker.handle(command);
         }
-        pump(&mut link, MONITOR_INTERVAL);
-    }
-}
-
-fn scan(netdev: *mut c_void) {
-    if unsafe { ffi::kpi_wl_scan(netdev) } != 0 {
-        log::warn!("scan request failed");
-        return;
-    }
-    wl_kpid_logic::pacing::sleep(SCAN_WAIT);
-    let mut found = vec![KpiWlBss::default(); MAX_BSS];
-    let n = unsafe { ffi::kpi_wl_scan_results(netdev, found.as_mut_ptr(), MAX_BSS as i32) };
-    if n < 0 {
-        log::warn!("scan results: error {n}");
-        return;
-    }
-    log::info!("scan: {n} networks");
-    for b in &found[..n as usize] {
-        log::info!(
-            "  {} ch {:3} {:4} dBm {} \"{}\"",
-            fmt_mac(&b.bssid),
-            b.channel,
-            b.rssi,
-            if b.secure != 0 { "secured" } else { "open   " },
-            ffi::ssid_str(&b.ssid)
-        );
-    }
-}
-
-/// Starts association and waits until the link is up (and keyed, for
-/// WPA2); true on success
-fn join(link: &mut Link, name: &str) -> bool {
-    while link.eapol.try_recv().is_ok() {} // frames of an earlier association
-    let ret = match link.session.as_mut() {
-        Some(session) => {
-            session.reset();
-            unsafe { ffi::kpi_wl_connect_wpa2_psk(link.netdev, link.ssid.as_ptr()) }
-        }
-        None => unsafe { ffi::kpi_wl_connect_open(link.netdev, link.ssid.as_ptr()) },
-    };
-    if ret != 0 {
-        log::error!("joining \"{name}\": error {ret}");
-        return false;
-    }
-    log::info!("joining \"{name}\"");
-    for _ in 0..ASSOC_TIMEOUT_POLLS {
-        pump(link, ASSOC_POLL);
-        let st = status(link.netdev);
-        let keyed = link.session.as_ref().is_none_or(Session::is_keyed);
-        if st.associated != 0 && keyed {
-            log::info!("joined \"{}\" via {} at {} dBm", ffi::ssid_str(&st.ssid), fmt_mac(&st.bssid), st.rssi);
-            // Power save makes the AP hold frames until the radio wakes at a
-            // beacon: ~100 ms round trips and drops. Stay awake, as a desktop on
-            // mains power can
-            // SAFETY: netdev is wl's registered device
-            let pm = unsafe { ffi::kpi_wl_set_power_save(link.netdev, 0) };
-            if pm != 0 {
-                log::warn!("power save still on: WLC_SET_PM error {pm}");
+        match worker.target.as_ref().map(|t| t.joined) {
+            None => {
+                worker.pump(MONITOR_INTERVAL);
             }
-            return true;
+            Some(false) => worker.join(),
+            Some(true) => worker.monitor(),
         }
-    }
-    let st = status(link.netdev);
-    let state = match (st.associated != 0, link.session.as_ref().is_some_and(Session::is_keyed)) {
-        (false, _) => "not associated".to_string(),
-        (true, false) => format!("associated to {}, no keys", fmt_mac(&st.bssid)),
-        (true, true) => "keyed".to_string(),
-    };
-    log::warn!("\"{name}\": not joined after {ASSOC_TIMEOUT_POLLS} s ({state}); retrying");
-    false
-}
-
-fn monitor(link: &mut Link) {
-    loop {
-        pump(link, MONITOR_INTERVAL);
-        let st = status(link.netdev);
-        if st.associated == 0 {
-            log::warn!("connection lost; rejoining");
-            return;
-        }
-        if link.session.as_ref().is_some_and(|s| !s.is_keyed()) {
-            log::warn!("associated without keys (roam or failed handshake); rejoining");
-            return;
-        }
-        log::debug!("link ok, {} dBm", st.rssi);
     }
 }
 
-/// Handles the EAPOL frames that arrive within `wait` (key handshakes run
-/// during association and, for group rekeys, at any time after)
-fn pump(link: &mut Link, wait: Duration) {
-    let deadline = Instant::now() + wait;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match link.eapol.recv_timeout(left) {
-            Ok(frame) => match link.session.as_mut() {
-                Some(session) => session.on_frame(&frame),
-                None => log::debug!("EAPOL frame on an open network ignored"),
-            },
-            Err(RecvTimeoutError::Timeout) => return,
-            Err(RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(left);
+impl Worker {
+    fn update(&self, change: impl FnOnce(&mut Shared)) {
+        change(&mut ctl::lock(&self.shared));
+    }
+
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Scan => self.scan(),
+            Command::Leave => self.leave(),
+            Command::Join { ssid, psk } => {
+                self.leave();
+                self.choose(ssid, psk);
+            }
+        }
+    }
+
+    /// Makes `ssid` the network to join; the main loop then joins it
+    fn choose(&mut self, ssid: String, psk: Option<String>) {
+        self.update(|s| {
+            s.status.state = State::Joining;
+            s.status.ssid = ssid.clone();
+            s.status.error.clear();
+        });
+        let fail = |worker: &Self, why: &str| {
+            log::error!("\"{ssid}\": {why}");
+            worker.update(|s| {
+                s.status.state = State::Idle;
+                s.status.error = why.to_string();
+            });
+        };
+        let Ok(cssid) = CString::new(ssid.as_bytes()) else {
+            return fail(self, "the name has a NUL byte");
+        };
+        let session = match (&psk, self.rand.as_ref().map(File::try_clone)) {
+            (None, _) => None,
+            (Some(psk), Some(Ok(rand))) => {
+                let pmk = crypto::pmk(psk, ssid.as_bytes());
+                Some(Session::new(self.netdev, self.mac, pmk, rand))
+            }
+            (Some(_), _) => return fail(self, "no random source: cannot join a network with a password"),
+        };
+        self.target = Some(Target { name: ssid, ssid: cssid, session, joined: false });
+    }
+
+    fn leave(&mut self) {
+        if self.target.take().is_some() {
+            let ret = unsafe { ffi::kpi_wl_disconnect(self.netdev) };
+            if ret != 0 {
+                log::warn!("disconnect: error {ret}");
+            }
+            log::info!("left the network");
+        }
+        self.update(|s| {
+            s.status.state = State::Idle;
+            s.status.ssid.clear();
+            s.status.bssid.clear();
+            s.status.rssi = 0;
+            s.status.error.clear();
+        });
+    }
+
+    fn scan(&mut self) {
+        if unsafe { ffi::kpi_wl_scan(self.netdev) } != 0 {
+            log::warn!("scan request failed");
+            return;
+        }
+        self.update(|s| s.status.scanning = true);
+        wl_kpid_logic::pacing::sleep(SCAN_WAIT);
+        let mut found = vec![KpiWlBss::default(); MAX_BSS];
+        let n = unsafe { ffi::kpi_wl_scan_results(self.netdev, found.as_mut_ptr(), MAX_BSS as i32) };
+        if n < 0 {
+            log::warn!("scan results: error {n}");
+            self.update(|s| s.status.scanning = false);
+            return;
+        }
+        log::info!("scan: {n} networks");
+        let mut networks = Vec::new();
+        for b in found.iter().take(n as usize) {
+            let network = Network {
+                ssid: ffi::ssid_str(&b.ssid),
+                bssid: fmt_mac(&b.bssid),
+                rssi: b.rssi.into(),
+                channel: b.channel.into(),
+                secure: b.secure != 0,
+            };
+            log::info!(
+                "  {} ch {:3} {:4} dBm {} \"{}\"",
+                network.bssid,
+                network.channel,
+                network.rssi,
+                if network.secure { "secured" } else { "open   " },
+                network.ssid
+            );
+            networks.push(network);
+        }
+        self.update(|s| {
+            s.networks = networks;
+            s.status.scanning = false;
+            s.status.scans += 1;
+        });
+    }
+
+    /// One attempt to join the target: starts association and waits until
+    /// the link is up (and keyed, for WPA2). A command ends it early. After
+    /// a failed attempt it waits a while, so the main loop can just call it
+    /// again.
+    fn join(&mut self) {
+        let Some(target) = self.target.as_mut() else { return };
+        while self.eapol.try_recv().is_ok() {} // frames of an earlier association
+        let name = target.name.clone();
+        let ret = match target.session.as_mut() {
+            Some(session) => {
+                session.reset();
+                unsafe { ffi::kpi_wl_connect_wpa2_psk(self.netdev, target.ssid.as_ptr()) }
+            }
+            None => unsafe { ffi::kpi_wl_connect_open(self.netdev, target.ssid.as_ptr()) },
+        };
+        if ret != 0 {
+            log::error!("joining \"{name}\": error {ret}");
+            self.update(|s| s.status.error = format!("the driver refused to join (error {ret})"));
+            self.pump(MONITOR_INTERVAL);
+            return;
+        }
+        log::info!("joining \"{name}\"");
+        for _ in 0..ASSOC_TIMEOUT_POLLS {
+            if self.pump(ASSOC_POLL) {
                 return;
+            }
+            let st = status(self.netdev);
+            if st.associated != 0 && self.keyed() {
+                log::info!("joined \"{}\" via {} at {} dBm", ffi::ssid_str(&st.ssid), fmt_mac(&st.bssid), st.rssi);
+                // Power save makes the AP hold frames until the radio wakes at a
+                // beacon: ~100 ms round trips and drops. Stay awake, as a desktop on
+                // mains power can
+                let pm = unsafe { ffi::kpi_wl_set_power_save(self.netdev, 0) };
+                if pm != 0 {
+                    log::warn!("power save still on: WLC_SET_PM error {pm}");
+                }
+                if let Some(target) = self.target.as_mut() {
+                    target.joined = true;
+                }
+                self.update(|s| {
+                    s.status.state = State::Connected;
+                    s.status.bssid = fmt_mac(&st.bssid);
+                    s.status.rssi = st.rssi;
+                    s.status.error.clear();
+                });
+                return;
+            }
+        }
+        let st = status(self.netdev);
+        let why = if st.associated == 0 {
+            "no answer from the network (out of range?)".to_string()
+        } else {
+            format!("associated to {} but no keys (wrong password?)", fmt_mac(&st.bssid))
+        };
+        log::warn!("\"{name}\": not joined after {ASSOC_TIMEOUT_POLLS} s: {why}; retrying");
+        self.update(|s| s.status.error = why);
+        self.pump(MONITOR_INTERVAL);
+    }
+
+    /// One look at the joined network after a quiet interval
+    fn monitor(&mut self) {
+        if self.pump(MONITOR_INTERVAL) {
+            return;
+        }
+        let st = status(self.netdev);
+        let lost = if st.associated == 0 {
+            Some("connection lost")
+        } else if !self.keyed() {
+            Some("associated without keys (roam or failed handshake)")
+        } else {
+            None
+        };
+        match lost {
+            Some(why) => {
+                log::warn!("{why}; rejoining");
+                if let Some(target) = self.target.as_mut() {
+                    target.joined = false;
+                }
+                self.update(|s| {
+                    s.status.state = State::Joining;
+                    s.status.bssid.clear();
+                    s.status.rssi = 0;
+                    s.status.error = why.to_string();
+                });
+            }
+            None => {
+                log::debug!("link ok, {} dBm", st.rssi);
+                self.update(|s| s.status.rssi = st.rssi);
+            }
+        }
+    }
+
+    /// Whether the target needs no keys or has them
+    fn keyed(&self) -> bool {
+        self.target.as_ref().and_then(|t| t.session.as_ref()).is_none_or(Session::is_keyed)
+    }
+
+    /// Handles the EAPOL frames that arrive within `wait` (key handshakes
+    /// run during association and, for group rekeys, at any time after).
+    /// Ends early, with true, when a command has come.
+    fn pump(&mut self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            if self.pending.is_none() {
+                self.pending = self.commands.try_recv().ok();
+            }
+            if self.pending.is_some() {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            match self.eapol.recv_timeout(left.min(COMMAND_POLL)) {
+                Ok(frame) => match self.target.as_mut().and_then(|t| t.session.as_mut()) {
+                    Some(session) => session.on_frame(&frame),
+                    None => log::debug!("EAPOL frame without a handshake to run ignored"),
+                },
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(left.min(COMMAND_POLL)),
             }
         }
     }

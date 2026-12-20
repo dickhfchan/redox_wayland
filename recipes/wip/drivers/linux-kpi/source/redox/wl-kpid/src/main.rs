@@ -11,6 +11,7 @@ use pcid_interface::irq_helpers::{pci_try_allocate_interrupt_vector, InterruptMe
 use pcid_interface::PciFunctionHandle;
 
 mod adapter;
+mod ctl;
 mod ffi;
 mod plat;
 mod stats;
@@ -74,7 +75,11 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
         log::error!("opening the interface failed");
     }
     stats::spawn();
-    wifi::spawn(wifi::Setup { netdev, mac, conf, eapol, rand });
+    // The `wifi` scheme for settings programs; its commands go to the wifi thread
+    let shared = ctl::SharedRef::default();
+    let (commands_tx, commands) = std::sync::mpsc::channel();
+    ctl::spawn(shared.clone(), commands_tx);
+    wifi::spawn(wifi::Setup { netdev, mac, conf, eapol, rand, commands, shared });
 
     user_data! {
         enum Source {

@@ -7,4 +7,5 @@ pub mod cfg;
 pub mod pacing;
 pub mod rxqueue;
 pub mod wificonf;
+pub mod wifictl;
 pub mod wpa;
