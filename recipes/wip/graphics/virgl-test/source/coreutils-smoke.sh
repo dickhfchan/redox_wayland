@@ -8,10 +8,12 @@
 
 pass=0
 fail=0
+names=""   # every check's name, for the last check
 
 # check NAME EXPECTED CMD...: run CMD (stderr kept separately) and compare stdout
 check() {
     local name=$1 expected=$2
+    names="$names $name"
     shift 2
     local out
     out=$("$@" 2>"$T/stderr")
@@ -37,11 +39,12 @@ cd "$T" || exit 2
 echo "coreutils: $(ls --version 2>&1 | head -n 1)"
 
 # Text output and simple tools
-check echo "hello world" echo hello world
-check printf "a-1-b" printf '%s-%d-%s' a 1 b
-check true "" true
-check_sh false "1" 'false; echo $?'
-check_sh test "yes" 'test 3 -gt 2 && echo yes'
+# /usr/bin/NAME where bash has a builtin of that name: the program is what is tested
+check echo "hello world" /usr/bin/echo hello world
+check printf "a-1-b" /usr/bin/printf '%s-%d-%s' a 1 b
+check true "" /usr/bin/true
+check_sh false "1" '/usr/bin/false; echo $?'
+check_sh test "yes" '/usr/bin/test 3 -gt 2 && echo yes'
 check expr "7" expr 3 + 4
 check seq "1 2 3" bash -c 'seq 3 | paste -sd" "'
 check seq-step "10 8 6" bash -c 'seq 10 -2 6 | paste -sd" "'
@@ -54,6 +57,7 @@ check dirname "/a/b" dirname /a/b/file.txt
 
 # Files: create, inspect, copy, move, link, remove
 printf 'banana\napple\ncherry\napple\n' > fruit
+cp fruit fruit10 2>/dev/null   # a copy the later checks can rely on (fruit is truncated)
 check cat "banana
 apple
 cherry
@@ -117,7 +121,7 @@ check_sh rm-gone "gone" '[ ! -e d1copy ] && [ ! -e link ] && echo gone'
 check rmdir "" bash -c 'mkdir empty && rmdir empty'
 
 # System information
-check pwd "$T" pwd
+check pwd "$T" /usr/bin/pwd
 check whoami "root" whoami
 check id-u "0" id -u
 check uname "Redox" uname -s
@@ -126,6 +130,84 @@ check date "1970-01-01" date -u -d @0 +%F
 check sleep "" sleep 0.1
 check df "ok" bash -c 'df / >/dev/null && echo ok'
 check nproc "ok" bash -c '[ "$(nproc)" -ge 1 ] && echo ok'
+
+# More of the uutils multicall set: every command in /usr/bin that points at
+# coreutils has a check in this file (the last check below says so)
+check bracket "yes" bash -c '/usr/bin/[ 3 -gt 2 ] && echo yes'
+check printenv "bar" env FOO=bar printenv FOO
+check link "" link fruit linked
+check_sh link-count "2" 'stat -c %h fruit'
+check unlink "" unlink linked
+check_sh unlink-gone "gone" '[ ! -e linked ] && echo gone'
+check_sh mktemp "file" 'f=$(mktemp ./mk.XXXXXX) && [ -f "$f" ] && echo file'
+check_sh mktemp-d "dir" 'd=$(mktemp -d ./mkd.XXXXXX) && [ -d "$d" ] && echo dir'
+check install "" install -m 600 a1 installed
+check stat-install "600" stat -c %a installed
+check install-d "" install -d inst/a/b
+check_sh install-d-exists "dir" '[ -d inst/a/b ] && echo dir'
+check dir "d2 f moved" bash -c 'dir -1 d1 | paste -sd" "'
+check vdir "3" bash -c 'vdir d1 | grep -c -e d2 -e f -e moved' 
+check_sh dircolors "ok" 'dircolors -b | grep -q LS_COLORS && echo ok'
+check shred "" shred -n 1 -u installed
+check_sh shred-gone "gone" '[ ! -e installed ] && echo gone'
+check shuf "1 2 3 4 5" bash -c 'seq 5 | shuf | sort -n | paste -sd" "'
+check shuf-n "2" bash -c 'seq 5 | shuf -n 2 | wc -l'
+check tsort "a b c" bash -c 'printf "a b\nb c\n" | tsort | paste -sd" "'
+check expand "a   b" bash -c 'printf "a\tb\n" | expand -t 4'
+check unexpand "a	b" bash -c 'printf "a       b\n" | unexpand -a'
+check fmt "one two three four five six" bash -c 'printf "one two\nthree four\nfive six\n" | fmt -w 60'
+check pr "banana" bash -c 'pr -t fruit10 | head -n 1'
+check ptx "2" bash -c 'echo the quick | ptx | wc -l'
+check csplit "2" bash -c 'printf "a\nb\nSPLIT\nc\n" > cs && csplit -s -f cs. cs /SPLIT/ && ls cs.* | wc -l'
+check_sh csplit-content "SPLIT c" 'paste -sd" " cs.01'
+# more pages on a terminal only (the test has none): it must at least start
+check_sh more "ok" 'more --version | grep -q more && echo ok'
+check nice "ok" nice -n 5 echo ok
+check_sh kill-l "ok" 'kill -l | grep -q -i -e TERM && echo ok'
+check_sh kill "killed" 'sleep 30 & p=$!; /usr/bin/kill "$p"; wait "$p"; [ $? -ne 0 ] && echo killed'
+check_sh sleep-fraction "ok" 'sleep 0.2 && echo ok'
+
+# Checksums and encodings of "hello"
+hello() { check "$1" "$2" bash -c "printf hello | $3 | cut -d' ' -f1"; }
+hello cksum 3287646509 cksum
+hello sum 08403 sum
+hello b2sum e4cfa39a3d37be31c59609e807970799caa68a19bfaa15135f165085e01d41a65ba1e1b146aeb6bd0092b49eac214c103ccfa3a365954bbbe52f74a2b3620c94 b2sum
+hello sha1sum aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d sha1sum
+hello sha224sum ea09ae9cc6768c50fcee903ed054556e5bfc8347907f12598aa24193 sha224sum
+hello sha384sum 59e1748777448c69de6b800d7a33bbfb9ff1b463e44354c3553bcdb9c666fa90125a3c79f90397bdf5f6a13de828684f sha384sum
+hello sha512sum 9b71d224bd62f3785d96d46ad3ea3d73319bfbc2890caadae2dff72519673ca72323c3d99ba5c11d7c7acc6e14b8c5da0c4663475c2e5c3adef46f73bcdec043 sha512sum
+# uutils 0.13 has no b3sum, sha3*sum, shake*sum or hashsum: cksum -a does it
+hello cksum-sha256 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824 "cksum -a sha256 --untagged"
+hello cksum-sha3 3338be694f50c5f338814986cdf0686453a888b84f424d792af4b9202398f392 "cksum -a sha3 -l 256 --untagged"
+hello cksum-blake3 ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f "cksum -a blake3 --untagged"
+check base32 "NBSWY3DP" bash -c 'printf hello | base32'
+check base32-d "hello" bash -c 'printf NBSWY3DP | base32 -d'
+check basenc "68656C6C6F" bash -c 'printf hello | basenc --base16'
+
+# The Redox coreutils (separate programs; shutdown is left out: it would end the run)
+check which "/usr/bin/ls" which ls
+check_sh chown "1:1" 'chown 1:1 fruit10 && stat -c %u:%g fruit10'
+check_sh ps "ok" 'ps | grep -q . && echo ok'
+check_sh free "ok" 'free | grep -q -i mem && echo ok'
+check_sh uptime "ok" 'uptime | grep -q . && echo ok'
+check_sh time "ok" '/usr/bin/time true 2>/dev/null >/dev/null; [ $? -eq 0 ] && echo ok'
+check_sh clear "ok" 'clear >/dev/null && echo ok'
+check_sh reset "ok" 'reset >/dev/null && echo ok'
+
+# Nothing shipped goes unchecked: each name linked to the multicall binary
+# has a check named after it (NAME or NAME-something; "[" is "bracket")
+unchecked=""
+links=0
+for f in /usr/bin/*; do
+    n=${f##*/}
+    case "$(readlink "$f" 2>/dev/null)" in coreutils|*/coreutils) ;; *) continue ;; esac
+    links=$((links + 1))
+    [ "$n" != "[" ] || n=bracket
+    case " $names " in *" $n "*|*" $n-"*) ;; *) unchecked="$unchecked $n" ;; esac
+done
+check all-commands-checked "" echo -n "${unchecked# }"
+# and the search above did find the links (it would pass on none)
+check_sh multicall-links "ok" "[ $links -ge 80 ] && echo ok"
 
 cd / && rm -rf "$T"
 echo "coreutils: $pass passed, $fail failed"

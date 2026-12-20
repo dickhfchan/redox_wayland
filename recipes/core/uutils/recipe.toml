@@ -16,10 +16,12 @@ export RUSTONIG_DYNAMIC_LIBONIG=1
 # TODO: upstream changes, consider using feat_require_unix_core if relibc is ready?
 CARGO_PROFILE_RELEASE_LTO=thin cookbook_cargo --no-default-features --features feat_os_unix_redox,kill,nice,nproc --bin coreutils
 
+# Only commands this uutils has: b3sum, hashsum, sha3*sum and shake*sum are
+# gone from 0.13 (their links ran "sum", the longest name they end with);
+# cksum -a blake3|sha3|shake128|shake256 does their work
 BINS=(
     '['
     b2sum
-    b3sum
     base32
     base64
     basename
@@ -46,7 +48,6 @@ BINS=(
     false
     fmt
     fold
-    hashsum
     head
     join
     install
@@ -78,15 +79,8 @@ BINS=(
     sha1sum
     sha224sum
     sha256sum
-    sha3-224sum
-    sha3-256sum
-    sha3-384sum
-    sha3-512sum
     sha384sum
-    sha3sum
     sha512sum
-    shake128sum
-    shake256sum
     shred
     shuf
     sleep
