@@ -1,0 +1,116 @@
+diff -ruN a/cosmic-settings/src/app.rs b/cosmic-settings/src/app.rs
+--- a/cosmic-settings/src/app.rs	2026-12-19 21:37:43.725048139 -0800
++++ b/cosmic-settings/src/app.rs	2026-12-19 21:37:43.759058808 -0800
+@@ -210,6 +210,7 @@
+     }
+ 
+     fn init(core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
++        crate::startup_log("init");
+         let config = Config::new();
+ 
+         let mut app = SettingsApp {
+@@ -235,7 +236,9 @@
+         app.insert_page::<bluetooth::Page>();
+         #[cfg(feature = "page-accessibility")]
+         app.insert_page::<accessibility::Page>();
++        crate::startup_log("accessibility page in");
+         let desktop_id = app.insert_page::<desktop::Page>().id();
++        crate::startup_log("desktop page in");
+         #[cfg(feature = "page-display")]
+         app.insert_page::<display::Page>();
+         #[cfg(feature = "page-sound")]
+@@ -245,8 +248,11 @@
+         #[cfg(feature = "page-input")]
+         app.insert_page::<input::Page>();
+         app.insert_page::<applications::Page>();
++        crate::startup_log("applications page in");
+         app.insert_page::<time::Page>();
++        crate::startup_log("time page in");
+         app.insert_page::<system::Page>();
++        crate::startup_log("system page in");
+ 
+         let active_id = match flags.sub_command {
+             Some(p) => app.subtask_to_page(&p),
+@@ -261,6 +267,7 @@
+             cosmic::command::set_theme(cosmic::theme::system_preference()),
+             app.activate_page(active_id),
+         ]);
++        crate::startup_log("init done");
+         (app, task)
+     }
+ 
+diff -ruN a/cosmic-settings/src/main.rs b/cosmic-settings/src/main.rs
+--- a/cosmic-settings/src/main.rs	2026-12-19 21:37:43.724835822 -0800
++++ b/cosmic-settings/src/main.rs	2026-12-19 21:37:43.758548932 -0800
+@@ -210,7 +210,23 @@
+ /// # Errors
+ ///
+ /// Returns error if iced fails to run the application.
++/// Start-up phases with the time since the program began, on the serial
++/// console (Redox): Settings takes far longer to show than the other apps.
++pub fn startup_log(phase: &str) {
++    use std::sync::OnceLock;
++    static START: OnceLock<std::time::Instant> = OnceLock::new();
++    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis();
++    #[cfg(target_os = "redox")]
++    if let Ok(mut out) = std::fs::OpenOptions::new().write(true).open("/scheme/debug") {
++        use std::io::Write;
++        let _ = writeln!(out, "cosmic-settings: +{ms} ms {phase}");
++    }
++    #[cfg(not(target_os = "redox"))]
++    let _ = (ms, phase);
++}
++
+ pub fn main() -> color_eyre::Result<()> {
++    startup_log("main");
+     color_eyre::install()?;
+     jxl_image_rs_integration::register_image_decoding_hook();
+ 
+@@ -220,6 +236,7 @@
+ 
+     init_logger();
+     init_localizer();
++    startup_log("localizer ready");
+ 
+     #[cfg(feature = "gettext")]
+     unsafe {
+@@ -239,6 +256,7 @@
+         };
+     }
+ 
++    startup_log("starting the app");
+     let settings = cosmic::app::Settings::default()
+         .size_limits(Limits::NONE.min_width(360.0).min_height(300.0));
+ 
+diff -ruN a/cosmic-settings/src/pages/desktop/mod.rs b/cosmic-settings/src/pages/desktop/mod.rs
+--- a/cosmic-settings/src/pages/desktop/mod.rs	2026-12-19 21:49:37.993236432 -0800
++++ b/cosmic-settings/src/pages/desktop/mod.rs	2026-12-19 21:49:38.025828770 -0800
+@@ -36,22 +36,28 @@
+         mut page: page::Insert<crate::pages::Message>,
+     ) -> page::Insert<crate::pages::Message> {
+         page = page.sub_page::<wallpaper::Page>();
++        crate::startup_log("desktop: wallpaper in");
+         page = page.sub_page::<appearance::Page>();
++        crate::startup_log("desktop: appearance in");
+ 
+         #[cfg(feature = "wayland")]
+         {
+             page = page.sub_page::<panel::Page>();
++            crate::startup_log("desktop: panel in");
+             page = page.sub_page::<dock::Page>();
++            crate::startup_log("desktop: dock in");
+         }
+ 
+         #[cfg(feature = "page-window-management")]
+         {
+             page = page.sub_page::<window_management::Page>();
++            crate::startup_log("desktop: window_management in");
+         }
+ 
+         #[cfg(feature = "page-workspaces")]
+         {
+             page = page.sub_page::<workspaces::Page>();
++            crate::startup_log("desktop: workspaces in");
+         }
+ 
+         page

@@ -22,6 +22,9 @@ rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
 # it takes as it is
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-wifi-page.patch"
 cp "${COOKBOOK_RECIPE}/redox-wifi-page.rs" ./src/cosmic-settings/src/pages/wifi_redox.rs
+# Debugging: start-up phases on the serial console (Settings takes about
+# twice as long to show as the other apps on the real machine)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-startup-log.patch"
 cp "${COOKBOOK_RECIPE}/../../drivers/linux-kpi/source/redox/logic/src/wifictl.rs" ./src/cosmic-settings/src/pages/wifictl.rs
 # cosmic-comp-config's default "input" feature (libinput, udev) is only for the
 # input page, which isn't built
