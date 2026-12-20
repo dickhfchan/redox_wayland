@@ -1,0 +1,41 @@
+diff -ruN a/src/state.rs b/src/state.rs
+--- a/src/state.rs	2026-12-19 20:07:15.228193894 -0800
++++ b/src/state.rs	2026-12-19 20:08:03.485160264 -0800
+@@ -175,8 +175,36 @@
+     }
+ }
+ 
++/// Debugging (apps that take seconds to show a window): when each Wayland
++/// client connects, on the serial console with the time of day (UTC), to
++/// set between the dock's launch line and amdgpud's line for the client's
++/// GPU context. Best effort: no line if the console cannot be written.
++#[cfg(target_os = "redox")]
++fn log_client_connected() {
++    use std::io::Write;
++    static CONSOLE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
++    let console = CONSOLE.get_or_init(|| {
++        std::fs::OpenOptions::new().write(true).open("/scheme/debug").ok()
++    });
++    let Some(mut console) = console.as_ref() else { return };
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap_or_default();
++    let (s, ms) = (now.as_secs() % 86_400, now.subsec_millis());
++    let _ = writeln!(
++        console,
++        "cosmic-comp: client connected at {:02}:{:02}:{:02}.{ms:03}",
++        s / 3600,
++        s % 3600 / 60,
++        s % 60
++    );
++}
++
+ impl ClientData for ClientState {
+-    fn initialized(&self, _client_id: ClientId) {}
++    fn initialized(&self, _client_id: ClientId) {
++        #[cfg(target_os = "redox")]
++        log_client_connected();
++    }
+     fn disconnected(&self, client_id: ClientId, _reason: DisconnectReason) {
+         self.evlh.insert_idle(move |state| {
+             if let BackendData::Kms(kms_state) = &mut state.backend {

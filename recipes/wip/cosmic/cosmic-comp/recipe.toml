@@ -29,6 +29,9 @@ patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-backend.patch"
 # Keep the keyboard shortcuts when started with the session command (upstream
 # takes a command as kiosk mode and loads none: Super, Super+T, ... were dead)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-session-shortcuts.patch"
+# Debugging: the time each Wayland client connects, on the serial console
+# (where an app's slow start goes: before or after it reaches the compositor)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-client-log.patch"
 # smithay at the locked revision, with Redox patches (Orbital EGL surface for
 # the winit backend, no dma-buf sync ioctl / eventfd, siginfo layout)
 CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
