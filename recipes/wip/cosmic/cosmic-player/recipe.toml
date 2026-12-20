@@ -1,7 +1,11 @@
+# COSMIC Media Player as a native Wayland client for cosmic-comp on Redox.
+# COSMIC 1.12, the revision Pop!_OS ships, with upstream's Cargo.lock and the
+# shared Redox crate patches (../redox-cosmic/redox-cosmic.sh). Decoding is
+# GStreamer's (gst-libav over ffmpeg6). Built without MPRIS and the desktop
+# portal (no such services on Redox).
 [source]
 git = "https://github.com/pop-os/cosmic-player.git"
-branch = "master"
-shallow_clone = true
+rev = "5f699c943cfe350cf66a730854e435dd41cd42f2"
 
 [build]
 template = "custom"
@@ -12,28 +16,39 @@ dependencies = [
     "gstreamer",
     "libffi",
     "libiconv",
+    "libwayland",
+    "libxkbcommon",
     "pcre2",
     "zlib",
 ]
 script = """
 DYNAMIC_INIT
-"${COOKBOOK_CARGO}" rustc \
-    --manifest-path "${COOKBOOK_SOURCE}/Cargo.toml" \
-    --release \
-    --bin cosmic-player \
-    --no-default-features \
-    -- \
-    -C link-args="-lgmodule-2.0 -lffi -liconv -lpcre2-8 -lz"
-mkdir -pv "${COOKBOOK_STAGE}/usr/bin/"
-cp -v "target/${TARGET}/release/cosmic-player" "${COOKBOOK_STAGE}/usr/bin/"
-mkdir -pv "${COOKBOOK_STAGE}/usr/share/ui/apps/"
-cp -v "${COOKBOOK_RECIPE}/manifest" "${COOKBOOK_STAGE}/usr/share/ui/apps/cosmic-player"
-#TODO: install with just?
+export GETTEXT_DIR="${COOKBOOK_SYSROOT}/usr"
+# C code built for the host by build dependencies needs the host compiler
+HOST_TRIPLE="${COOKBOOK_HOST_TARGET//-/_}"
+export "CC_${HOST_TRIPLE}=cc" "AR_${HOST_TRIPLE}=ar" "CFLAGS_${HOST_TRIPLE}="
+
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+. "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
+redox_cosmic ./src/Cargo.toml
+COOKBOOK_SOURCE="${PWD}/src"
+cookbook_cargo --no-default-features --features wayland,wgpu
+
 APPID="com.system76.CosmicPlayer"
-mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications/"
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications/" "${COOKBOOK_STAGE}/usr/share/metainfo/" "${COOKBOOK_STAGE}/usr/share/icons/"
 cp -v "${COOKBOOK_SOURCE}/res/${APPID}.desktop" "${COOKBOOK_STAGE}/usr/share/applications/"
-mkdir -pv "${COOKBOOK_STAGE}/usr/share/metainfo/"
 cp -v "${COOKBOOK_SOURCE}/res/${APPID}.metainfo.xml" "${COOKBOOK_STAGE}/usr/share/metainfo/"
-mkdir -pv "${COOKBOOK_STAGE}/usr/share/icons/"
 cp -rv "${COOKBOOK_SOURCE}/res/icons/hicolor/" "${COOKBOOK_STAGE}/usr/share/icons/"
 """
+
+[package]
+description = "Media player from COSMIC desktop (Wayland)"
+dependencies = [
+    # libEGL/libGLESv2 for wgpu (loaded at run time)
+    "mesa",
+    "ffmpeg6",
+    "glib",
+    "gstreamer",
+    "libwayland",
+    "libxkbcommon",
+]

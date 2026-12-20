@@ -34,6 +34,8 @@ cosmic-files = "ignore"
 cosmic-files-wayland = "source"
 # Image viewer (HEIF left out: no libheif on Redox)
 cosmic-viewer = "source"
+# Media player (decoding by GStreamer over FFmpeg)
+cosmic-player = "source"
 # virgl (virtio-gpu 3D) smoke test
 virgl-test = "source"
 # Broadcom wl Wi-Fi (BCM4360) on linux-kpi: starts only when pcid finds the card
@@ -150,6 +152,7 @@ data = """[
     "com.system76.CosmicEdit",
     "com.system76.CosmicTerm",
     "com.system76.CosmicViewer",
+    "com.system76.CosmicPlayer",
     "com.system76.CosmicSettings",
 ]"""
 
