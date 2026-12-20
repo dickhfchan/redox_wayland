@@ -18,6 +18,7 @@ use amdgpu_logic::gem::{
 };
 use amdgpu_logic::gmc::setup::VramBo;
 use amdgpu_logic::mem::AllocId;
+use amdgpu_logic::sgpages::{self, Chunk};
 use amdgpu_logic::uapi::gem::{
     decode_gem_create, decode_gem_mmap, decode_gem_wait_idle, encode_gem_create_out,
     encode_gem_mmap_out, encode_gem_wait_idle_out,
@@ -25,6 +26,7 @@ use amdgpu_logic::uapi::gem::{
 use amdgpu_logic::uapi::gem_meta::BoMeta;
 use amdgpu_logic::vm::pte::Domain as PteDomain;
 use common::dma::Dma;
+use common::sgl::Sgl;
 use driver_graphics::{Buffer, DriverClient};
 use syscall::{Error, ENOENT, ENOMEM, EPERM, PAGE_SIZE};
 
@@ -57,6 +59,13 @@ enum Backing {
     },
     Gtt {
         mem: Dma<[u8]>,
+    },
+    /// System memory in chunks, each physically contiguous (a BO larger
+    /// than the kernel gives in one piece). `pages`: the address of each
+    /// 4 KiB page, for the VM's PTEs.
+    Scattered {
+        mem: Sgl,
+        pages: Vec<u64>,
     },
     /// `ptr`: the BAR0 mapping; `None` for a BO the CPU never maps
     /// (NO_CPU_ACCESS), which may lie outside what BAR0 shows.
@@ -91,6 +100,7 @@ impl fmt::Debug for GemBo {
         let kind = match &self.backing {
             Backing::Host { .. } => "host",
             Backing::Gtt { .. } => "gtt",
+            Backing::Scattered { .. } => "gtt-scattered",
             Backing::Vram { .. } => "vram",
         };
         f.debug_struct("GemBo")
@@ -194,6 +204,7 @@ impl GemBo {
             Backing::Host { ptr, .. } => ptr.as_ptr(),
             Backing::Vram { ptr, .. } => ptr.map_or(std::ptr::null_mut(), NonNull::as_ptr),
             Backing::Gtt { mem } => mem.virt().cast::<u8>(),
+            Backing::Scattered { mem, .. } => mem.as_ptr(),
         }
     }
 
@@ -205,7 +216,20 @@ impl GemBo {
         match &self.backing {
             Backing::Host { .. } => None,
             Backing::Gtt { mem } => Some((PteDomain::Gtt { cached: true }, mem.physical() as u64)),
+            // its first page; the others are in `gpu_pages`
+            Backing::Scattered { pages, .. } => {
+                pages.first().map(|&first| (PteDomain::Gtt { cached: true }, first))
+            }
             Backing::Vram { bo, .. } => Some((PteDomain::Vram, bo.offset)),
+        }
+    }
+
+    /// The address of each 4 KiB page of a BO that is not contiguous: a
+    /// mapping of it takes these, not `gpu_target`'s address plus an offset.
+    pub fn gpu_pages(&self) -> Option<&[u64]> {
+        match &self.backing {
+            Backing::Scattered { pages, .. } => Some(pages),
+            _ => None,
         }
     }
 
@@ -213,7 +237,7 @@ impl GemBo {
     pub fn domain(&self) -> u64 {
         match self.backing {
             Backing::Host { .. } => domain::CPU,
-            Backing::Gtt { .. } => domain::GTT,
+            Backing::Gtt { .. } | Backing::Scattered { .. } => domain::GTT,
             Backing::Vram { .. } => domain::VRAM,
         }
     }
@@ -230,8 +254,8 @@ impl Drop for GemBo {
         match &self.backing {
             // SAFETY: allocated in `host` with this layout.
             Backing::Host { ptr, layout } => unsafe { alloc::dealloc(ptr.as_ptr(), *layout) },
-            // Dma frees itself.
-            Backing::Gtt { .. } => {
+            // Dma and Sgl free themselves.
+            Backing::Gtt { .. } | Backing::Scattered { .. } => {
                 if let Some(a) = &self.acct {
                     a.gtt_bytes.fetch_sub(self.size as u64, Ordering::Relaxed);
                 }
@@ -338,9 +362,42 @@ pub fn create(
             placed = gtt(size, acct.clone(), info_of(&plan, size));
         }
     }
-    // The kernel hands out at most 4 MiB of contiguous pages, so a larger
-    // system-memory BO (a 4K texture upload is 33 MiB) goes to CPU-visible
-    // VRAM instead, until GTT BOs are made of scattered pages.
+    // The kernel hands out at most 4 MiB of contiguous pages: a larger
+    // system-memory BO (a window's buffer at 4K is 33 MiB) is made of chunks.
+    // Not one that prefers VRAM: it may be a scanout buffer, and a CRTC
+    // reads contiguous VRAM only.
+    if placed.is_none()
+        && plan.domains & domain::VRAM == 0
+        && plan.allowed_domains & (domain::GTT | domain::CPU) != 0
+        && sgpages::is_scattered(plan.size)
+    {
+        let used = a.dev.accounting().gtt_bytes.load(Ordering::Relaxed);
+        if used.saturating_add(plan.size) <= gtt_size {
+            placed = scattered(size, acct.clone(), info_of(&plan, size));
+            if placed.is_none() {
+                // then it takes CPU-visible VRAM, below
+                static FAILED: AtomicU32 = AtomicU32::new(0);
+                let n = FAILED.fetch_add(1, Ordering::Relaxed);
+                if n < 4 || n % 1000 == 0 {
+                    log::warn!(
+                        "amdgpud: client {}: no system memory in chunks for a {size} byte BO (failure {})",
+                        client.id,
+                        n + 1
+                    );
+                }
+            }
+            if placed.is_some() {
+                static SAID: AtomicU32 = AtomicU32::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
+                    log::info!(
+                        "amdgpud: client {}: {size} byte system-memory BO made of scattered chunks",
+                        client.id
+                    );
+                }
+            }
+        }
+    }
+    // Failing that it goes to CPU-visible VRAM, of which there is little.
     if placed.is_none() && plan.domains & domain::VRAM == 0 {
         let info = info_of(&plan, size);
         placed = a
@@ -415,6 +472,34 @@ fn gtt(size: usize, acct: Option<Arc<Accounting>>, info: GemCreateIn) -> Option<
         a.gtt_bytes.fetch_add(size as u64, Ordering::Relaxed);
     }
     Some(GemBo::new(Backing::Gtt { mem }, size, acct, info))
+}
+
+/// A system-memory BO of chunks (zeroed, as GEM_CREATE promises).
+fn scattered(size: usize, acct: Option<Arc<Accounting>>, info: GemCreateIn) -> Option<GemBo> {
+    let mem = Sgl::new(size).ok()?;
+    let chunks: Vec<Chunk> = mem
+        .chunks()
+        .iter()
+        .map(|c| Chunk {
+            offset: c.offset as u64,
+            phys: c.phys as u64,
+            // Sgl reports the BO's part of a chunk; whole pages, as size is
+            len: (c.length as u64).next_multiple_of(sgpages::PAGE),
+        })
+        .collect();
+    let pages = match sgpages::page_addresses(&chunks, size as u64) {
+        Ok(pages) => pages,
+        Err(e) => {
+            log::warn!("amdgpud: a {size} byte scattered BO has unusable chunks: {e:?}");
+            return None;
+        }
+    };
+    // SAFETY: `mem` maps `size` (page-rounded) writable bytes at `as_ptr`.
+    unsafe { mem.as_ptr().write_bytes(0, size) };
+    if let Some(a) = &acct {
+        a.gtt_bytes.fetch_add(size as u64, Ordering::Relaxed);
+    }
+    Some(GemBo::new(Backing::Scattered { mem, pages }, size, acct, info))
 }
 
 /// Zero a fresh VRAM BO through BAR0.

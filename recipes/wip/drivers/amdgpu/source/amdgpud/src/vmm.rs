@@ -160,10 +160,20 @@ impl Device {
         vm.space.map(entry).map_err(|_| VaError::Invalid)?;
         let flags = mapping_pte_flags(bo_pte_flags(domain, false), r.flags);
         let planned = add_pts(mmio, g, vm, r.va, r.size).and_then(|()| {
+            let first = (r.offset / 4096) as usize;
+            let backing = match bo.gpu_pages() {
+                Some(pages) => Backing::Pages(
+                    pages
+                        .get(first..first + (r.size / 4096) as usize)
+                        .filter(|_| r.offset % 4096 == 0)
+                        .ok_or(VaError::Invalid)?,
+                ),
+                None => Backing::Contiguous(base + r.offset),
+            };
             let m = Mapping {
                 va: r.va,
                 size: r.size,
-                backing: Backing::Contiguous(base + r.offset),
+                backing,
                 flags,
             };
             vm.tables.map(&m).map_err(|e| {
