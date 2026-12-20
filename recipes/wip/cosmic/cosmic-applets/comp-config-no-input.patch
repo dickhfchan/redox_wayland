@@ -1,0 +1,52 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-19 21:07:25.750439101 -0800
++++ b/Cargo.toml	2026-12-19 21:07:34.590983426 -0800
+@@ -5,5 +5,9 @@
+ 
+ [dependencies]
+ cosmic-config = { git = "https://github.com/pop-os/libcosmic/" }
+-input = "0.9.0"
+ serde = { version = "1", features = ["derive"] }
++
++# libinput (and udev) only where they exist; Redox has neither, and the
++# applets read only the tiling and keyboard-layout settings
++[target.'cfg(not(target_os = "redox"))'.dependencies]
++input = "0.9.0"
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-19 21:07:25.750562717 -0800
++++ b/src/lib.rs	2026-12-19 21:07:34.591313577 -0800
+@@ -2,8 +2,10 @@
+ 
+ use cosmic_config::{cosmic_config_derive::CosmicConfigEntry, CosmicConfigEntry};
+ use serde::{Deserialize, Serialize};
++#[cfg(not(target_os = "redox"))]
+ use std::collections::HashMap;
+ 
++#[cfg(not(target_os = "redox"))]
+ pub mod input;
+ pub mod workspace;
+ 
+@@ -11,8 +13,11 @@
+ #[version = 1]
+ pub struct CosmicCompConfig {
+     pub workspaces: workspace::WorkspaceConfig,
++    #[cfg(not(target_os = "redox"))]
+     pub input_default: input::InputConfig,
++    #[cfg(not(target_os = "redox"))]
+     pub input_touchpad: input::InputConfig,
++    #[cfg(not(target_os = "redox"))]
+     pub input_devices: HashMap<String, input::InputConfig>,
+     pub xkb_config: XkbConfig,
+     /// Autotiling enabled
+@@ -29,8 +34,11 @@
+     fn default() -> Self {
+         Self {
+             workspaces: Default::default(),
++            #[cfg(not(target_os = "redox"))]
+             input_default: Default::default(),
++            #[cfg(not(target_os = "redox"))]
+             input_touchpad: Default::default(),
++            #[cfg(not(target_os = "redox"))]
+             input_devices: Default::default(),
+             xkb_config: Default::default(),
+             autotile: Default::default(),

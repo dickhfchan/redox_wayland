@@ -32,6 +32,8 @@ cosmic-edit = "ignore"
 cosmic-edit-wayland = "source"
 cosmic-files = "ignore"
 cosmic-files-wayland = "source"
+# Image viewer (HEIF left out: no libheif on Redox)
+cosmic-viewer = "source"
 # virgl (virtio-gpu 3D) smoke test
 virgl-test = "source"
 # Broadcom wl Wi-Fi (BCM4360) on linux-kpi: starts only when pcid finds the card
@@ -126,17 +128,18 @@ Exec=cosmic-files
 NoDisplay=true
 """
 
-# Minimal panel: App Library button on the left, clock in the center.
-# Other default applets need Linux services (NetworkManager, PulseAudio, ...).
+# Panel: upstream's layout less the applets that need Linux services (status
+# area, audio, bluetooth, network, battery, power: StatusNotifierWatcher,
+# PipeWire, BlueZ, NetworkManager, UPower, logind).
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicPanel/v1/entries"
 data = """["Panel", "Dock"]"""
 
-# Dock: App Library button and the app list (favorites and running windows).
-# Upstream also has launcher and workspaces buttons, not ported yet.
+# Dock, as upstream's: launcher, workspaces and App Library buttons, the app
+# list (favorites and running windows) and the minimized windows.
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicPanel.Dock/v1/plugins_center"
-data = """Some(["com.system76.CosmicPanelAppButton", "com.system76.CosmicAppList"])"""
+data = """Some(["com.system76.CosmicPanelLauncherButton", "com.system76.CosmicPanelWorkspacesButton", "com.system76.CosmicPanelAppButton", "com.system76.CosmicAppList", "com.system76.CosmicAppletMinimize"])"""
 
 # Dock favorites: only apps this image has (upstream also lists Firefox, the
 # COSMIC Store and Settings)
@@ -146,12 +149,13 @@ data = """[
     "com.system76.CosmicFiles",
     "com.system76.CosmicEdit",
     "com.system76.CosmicTerm",
+    "com.system76.CosmicViewer",
     "com.system76.CosmicSettings",
 ]"""
 
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_wings"
-data = """Some((["com.system76.CosmicPanelAppButton", "com.system76.CosmicAppletWorkspaces"], []))"""
+data = """Some((["com.system76.CosmicPanelWorkspacesButton", "com.system76.CosmicPanelAppButton", "com.system76.CosmicAppletWorkspaces"], ["com.system76.CosmicAppletInputSources", "com.system76.CosmicAppletA11y", "com.system76.CosmicAppletTiling", "com.system76.CosmicAppletNotifications"]))"""
 
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center"

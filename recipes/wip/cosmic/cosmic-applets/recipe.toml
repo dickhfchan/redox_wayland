@@ -1,4 +1,4 @@
-#TODO more applets (audio, network, ... need Linux services)
+#TODO more applets (audio, network, bluetooth, battery, power, status area need Linux services)
 # COSMIC 1.12 (epoch-1.12.0), with upstream's Cargo.lock and the shared Redox
 # crate patches (../redox-cosmic/redox-cosmic.sh).
 [source]
@@ -23,11 +23,17 @@ patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-app-list.patch"
 # Debugging: the dock logs each step from a press to a launch (clicks that
 # need a second try on the real machine)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-app-list-click-log.patch"
+# One launch per app until its window shows (a first start takes seconds
+# here, and every further click started another copy); logs the time from a
+# launch to its window
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-app-list-launch-guard.patch"
+# The minimize applet's capture buffer without memfd_create (as the app list's)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-minimize-shm.patch"
 # Only keep the workspace members we build (the others need Linux-only crates)
 python3 - ./src/Cargo.toml <<'PY'
 import sys
 p = sys.argv[1]; s = open(p).read()
-keep = '"cosmic-app-list", "cosmic-app-list/cosmic-app-list-config", "cosmic-applet-time", "cosmic-applet-workspaces", "cosmic-panel-button", "cosmic-applets-config"'
+keep = '"cosmic-app-list", "cosmic-app-list/cosmic-app-list-config", "cosmic-applet-time", "cosmic-applet-workspaces", "cosmic-panel-button", "cosmic-applets-config", "cosmic-applet-minimize", "cosmic-applet-tiling", "cosmic-applet-input-sources", "cosmic-applet-a11y", "cosmic-applet-notifications"'
 i = s.index("default-members = ["); j = s.index("]", i)
 s = s[:i] + s[j + 1:]
 i = s.index("members = ["); j = s.index("]", i)
@@ -40,15 +46,32 @@ assert s.count(a) == 1
 s = s.replace(a, a + ' "wgpu", "desktop",')
 open(p, 'w').write(s)
 PY
+# cosmic-comp-config (tiling and keyboard-layout applets) without libinput/udev
+cargo fetch --manifest-path ./src/Cargo.toml
+rm -rf ./redox-crates && mkdir -p ./redox-crates
+cp -r "$(ls -d "${CARGO_HOME:-${HOME}/.cargo}"/git/checkouts/cosmic-comp-*/5eb5af4 | head -n 1)/cosmic-comp-config" ./redox-crates/
+patch -d ./redox-crates/cosmic-comp-config -p1 < "${COOKBOOK_RECIPE}/comp-config-no-input.patch"
+cat >> ./src/Cargo.toml <<PATCH
+
+[patch.'https://github.com/pop-os/cosmic-comp.git']
+cosmic-comp-config = { path = '${PWD}/redox-crates/cosmic-comp-config' }
+PATCH
 # libcosmic and its iced/winit/softbuffer with the shared Redox patches
 . "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
 redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
 COOKBOOK_CARGO_FLAGS=()
-cookbook_cargo_packages cosmic-app-list cosmic-applet-time cosmic-applet-workspaces cosmic-panel-button
+# The applets of upstream's panel and dock that need no Linux service:
+# minimized windows, tiling, keyboard layouts, accessibility; notifications
+# talks to cosmic-notifications, which the image has
+cookbook_cargo_packages cosmic-app-list cosmic-applet-time cosmic-applet-workspaces cosmic-panel-button \\
+    cosmic-applet-minimize cosmic-applet-tiling cosmic-applet-input-sources cosmic-applet-a11y cosmic-applet-notifications
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor"
-for d in cosmic-app-list cosmic-applet-time cosmic-applet-workspaces cosmic-panel-app-button; do
+# cosmic-panel-button is the program behind all three panel buttons
+for d in cosmic-app-list cosmic-applet-time cosmic-applet-workspaces cosmic-panel-app-button \\
+    cosmic-panel-launcher-button cosmic-panel-workspaces-button \\
+    cosmic-applet-minimize cosmic-applet-tiling cosmic-applet-input-sources cosmic-applet-a11y cosmic-applet-notifications; do
     cp -v src/$d/data/*.desktop "${COOKBOOK_STAGE}/usr/share/applications/"
     if [ -d src/$d/data/icons ]; then cp -rv src/$d/data/icons/. "${COOKBOOK_STAGE}/usr/share/icons/hicolor/"; fi
 done

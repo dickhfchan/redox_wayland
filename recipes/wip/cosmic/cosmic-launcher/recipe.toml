@@ -28,6 +28,9 @@ cookbook_cargo --features wgpu
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications"
 cp -v src/data/*.desktop "${COOKBOOK_STAGE}/usr/share/applications/" 2>/dev/null || true
+# The dock's launcher button shows this icon (without it the button is blank)
+mkdir -pv "${COOKBOOK_STAGE}/usr/share/icons/hicolor/scalable/apps"
+cp -v src/data/icons/com.system76.CosmicLauncher.svg "${COOKBOOK_STAGE}/usr/share/icons/hicolor/scalable/apps/"
 """
 
 [package]

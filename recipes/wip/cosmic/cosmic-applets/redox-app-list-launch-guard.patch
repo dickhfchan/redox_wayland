@@ -1,0 +1,197 @@
+diff -ruN a/cosmic-app-list/src/app.rs b/cosmic-app-list/src/app.rs
+--- a/cosmic-app-list/src/app.rs	2026-12-19 20:07:15.225466748 -0800
++++ b/cosmic-app-list/src/app.rs	2026-12-19 20:08:03.432595443 -0800
+@@ -298,7 +298,7 @@
+             mouse_area(
+                 icon_button
+                     .on_press_maybe(if toplevel_count == 0 {
+-                        Some(Message::Exec(Arc::clone(desktop_info), None, None))
++                        Some(Message::Launch(Arc::clone(desktop_info)))
+                     } else if toplevel_count == 1 {
+                         filtered_toplevels
+                             .first()
+@@ -310,7 +310,7 @@
+                     .height(Length::Shrink),
+             )
+             .on_right_release(Message::Popup(*id, window_id))
+-            .on_middle_release(Message::Exec(Arc::clone(desktop_info), None, None))
++            .on_middle_release(Message::Launch(Arc::clone(desktop_info)))
+             .into()
+         } else {
+             icon_button.into()
+@@ -369,6 +369,7 @@
+     dnd_source: Option<(window::Id, DockItem, DndAction, Option<usize>)>,
+     config: AppListConfig,
+     wayland_sender: Option<Sender<WaylandRequest>>,
++    launch_guard: crate::launch_guard::LaunchGuard,
+     seat: Option<WlSeat>,
+     rectangle_tracker: Option<RectangleTracker<DockItemId>>,
+     rectangles: FxHashMap<DockItemId, iced::Rectangle>,
+@@ -401,6 +402,8 @@
+     Activate(ExtForeignToplevelHandleV1),
+     Toggle(ExtForeignToplevelHandleV1),
+     Exec(Arc<DesktopEntry>, Option<String>, Option<gpu::Preference>),
++    /// A click on an icon that starts its app (Redox: launch_guard)
++    Launch(Arc<DesktopEntry>),
+     CloseToplevel(ExtForeignToplevelHandleV1),
+     Quit(String),
+     NewSeat(WlSeat),
+@@ -1320,6 +1323,16 @@
+                             let unicase_appid = fde::unicase::Ascii::new(&*info.app_id);
+                             let new_desktop_info =
+                                 self.find_desktop_entry_for_toplevel(&info, unicase_appid);
++                            if let Some(took) = self
++                                .launch_guard
++                                .window_appeared(new_desktop_info.id(), std::time::Instant::now())
++                            {
++                                eprintln!(
++                                    "app-list: window of {} appeared {} ms after its launch",
++                                    info.app_id,
++                                    took.as_millis()
++                                );
++                            }
+ 
+                             if let Some(t) = self
+                                 .active_list
+@@ -1492,6 +1505,17 @@
+             Message::RemovedSeat => {
+                 self.seat.take();
+             }
++            Message::Launch(entry) => {
++                use crate::launch_guard::Click;
++                match self.launch_guard.click(entry.id(), std::time::Instant::now()) {
++                    Click::Launch => return self.update(Message::Exec(entry, None, None)),
++                    Click::Ignore(ago) => eprintln!(
++                        "app-list: click on {} ignored: launched {} ms ago, no window yet",
++                        entry.appid,
++                        ago.as_millis()
++                    ),
++                }
++            }
+             Message::Exec(entry, action, gpu_override) => {
+                 // Debugging (clicks that need a second try on the real machine)
+                 eprintln!("app-list: launch asked for {}", entry.appid);
+diff -ruN a/cosmic-app-list/src/launch_guard.rs b/cosmic-app-list/src/launch_guard.rs
+--- a/cosmic-app-list/src/launch_guard.rs	1969-12-31 16:00:00.000000000 -0800
++++ b/cosmic-app-list/src/launch_guard.rs	2026-12-19 20:07:45.433139938 -0800
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++//! Redox: one launch per app until its window shows. An app's first start
++//! takes seconds here (13 s for Settings on the Mac Pro, 2026-12-19) and
++//! the dock shows nothing meanwhile, so each further click on the icon
++//! started another copy, and the copies slowed each other down. A click on
++//! an icon whose app was launched less than GRACE ago and has no window yet
++//! is dropped. It also gives the time from a launch to its first window.
++
++use std::collections::HashMap;
++use std::time::{Duration, Instant};
++
++/// How long a launch may go without a window before a click starts
++/// another: longer than the slowest start seen, short enough that an app
++/// which died at start can soon be tried again
++pub const GRACE: Duration = Duration::from_secs(20);
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum Click {
++    /// Start the app
++    Launch,
++    /// It was started this long ago and has no window yet: do nothing
++    Ignore(Duration),
++}
++
++#[derive(Clone, Default)]
++pub struct LaunchGuard {
++    /// Desktop entry id -> when its launch was asked for
++    started: HashMap<String, Instant>,
++}
++
++impl LaunchGuard {
++    /// A click that would launch `app`
++    pub fn click(&mut self, app: &str, now: Instant) -> Click {
++        self.started.retain(|_, at| now.saturating_duration_since(*at) < GRACE);
++        match self.started.get(app) {
++            Some(at) => Click::Ignore(now.saturating_duration_since(*at)),
++            None => {
++                self.started.insert(app.to_string(), now);
++                Click::Launch
++            }
++        }
++    }
++
++    /// A window of `app` appeared: how long after its launch, if one of
++    /// ours was waiting for it
++    pub fn window_appeared(&mut self, app: &str, now: Instant) -> Option<Duration> {
++        self.started.remove(app).map(|at| now.saturating_duration_since(at))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const APP: &str = "com.system76.CosmicSettings";
++
++    #[test]
++    fn the_first_click_launches() {
++        let mut g = LaunchGuard::default();
++        assert_eq!(g.click(APP, Instant::now()), Click::Launch);
++    }
++
++    #[test]
++    fn more_clicks_before_the_window_do_not_launch_again() {
++        // 2026-12-19: clicks 8 s and 19 s after the first started three more Settings
++        let mut g = LaunchGuard::default();
++        let t0 = Instant::now();
++        assert_eq!(g.click(APP, t0), Click::Launch);
++        let later = Duration::from_secs(8);
++        assert_eq!(g.click(APP, t0 + later), Click::Ignore(later));
++        assert_eq!(g.click(APP, t0 + Duration::from_secs(19)), Click::Ignore(Duration::from_secs(19)));
++    }
++
++    #[test]
++    fn another_app_is_not_held_back() {
++        let mut g = LaunchGuard::default();
++        let t0 = Instant::now();
++        assert_eq!(g.click(APP, t0), Click::Launch);
++        assert_eq!(g.click("com.system76.CosmicTerm", t0), Click::Launch);
++    }
++
++    #[test]
++    fn the_window_ends_the_wait_and_gives_the_start_time() {
++        let mut g = LaunchGuard::default();
++        let t0 = Instant::now();
++        g.click(APP, t0);
++        let took = Duration::from_millis(13_400);
++        assert_eq!(g.window_appeared(APP, t0 + took), Some(took));
++        // the app has a window now: the next launch click is a new one
++        assert_eq!(g.click(APP, t0 + took), Click::Launch);
++    }
++
++    #[test]
++    fn a_window_nobody_launched_from_here_is_not_timed() {
++        let mut g = LaunchGuard::default();
++        assert_eq!(g.window_appeared(APP, Instant::now()), None);
++    }
++
++    #[test]
++    fn an_app_that_never_showed_can_be_tried_again_after_the_grace() {
++        let mut g = LaunchGuard::default();
++        let t0 = Instant::now();
++        g.click(APP, t0);
++        assert_eq!(g.click(APP, t0 + GRACE), Click::Launch);
++        // and that launch is guarded in its turn
++        assert!(matches!(g.click(APP, t0 + GRACE + Duration::from_secs(1)), Click::Ignore(_)));
++    }
++}
+diff -ruN a/cosmic-app-list/src/lib.rs b/cosmic-app-list/src/lib.rs
+--- a/cosmic-app-list/src/lib.rs	2026-12-19 20:07:15.224377617 -0800
++++ b/cosmic-app-list/src/lib.rs	2026-12-19 20:08:03.431303358 -0800
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+ mod app;
++mod launch_guard;
+ mod localize;
+ mod wayland_handler;
+ mod wayland_subscription;
