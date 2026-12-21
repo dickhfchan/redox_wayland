@@ -70,6 +70,7 @@ pub fn run(mmio: &mut Mmio, pcid: &mut PciFunctionHandle, chip: Chip) -> M2 {
     });
     let (dummy, writes) = step("gart-enable", || gart_enable_step(mmio, &setup, &table));
     step("vm-check", || vm_check_step(mmio, &writes));
+    step("table-pool", || table_pool_step(&mut setup));
     let usage = setup.vram.usage();
     log::info!(
         "amdgpud: M2 VRAM in use: {} KiB of {} MiB ({} KiB reserved)",
@@ -237,6 +238,17 @@ fn gart_table_step(mmio: &mut Mmio, bar0: &mut Vram, setup: &mut McSetup) -> Ste
     vram::clear(bar0, t.offset, t.bytes)?;
     run_logged(mmio, "gart-table", &hdp_flush_steps())?;
     Ok(t)
+}
+
+/// Keep CPU-visible VRAM back for the clients' page tables before BOs can
+/// fill it.
+fn table_pool_step(setup: &mut McSetup) -> StepResult<()> {
+    setup.reserve_tables().map_err(|e| format!("{e:?}"))?;
+    log::info!(
+        "amdgpud: M2 table-pool: {} MiB of CPU-visible VRAM kept for page tables",
+        (setup.table_usage().total_pages << PAGE_SHIFT) >> 20
+    );
+    Ok(())
 }
 
 /// `gmc_v6_0_gart_enable` with a DMA page as `adev->dummy_page_addr`.

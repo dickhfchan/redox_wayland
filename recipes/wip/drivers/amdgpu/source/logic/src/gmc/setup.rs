@@ -37,6 +37,7 @@ use alloc::vec::Vec;
 
 use super::hw_init::gart_table_bytes;
 use super::layout::{mc_layout, vm_config, LayoutError, McInputs, McLayout, VmConfig};
+use super::table_pool::TablePool;
 use super::{GART_SIZE_DEFAULT, GART_SIZE_PITCAIRN};
 use crate::mem::vram::{stolen_vga_reservations, vbios_fb_size, Reservation};
 use crate::mem::{AllocError, AllocId, AllocRequest, RangeAllocator, PAGE_SHIFT, PAGE_SIZE};
@@ -96,6 +97,8 @@ pub struct McSetup {
     pub reservations: Vec<Reservation>,
     /// VRAM offset of `adev->mem_scratch` (MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR).
     pub scratch_offset: u64,
+    /// Kept back for page tables ([`McSetup::reserve_tables`]).
+    pub(super) tables: Option<TablePool>,
 }
 
 /// A contiguous, CPU-visible VRAM buffer.
@@ -178,6 +181,7 @@ pub fn mc_setup(inputs: &SetupInputs) -> Result<McSetup, SetupError> {
         vram,
         reservations,
         scratch_offset,
+        tables: None,
     })
 }
 
@@ -213,6 +217,14 @@ impl McSetup {
     ) -> Result<VramBo, AllocError> {
         let visible = self.layout.visible_vram_size >> PAGE_SHIFT;
         let req = visible_request(bytes, align_bytes, visible)?;
+        self.alloc_contiguous(&req)
+    }
+
+    /// [`Self::alloc_visible`] from the end of the visible window.
+    pub(super) fn alloc_visible_top(&mut self, bytes: u64) -> Result<VramBo, AllocError> {
+        let visible = self.layout.visible_vram_size >> PAGE_SHIFT;
+        let mut req = visible_request(bytes, PAGE_SIZE, visible)?;
+        req.top_down = true;
         self.alloc_contiguous(&req)
     }
 

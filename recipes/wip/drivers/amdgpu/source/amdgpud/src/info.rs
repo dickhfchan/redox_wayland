@@ -214,6 +214,11 @@ impl Device {
             let u = g.m2.setup.vram.usage();
             live.vram_usage = u.used_pages * 4096;
             live.vis_vram_usage = u.visible_used_pages * 4096;
+            // The page-table pool is never a BO's: like pinned memory it is
+            // no part of what userspace may plan with.
+            let pool = g.m2.setup.table_usage().total_pages * 4096;
+            live.vram_pin_size = pool;
+            live.visible_pin_size = pool;
         }
         live.gtt_usage = self.acct.gtt_bytes.load(Ordering::Relaxed);
         live

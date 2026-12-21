@@ -4,11 +4,12 @@
 //! mappings, each holding its BO. The TLB is flushed by the VM flush at
 //! the head of every job; PTEs a job may use are only changed with the
 //! ring idle.
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use amdgpu_logic::gmc::hw_init::HDP_MEM_COHERENCY_FLUSH_CNTL;
-use amdgpu_logic::gmc::setup::VramBo;
+use amdgpu_logic::gmc::table_pool::TableBo;
 use amdgpu_logic::uapi::va::{
     check_gem_va, decode_gem_va, fits_bo, VaError, VaLimits, VaOp, VaRange,
 };
@@ -32,8 +33,8 @@ pub struct ClientVm {
     /// Its VMID.
     pub vmid: u32,
     /// The page directory.
-    pub pd: VramBo,
-    pts: Vec<VramBo>,
+    pub pd: TableBo,
+    pts: Vec<TableBo>,
     tables: PageTables,
     space: VaSpace<Arc<GemBo>>,
 }
@@ -41,7 +42,7 @@ pub struct ClientVm {
 impl ClientVm {
     /// MC address of the page directory (the VMID's base register).
     pub fn pd_addr(&self) -> u64 {
-        self.pd.mc_addr
+        self.pd.bo().mc_addr
     }
 }
 
@@ -71,17 +72,23 @@ fn write_tables(mmio: &mut Mmio, g: &mut Gpu, writes: &[TableWrite]) -> Result<(
 }
 
 /// Zeroed, CPU-visible VRAM for a PD or PT.
-fn table_mem(g: &mut Gpu, bytes: u64) -> Result<VramBo, VaError> {
-    let bo =
+fn table_mem(g: &mut Gpu, bytes: u64) -> Result<TableBo, VaError> {
+    let table =
         g.m2.setup
-            .alloc_visible(bytes)
+            .alloc_table(bytes)
             .map_err(|_| VaError::NoSpace)?;
-    if let Err(e) = vram::clear(&mut g.m2.bar0, bo.offset, bo.bytes) {
+    if let Err(e) = vram::clear(&mut g.m2.bar0, table.bo().offset, table.bo().bytes) {
         log::warn!("amdgpud: clearing a page table: {e}");
-        let _ = g.m2.setup.vram.free(bo.id);
+        free_table(g, table);
         return Err(VaError::NoSpace);
     }
-    Ok(bo)
+    Ok(table)
+}
+
+fn free_table(g: &mut Gpu, table: TableBo) {
+    if let Err(e) = g.m2.setup.free_table(table) {
+        log::warn!("amdgpud: freeing a page table: {e:?}");
+    }
 }
 
 impl Device {
@@ -105,11 +112,11 @@ impl Device {
         let vmid = self.users.take_vmid(client).ok_or(VaError::NoSpace)?;
         let made = self.gpu.as_mut().ok_or(VaError::NoSpace).and_then(|g| {
             let pd = table_mem(g, layout.pd_bytes())?;
-            match PageTables::new(layout, pd.mc_addr) {
+            match PageTables::new(layout, pd.bo().mc_addr) {
                 Ok(tables) => Ok((pd, tables)),
                 Err(e) => {
-                    log::warn!("amdgpud: page directory at {:#x}: {e:?}", pd.mc_addr);
-                    let _ = g.m2.setup.vram.free(pd.id);
+                    log::warn!("amdgpud: page directory at {:#x}: {e:?}", pd.bo().mc_addr);
+                    free_table(g, pd);
                     Err(VaError::NoSpace)
                 }
             }
@@ -123,8 +130,8 @@ impl Device {
         };
         log::info!(
             "amdgpud: client {client}: VM on VMID {vmid}, page directory at MC {:#x} ({} KiB)",
-            pd.mc_addr,
-            pd.bytes / 1024
+            pd.bo().mc_addr,
+            pd.bo().bytes / 1024
         );
         self.users.clients.entry(client).or_default().vm = Some(ClientVm {
             vmid,
@@ -280,6 +287,47 @@ impl Device {
         }
     }
 
+    /// [`Self::map_range`] for the ioctl.
+    fn map_logged(&mut self, client: u64, r: &VaRange, bo: &Arc<GemBo>) -> syscall::Result<()> {
+        self.map_range(client, r, bo)
+            .map_err(|e| self.va_refused(client, e))
+    }
+
+    /// The errno for `e`, saying why when there was no room.
+    pub(crate) fn va_refused(&self, client: u64, e: VaError) -> Error {
+        if e == VaError::NoSpace {
+            self.log_no_space(client);
+        }
+        err(e)
+    }
+
+    /// Say what was in use when a VM or page table was refused: the first times, then
+    /// once in a thousand (a client retries in a loop).
+    fn log_no_space(&self, client: u64) {
+        static REFUSED: AtomicU32 = AtomicU32::new(0);
+        let n = REFUSED.fetch_add(1, Ordering::Relaxed);
+        if n >= 8 && n % 1000 != 0 {
+            return;
+        }
+        let (vram, visible, gtt) = self.memory_in_use();
+        let tables = self
+            .gpu
+            .as_ref()
+            .map(|g| g.m2.setup.table_usage())
+            .unwrap_or_default();
+        let vmids = self.users.vmids.iter().flatten().count();
+        log::warn!(
+            "amdgpud: client {client}: no VM or page table for it (refusal {}; in use: \
+             table pool {} of {} KiB, VRAM {} MiB, of it CPU-visible {} MiB, GTT {} MiB, {vmids} of 15 VMIDs)",
+            n + 1,
+            tables.used_bytes() >> 10,
+            (tables.used_bytes() + tables.free_pages * 4096) >> 10,
+            vram >> 20,
+            visible >> 20,
+            gtt >> 20
+        );
+    }
+
     /// Free `client`'s VM: its tables, its VMID, its mappings' BOs. The
     /// caller made sure no job of the client runs.
     pub(crate) fn free_vm(&mut self, client: u64) {
@@ -292,18 +340,17 @@ impl Device {
             return;
         };
         self.users.release_vmid(vm.vmid);
+        let pts = vm.pts.len();
         if let Some(g) = self.gpu.as_mut() {
-            for t in vm.pts.iter().chain(std::iter::once(&vm.pd)) {
-                if let Err(e) = g.m2.setup.vram.free(t.id) {
-                    log::warn!("amdgpud: freeing a page table: {e:?}");
-                }
+            for t in vm.pts.into_iter().chain(std::iter::once(vm.pd)) {
+                free_table(g, t);
             }
         }
         log::info!(
             "amdgpud: client {client}: VM on VMID {} freed ({} mappings, {} page tables)",
             vm.vmid,
             vm.space.len(),
-            vm.pts.len()
+            pts
         );
     }
 }
@@ -323,11 +370,11 @@ fn add_pts(
     let layout = VmLayout::from_config(&g.m2.setup.vm).map_err(|_| VaError::NoSpace)?;
     for idx in missing {
         let pt = table_mem(g, layout.pt_bytes())?;
-        let pde = match vm.tables.add_pt(idx, pt.mc_addr) {
+        let pde = match vm.tables.add_pt(idx, pt.bo().mc_addr) {
             Ok(w) => w,
             Err(e) => {
                 log::warn!("amdgpud: page table {idx}: {e:?}");
-                let _ = g.m2.setup.vram.free(pt.id);
+                free_table(g, pt);
                 return Err(VaError::NoSpace);
             }
         };
@@ -353,7 +400,10 @@ pub fn gem_va(
     let id = client.id;
     let dev = &mut a.dev;
     match op {
-        VaOp::Map(r) => dev.map_range(id, &r, &bo(r.handle)?).map_err(err)?,
+        VaOp::Map(r) => {
+            let bo = bo(r.handle)?;
+            dev.map_logged(id, &r, &bo)?;
+        }
         VaOp::Unmap { handle, va } => {
             let bo = bo(handle)?;
             dev.idle_for_vm_change()?;
@@ -380,14 +430,14 @@ pub fn gem_va(
             // amdgpu_vm_bo_replace_map verifies before it clears.
             bo.gpu_target().ok_or(err(VaError::Invalid))?;
             fits_bo(&r, bo.size() as u64).map_err(err)?;
-            dev.ensure_vm(id).map_err(err)?;
+            dev.ensure_vm(id).map_err(|e| dev.va_refused(id, e))?;
             dev.idle_for_vm_change()?;
             let gone = match dev.users.clients.get_mut(&id).and_then(|c| c.vm.as_mut()) {
                 Some(vm) => vm.space.clear(r.va, r.va + r.size),
                 None => Vec::new(),
             };
             dev.clear_ptes(id, gone).map_err(err)?;
-            dev.map_range(id, &r, &bo).map_err(err)?;
+            dev.map_logged(id, &r, &bo)?;
         }
     }
     Ok(0)

@@ -96,7 +96,7 @@ impl Extent {
 }
 
 /// Usage counters, like amdgpu_vram_mgr's `usage` / `vis_usage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
     /// Pages managed.
     pub total_pages: u64,

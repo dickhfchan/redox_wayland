@@ -255,7 +255,7 @@ pub fn cs(
             ce: ib.flags & IB_FLAG_CE != 0,
         });
     }
-    dev.ensure_vm(id).map_err(|e| errno(e.errno()))?;
+    dev.ensure_vm(id).map_err(|e| dev.va_refused(id, e))?;
     let (vmid, pd_addr) = dev
         .users
         .clients
