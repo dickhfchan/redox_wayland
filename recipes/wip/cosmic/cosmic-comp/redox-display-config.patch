@@ -1,0 +1,382 @@
+--- a/src/backend/redox.rs
++++ b/src/backend/redox.rs
+@@ -20,7 +20,7 @@
+     utils::prelude::*,
+ };
+ use anyhow::{Context, Result, anyhow};
+-use cosmic_comp_config::output::comp::{OutputConfig, TransformDef};
++use cosmic_comp_config::output::comp::{OutputConfig, OutputState, TransformDef};
+ use smithay::{
+     backend::{
+         allocator::{
+@@ -193,6 +193,32 @@
+     ((w / 64 * 64).max(64), h)
+ }
+ 
++/// The mode as smithay describes it: the size of the buffers shown in it,
++/// and the refresh rate in mHz.
++fn output_mode(mode: &drm::control::Mode) -> Mode {
++    let (w, h) = buffer_size(mode.size());
++    Mode {
++        size: (w as i32, h as i32).into(),
++        refresh: match mode.vrefresh() {
++            0 => 60_000,
++            r => r as i32 * 1000,
++        },
++    }
++}
++
++/// The modes to offer: the preferred one, and the others our buffers fill
++/// exactly, one for each size and refresh rate.
++fn offered_modes(modes: &[drm::control::Mode]) -> Vec<drm::control::Mode> {
++    let mut offered: Vec<drm::control::Mode> = Vec::new();
++    for (i, mode) in modes.iter().enumerate() {
++        let fits = i == 0 || buffer_size(mode.size()) == mode.size();
++        if fits && !offered.iter().any(|m| output_mode(m) == output_mode(mode)) {
++            offered.push(*mode);
++        }
++    }
++    offered
++}
++
+ struct Scanout {
+     drm: RedoxDrm,
+     connector: connector::Handle,
+@@ -203,6 +229,10 @@
+     size: (u32, u32),
+     refresh_mhz: u32,
+     mode: drm::control::Mode,
++    /// What can be chosen in Settings (see [`offered_modes`])
++    modes: Vec<drm::control::Mode>,
++    /// All modes the connector listed when it was last looked at
++    listed: Vec<drm::control::Mode>,
+     /// The display reads the buffer on screen all the time, and takes another
+     /// framebuffer of the same shape at the next vblank (amdgpu). Otherwise a
+     /// flush shows new contents (virtio-gpu).
+@@ -278,19 +308,20 @@
+             size: (w.into(), h.into()),
+             refresh_mhz,
+             mode,
++            modes: offered_modes(info.modes()),
++            listed: info.modes().to_vec(),
+             flips,
+         })
+     }
+ 
+-    /// The connector's preferred mode, if its size differs from the one on
+-    /// screen: the display changed size (a resized QEMU window, a new monitor).
+-    fn mode_change(&self) -> Option<drm::control::Mode> {
++    /// The connector's modes, if they changed: a resized QEMU window, or a new
++    /// monitor.
++    fn mode_change(&self) -> Option<Vec<drm::control::Mode>> {
+         let info = self.drm.get_connector(self.connector, false).ok()?;
+         if info.state() != connector::State::Connected {
+             return None;
+         }
+-        let mode = *info.modes().first()?;
+-        (mode.size() != self.mode.size()).then_some(mode)
++        (!info.modes().is_empty() && info.modes() != self.listed).then(|| info.modes().to_vec())
+     }
+ 
+     /// Show `mode`: a dumb buffer of its size goes on screen, then the old
+@@ -644,6 +675,12 @@
+         let drm = &self.scanout.drm;
+         let crtc = self.scanout.crtc;
+ 
++        // The plane does not turn with the picture: the frame draws the cursor
++        if self.output.current_transform() != Transform::Normal {
++            Self::hide_hw_cursor(drm, crtc, hw);
++            return false;
++        }
++
+         let seat = common.shell.read().seats.last_active().clone();
+         let Some(pointer) = seat.get_pointer() else {
+             return false;
+@@ -791,7 +828,15 @@
+         match result {
+             Ok(RenderOutputResult { damage, states, .. }) => {
+                 let rendered = render_start.elapsed();
+-                let damage = damage.cloned();
++                let mut damage = damage.cloned();
++                // Damage is in the output's orientation, not the buffer's: show
++                // all of a turned screen
++                if self.output.current_transform() != Transform::Normal
++                    && let Some(damage) = damage.as_mut().filter(|d| !d.is_empty())
++                {
++                    let (w, h) = (self.scanout.size.0 as i32, self.scanout.size.1 as i32);
++                    *damage = vec![Rectangle::from_size((w, h).into())];
++                }
+                 if let Some(damage) = damage.as_ref().filter(|d| !d.is_empty()) {
+                     // Copy the bounding box of the damage back to the CPU.
+                     let (w, h) = (self.scanout.size.0 as i32, self.scanout.size.1 as i32);
+@@ -926,17 +971,63 @@
+         vec![self.output.clone()]
+     }
+ 
+-    /// Follow a display size change: rebuild the screen buffers and update
+-    /// the output's mode. Returns true if the output changed size; the caller
+-    /// then re-lays out the shell.
++    /// Follow a change of the display's modes: the output offers the new ones,
++    /// and the screen changes to the preferred one if that has another size
++    /// than before, or if the mode on screen is gone. Returns true if anything
++    /// changed; the caller then re-lays out the shell.
+     pub fn follow_mode_change(&mut self) -> bool {
+-        let Some(drm_mode) = self.scanout.mode_change() else {
++        let Some(drm_modes) = self.scanout.mode_change() else {
+             return false;
+         };
+-        if let Err(err) = self.scanout.set_mode(drm_mode) {
++        // A mode chosen in Settings stays
++        let keep = drm_modes[0].size() == self.scanout.listed[0].size()
++            && drm_modes.contains(&self.scanout.mode);
++        if !keep && let Err(err) = self.show_mode(drm_modes[0]) {
+             warn!(?err, "redox: display mode change failed");
+             return false;
+         }
++        self.scanout.modes = offered_modes(&drm_modes);
++        let preferred = output_mode(&drm_modes[0]);
++        self.scanout.listed = drm_modes;
++        let mode = output_mode(&self.scanout.mode);
++        self.output
++            .user_data()
++            .get::<RefCell<OutputConfig>>()
++            .unwrap()
++            .borrow_mut()
++            .mode = ((mode.size.w, mode.size.h), Some(mode.refresh as u32));
++        for old in self.output.modes() {
++            self.output.delete_mode(old);
++        }
++        for offered in &self.scanout.modes {
++            self.output.add_mode(output_mode(offered));
++        }
++        self.output.set_preferred(preferred);
++        self.output.change_current_state(Some(mode), None, None, None);
++        true
++    }
++
++    /// Put `mode` on screen, with buffers of its size. On failure the old
++    /// mode is shown again.
++    fn show_mode(&mut self, mode: drm::control::Mode) -> Result<()> {
++        if let Err(err) = self.scanout.set_mode(mode) {
++            // The display may have stopped half-way into the new mode
++            let fb = self
++                .gpu
++                .as_ref()
++                .map_or(self.scanout.fb, |gpu| gpu.buffers[gpu.front].fb);
++            let scanout = &self.scanout;
++            if let Err(err) = scanout.drm.set_crtc(
++                scanout.crtc,
++                Some(fb),
++                (0, 0),
++                &[scanout.connector],
++                Some(scanout.mode),
++            ) {
++                error!(?err, "redox: the old display mode did not come back");
++            }
++            return Err(err);
++        }
+         let (w, h) = (self.scanout.size.0 as i32, self.scanout.size.1 as i32);
+         match Offscreen::<GlesTexture>::create_buffer(&mut self.renderer, Fourcc::Abgr8888, Size::from((w, h))) {
+             Ok(texture) => self.offscreen = texture,
+@@ -949,45 +1040,73 @@
+             }
+             old.destroy(&self.scanout.drm);
+         }
+-        let mode = Mode {
+-            size: (w, h).into(),
+-            refresh: self.scanout.refresh_mhz as i32,
+-        };
+-        self.output
+-            .user_data()
+-            .get::<RefCell<OutputConfig>>()
+-            .unwrap()
+-            .borrow_mut()
+-            .mode = ((w, h), None);
+-        if let Some(old) = self.output.current_mode() {
+-            self.output.delete_mode(old);
++        // The cursor plane is set up again with the next frame
++        if let Some(hw) = &mut self.hw_cursor {
++            Self::hide_hw_cursor(&self.scanout.drm, self.scanout.crtc, hw);
+         }
+-        self.output.add_mode(mode);
+-        self.output.set_preferred(mode);
+-        self.output.change_current_state(Some(mode), None, None, None);
+         self.damage_tracker = OutputDamageTracker::from_output(&self.output);
+         self.rendered_once = false;
+-        true
++        Ok(())
+     }
+ 
+-    pub fn apply_config_for_outputs(&mut self, test_only: bool) -> Result<(), anyhow::Error> {
+-        let (w, h) = (self.scanout.size.0 as i32, self.scanout.size.1 as i32);
+-        let mut config = self
+-            .output
+-            .user_data()
+-            .get::<RefCell<OutputConfig>>()
+-            .unwrap()
+-            .borrow_mut();
+-        if config.mode.0 != (w, h) {
+-            if !test_only {
+-                config.mode = ((w, h), None);
+-            }
+-            Err(anyhow::anyhow!("Mode setting is not supported on Redox yet"))
+-        } else {
+-            Ok(())
++    /// Whether `mode` is what the output's config asks for. A config without
++    /// a refresh rate takes any.
++    fn configured(&self, mode: &drm::control::Mode) -> bool {
++        let (size, refresh) = self.output.config().mode;
++        let mode = output_mode(mode);
++        (mode.size.w, mode.size.h) == size && refresh.is_none_or(|r| r == mode.refresh as u32)
++    }
++
++    /// The display's mode for the output's config: the one on screen if it
++    /// fits, else one of those offered.
++    fn configured_mode(&self) -> Option<drm::control::Mode> {
++        std::iter::once(&self.scanout.mode)
++            .chain(&self.scanout.modes)
++            .find(|m| self.configured(m))
++            .copied()
++    }
++
++    fn set_configured_mode(&self, mode: &drm::control::Mode) {
++        let mode = output_mode(mode);
++        self.output.config_mut().mode =
++            ((mode.size.w, mode.size.h), Some(mode.refresh as u32));
++    }
++
++    /// Check the output's config, before the output itself is changed, and
++    /// complete it with the refresh rate if it has none.
++    pub fn check_config(&self) -> Result<()> {
++        if matches!(self.output.config().enabled, OutputState::Mirroring(_)) {
++            return Err(anyhow!("There is one display only, nothing to mirror"));
++        }
++        let mode = self
++            .configured_mode()
++            .ok_or_else(|| anyhow!("The display has no mode {:?}", self.output.config().mode))?;
++        self.set_configured_mode(&mode);
++        Ok(())
++    }
++
++    /// A saved config may be from another monitor. Keep the mode on screen if
++    /// this one lacks the saved mode, and the rest of the config as saved.
++    pub fn replace_missing_mode(&self) {
++        if self.configured_mode().is_none() {
++            info!("redox: the display has no mode {:?}", self.output.config().mode);
++            self.set_configured_mode(&self.scanout.mode);
+         }
+     }
+ 
++    /// Show the mode of the output's config. The caller has checked it (see
++    /// [`Self::check_config`]) and applied it to the output, and lays the
++    /// shell out again.
++    pub fn apply_config_for_outputs(&mut self) -> Result<(), anyhow::Error> {
++        if self.configured(&self.scanout.mode) {
++            return Ok(());
++        }
++        let mode = self
++            .configured_mode()
++            .ok_or_else(|| anyhow!("The display has no such mode"))?;
++        self.show_mode(mode)
++    }
++
+     pub fn update_screen_filter(&mut self, screen_filter: &ScreenFilter) -> Result<()> {
+         self.screen_filter_state.filter = screen_filter.clone();
+         Ok(())
+@@ -1131,12 +1250,11 @@
+         model: name.clone(),
+         serial_number: "Unknown".to_string(),
+     };
+-    let mode = Mode {
+-        size: (w, h).into(),
+-        refresh: scanout.refresh_mhz as i32,
+-    };
++    let mode = output_mode(&scanout.mode);
+     let output = Output::new(name, props);
+-    output.add_mode(mode);
++    for offered in &scanout.modes {
++        output.add_mode(output_mode(offered));
++    }
+     output.set_preferred(mode);
+     let scale = output_scale((w, h));
+     info!("Redox: output scale {scale}");
+@@ -1152,7 +1270,7 @@
+     );
+     output.user_data().insert_if_missing(|| {
+         RefCell::new(OutputConfig {
+-            mode: ((w, h), None),
++            mode: ((w, h), Some(mode.refresh as u32)),
+             transform: TransformDef::Normal,
+             scale,
+             ..Default::default()
+@@ -1182,6 +1300,10 @@
+                 error!(?err, "Failed to render frame.");
+             }
+             profiling::finish_frame!();
++            // The mode may have changed
++            let frame = Duration::from_secs_f64(
++                1000.0 / state.backend.redox().scanout.refresh_mhz as f64,
++            );
+             // Leave at least 2 ms so input and client requests get handled.
+             TimeoutAction::ToInstant(
+                 (started + frame).max(Instant::now() + Duration::from_millis(2)),
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -589,6 +589,15 @@
+     ) -> Result<(), anyhow::Error> {
+         let all_outputs = self.all_outputs();
+ 
++        // A refused or tested config must not reach the output
++        #[cfg(target_os = "redox")]
++        if let LockedBackend::Redox(state) = self {
++            state.check_config()?;
++            if test_only {
++                return Ok(());
++            }
++        }
++
+         // update outputs, so that `OutputModeSource`s are correct
+         for output in &all_outputs {
+             // apply to Output
+@@ -629,7 +638,7 @@
+             ),
+             LockedBackend::Winit(state) => state.apply_config_for_outputs(test_only),
+             #[cfg(target_os = "redox")]
+-            LockedBackend::Redox(state) => state.apply_config_for_outputs(test_only),
++            LockedBackend::Redox(state) => state.apply_config_for_outputs(),
+             LockedBackend::X11(state) => state.apply_config_for_outputs(test_only),
+         }?;
+ 
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -484,6 +484,10 @@
+             }
+ 
+             let mut backend = backend.lock();
++            #[cfg(target_os = "redox")]
++            if let crate::state::LockedBackend::Redox(state) = &backend {
++                state.replace_missing_mode();
++            }
+             if let Err(err) = backend.apply_config_for_outputs(
+                 false,
+                 loop_handle,
+--- a/src/wayland/handlers/output_configuration.rs
++++ b/src/wayland/handlers/output_configuration.rs
+@@ -190,6 +190,17 @@
+             }
+             return false;
+         }
++        if test_only {
++            // Nothing was changed, and nothing is to be saved
++            for (output, backup) in backups {
++                *output
++                    .user_data()
++                    .get::<RefCell<OutputConfig>>()
++                    .unwrap()
++                    .borrow_mut() = backup;
++            }
++            return true;
++        }
+         self.common.refresh();
+ 
+         for output in conf

@@ -22,6 +22,8 @@ rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
 # it takes as it is
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-wifi-page.patch"
 cp "${COOKBOOK_RECIPE}/redox-wifi-page.rs" ./src/cosmic-settings/src/pages/wifi_redox.rs
+# Displays page without udev's hotplug events (the compositor tells about changes)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-display-page.patch"
 # Debugging: start-up phases on the serial console (Settings takes about
 # twice as long to show as the other apps on the real machine)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-startup-log.patch"
@@ -55,7 +57,7 @@ redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
 # "systemd": 1.12 requires a service manager feature; it only runs systemctl
 # when /run/systemd/system exists (never on Redox), and pulls in no crates
-COOKBOOK_CARGO_FLAGS=(--no-default-features --features a11y,single-instance,systemd,wgpu,wayland,cosmic-comp-config,page-window-management,page-workspaces,page-default-apps,page-accessibility,page-wifi-redox)
+COOKBOOK_CARGO_FLAGS=(--no-default-features --features a11y,single-instance,systemd,wgpu,wayland,cosmic-comp-config,page-window-management,page-workspaces,page-default-apps,page-accessibility,page-wifi-redox,page-display)
 cookbook_cargo_packages cosmic-settings
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor"
@@ -67,6 +69,8 @@ cp -rv src/resources/default_schema/. "${COOKBOOK_STAGE}/usr/share/cosmic/"
 
 [package]
 dependencies = [
+    # run by the Displays page
+    "cosmic-randr",
     "libwayland",
     "libxkbcommon",
     "mesa",

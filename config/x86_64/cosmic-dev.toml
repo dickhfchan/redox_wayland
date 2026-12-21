@@ -15,6 +15,7 @@ cosmic-notifications = "source"
 pop-launcher = "source"
 cosmic-launcher = "source"
 cosmic-settings = "source"
+cosmic-randr = "source"
 cosmic-workspaces = "source"
 tokio-pipe-test = "ignore"  # local: source never committed
 cosmic-app-library = "source"

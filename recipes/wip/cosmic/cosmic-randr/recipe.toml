@@ -1,0 +1,27 @@
+# Lists and changes the compositor's outputs (wlr/cosmic output management).
+# COSMIC Settings' Displays page runs it for both. The revision is the one
+# cosmic-settings 1.12 locks for its cosmic-randr crates.
+[source]
+git = "https://github.com/pop-os/cosmic-randr"
+rev = "f1a97655c97e8799bf4a37a8f5103a8ab5e5068d"
+
+[build]
+template = "custom"
+dependencies = [
+    "libwayland",
+]
+script = """
+DYNAMIC_INIT
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+# mio (tokio's I/O) with the shared Redox patches
+. "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
+redox_cosmic ./src/Cargo.toml
+COOKBOOK_SOURCE="${PWD}/src"
+mkdir -pv "${COOKBOOK_STAGE}/usr/bin"
+bin_name=cosmic-randr bin_final_name=cosmic-randr bin_flags="--package cosmic-randr-cli" cookbook_cargo_build
+"""
+
+[package]
+dependencies = [
+    "libwayland",
+]

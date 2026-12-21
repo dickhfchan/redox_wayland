@@ -1,0 +1,156 @@
+--- a/cosmic-settings/Cargo.toml
++++ b/cosmic-settings/Cargo.toml
+@@ -171,7 +171,8 @@
+ ]
+ page-date = ["dep:timedate1-zbus", "dep:zbus"]
+ page-default-apps = ["dep:cosmic-settings-config", "dep:mime-apps"]
+-page-display = ["dep:udev"]
++# udev only reports hotplug on Linux; on Redox the compositor does
++page-display = []
+ page-input = [
+     "cosmic-comp-config",
+     "gettext",
+--- a/cosmic-settings/src/pages/display/mod.rs
++++ b/cosmic-settings/src/pages/display/mod.rs
+@@ -237,6 +237,7 @@
+ 
+     #[cfg(not(feature = "test"))]
+     fn on_enter(&mut self) -> Task<crate::pages::Message> {
++        #[cfg(not(target_os = "redox"))]
+         use std::time::Duration;
+ 
+         self.cache.orientations = [
+@@ -305,73 +306,76 @@
+             self.randr_handle = Some((canceller, randr_handle));
+         }
+ 
+-        // Channels for communicating messages from the DRM hotplug thread.
+-        let (hotplug_cancel_tx, hotplug_cancel_rx) = oneshot::channel::<()>();
+-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+-
+-        // Spawn a background thread for asynchronously polling a udev monitor for DRM
+-        // hotplug events. As udev is not thread-safe, it needs its own dedicated thread.
+-        let tokio_handle = tokio::runtime::Handle::current();
+-        std::thread::spawn(move || {
+-            tokio_handle.block_on(async move {
+-                let Ok(builder) = udev::MonitorBuilder::new() else {
+-                    return;
+-                };
+-
+-                let Ok(builder) = builder.match_subsystem("drm") else {
+-                    return;
+-                };
+-
+-                let Ok(socket) = builder.listen() else {
+-                    return;
+-                };
+-
+-                let socket_res = unsafe { tokio::io::unix::AsyncFd::register(socket) };
+-                let Ok(mut async_fd) = socket_res else {
+-                    return;
+-                };
++        #[cfg(not(target_os = "redox"))]
++        {
++            // Channels for communicating messages from the DRM hotplug thread.
++            let (hotplug_cancel_tx, hotplug_cancel_rx) = oneshot::channel::<()>();
++            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
++
++            // Spawn a background thread for asynchronously polling a udev monitor for DRM
++            // hotplug events. As udev is not thread-safe, it needs its own dedicated thread.
++            let tokio_handle = tokio::runtime::Handle::current();
++            std::thread::spawn(move || {
++                tokio_handle.block_on(async move {
++                    let Ok(builder) = udev::MonitorBuilder::new() else {
++                        return;
++                    };
+ 
+-                let emitter = std::pin::pin!(async move {
+-                    loop {
+-                        // If any DRM events occur, a message updating the display list will be sent.
+-                        if let Ok(mut guard) = async_fd.writable().await {
+-                            guard.clear_ready();
+-
+-                            let drm_hotplug_occurred = &mut false;
+-                            async_fd.get_mut().iter().for_each(|_| {
+-                                *drm_hotplug_occurred = true;
+-                            });
++                    let Ok(builder) = builder.match_subsystem("drm") else {
++                        return;
++                    };
++
++                    let Ok(socket) = builder.listen() else {
++                        return;
++                    };
++
++                    let socket_res = unsafe { tokio::io::unix::AsyncFd::register(socket) };
++                    let Ok(mut async_fd) = socket_res else {
++                        return;
++                    };
+ 
+-                            if *drm_hotplug_occurred {
+-                                _ = tx.send(on_enter().await).await;
++                    let emitter = std::pin::pin!(async move {
++                        loop {
++                            // If any DRM events occur, a message updating the display list will be sent.
++                            if let Ok(mut guard) = async_fd.writable().await {
++                                guard.clear_ready();
++
++                                let drm_hotplug_occurred = &mut false;
++                                async_fd.get_mut().iter().for_each(|_| {
++                                    *drm_hotplug_occurred = true;
++                                });
++
++                                if *drm_hotplug_occurred {
++                                    _ = tx.send(on_enter().await).await;
++                                }
+                             }
++
++                            tokio::time::sleep(Duration::from_secs(3)).await;
+                         }
++                    });
+ 
+-                        tokio::time::sleep(Duration::from_secs(3)).await;
+-                    }
+-                });
++                    let cancellation = std::pin::pin!(async move {
++                        _ = hotplug_cancel_rx.await;
++                    });
+ 
+-                let cancellation = std::pin::pin!(async move {
+-                    _ = hotplug_cancel_rx.await;
++                    futures::future::select(cancellation, emitter).await;
+                 });
+-
+-                futures::future::select(cancellation, emitter).await;
+             });
+-        });
+ 
+-        // Forward messages from the DRM hotplug thread.
+-        let (hotplug_task, hotplug_handle) = Task::stream(stream::channel(
+-            1,
+-            |mut emitter: futures::channel::mpsc::Sender<pages::Message>| async move {
+-                while let Some(message) = rx.recv().await {
+-                    _ = emitter.send(message).await;
+-                }
+-            },
+-        ))
+-        .abortable();
++            // Forward messages from the DRM hotplug thread.
++            let (hotplug_task, hotplug_handle) = Task::stream(stream::channel(
++                1,
++                |mut emitter: futures::channel::mpsc::Sender<pages::Message>| async move {
++                    while let Some(message) = rx.recv().await {
++                        _ = emitter.send(message).await;
++                    }
++                },
++            ))
++            .abortable();
+ 
+-        tasks.push(hotplug_task);
+-        self.hotplug_handle = Some((hotplug_cancel_tx, hotplug_handle));
++            tasks.push(hotplug_task);
++            self.hotplug_handle = Some((hotplug_cancel_tx, hotplug_handle));
++        }
+ 
+         cosmic::task::batch(tasks)
+     }
