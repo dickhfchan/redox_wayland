@@ -298,6 +298,10 @@ impl Display {
             }
             Err(msg) => {
                 log::error!("amdgpud: M1c RESULT: FAIL ({msg})");
+                // The CRTC stopped half-way. The next framebuffer tries again,
+                // and setting the mode from before is a full modeset too.
+                self.pending = Some((mode, sink));
+                self.running = None;
                 Err(Error::new(EIO))
             }
         }
