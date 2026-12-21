@@ -1,0 +1,75 @@
+diff --git a/src/scheme/user.rs b/src/scheme/user.rs
+index 8eb1d40..f8caba7 100644
+--- a/src/scheme/user.rs
++++ b/src/scheme/user.rs
+@@ -223,6 +223,60 @@ impl UserInner {
+         )
+     }
+ 
++    /// Whether the current context belongs to the process that serves this scheme
++    fn is_served_by_current(&self, token: &mut CleanLockToken) -> bool {
++        let Some(handler) = self.context.upgrade() else {
++            return false;
++        };
++        let current = Arc::clone(&*context::current());
++        if Arc::ptr_eq(&handler, &current) {
++            return true;
++        }
++        let handler_space = { handler.read(token.token()).addr_space().map(Arc::as_ptr) };
++        let current_space = { current.read(token.token()).addr_space().map(Arc::as_ptr) };
++        matches!((handler_space, current_space), (Ok(a), Ok(b)) if a == b)
++    }
++
++    /// Sends a munmap request without waiting for the response.
++    ///
++    /// For a scheme's own process: it can not answer while it waits. That happens when a caller is
++    /// killed during a request. The memory the request borrowed keeps the caller's address space,
++    /// and the scheme's response drops it, with all of the caller's mappings. If one of them was
++    /// from this scheme, the scheme waited for itself, with interrupts off, for good.
++    fn send_munmap(
++        &self,
++        ctx: CallerCtx,
++        args: [usize; 4],
++        token: &mut CleanLockToken,
++    ) -> Result<()> {
++        let tag = self.next_id(token)?;
++        {
++            let mut states = self.states.lock(token.token());
++            // respond() drops the response to a context that is gone
++            states[tag as usize] = State::Waiting {
++                context: Weak::new(),
++                fds: Vec::new(),
++                canceling: false,
++                callee_responsible: PageSpan::empty(),
++            };
++        }
++        let mut args = args.args();
++        args[5] = uid_gid_hack_merge([ctx.uid, ctx.gid]);
++        self.todo.send(
++            Sqe {
++                opcode: Opcode::Munmap as u8,
++                sqe_flags: SqeFlags::empty(),
++                tag,
++                caller: ctx.pid as u64,
++                args,
++                ..Default::default()
++            },
++            token,
++        );
++        event::trigger(self.root_id, self.scheme_id.get(), EVENT_READ, token);
++        Ok(())
++    }
++
+     fn call_inner(
+         &self,
+         fds: Vec<Arc<LockedFileDescription>>,
+@@ -1867,6 +1921,9 @@ impl KernelScheme for UserScheme {
+         let inner = self.inner.clone();
+ 
+         let ctx = { context::current().read(token.token()).caller_ctx() };
++        if inner.is_served_by_current(token) {
++            return inner.send_munmap(ctx, [number, size, flags.bits(), offset], token);
++        }
+         let res = inner.call(
+             ctx,
+             Vec::new(),

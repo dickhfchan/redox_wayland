@@ -38,6 +38,10 @@ patches = [
     # one 40 KB write kept its CPU for 2 s, and everything that woke on that CPU was
     # as late (late timers, xhcid's "slept through its wakeup")
     "redox-debug-write-pause.patch",
+    # A scheme does not wait for itself. The one that answered the last request of a
+    # killed program could be left to free that program's memory, asked itself to
+    # unmap its files' part and spun with interrupts off: the whole system froze
+    "redox-scheme-self-munmap.patch",
 ]
 
 [build]
