@@ -3,6 +3,14 @@ description = "Official shell of the Redox project"
 
 [source]
 git = "https://gitlab.redox-os.org/redox-os/ion.git"
+# Pinned to the revision the patch was made against
+rev = "e9b3ca48b7ab6444498d5c3aa902d471ce29f759"
+patches = [
+    # Closing the terminal ends the shell as Ctrl + D does. It panicked while
+    # reporting the read error to the closed terminal, and the session's
+    # history was lost
+    "redox-terminal-hangup.patch",
+]
 
 [build]
 template = "cargo"

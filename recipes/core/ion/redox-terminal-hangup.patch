@@ -1,0 +1,85 @@
+diff --git a/src/binary/readln.rs b/src/binary/readln.rs
+index 4e24ce04..2b5d2b13 100644
+--- a/src/binary/readln.rs
++++ b/src/binary/readln.rs
+@@ -1,12 +1,24 @@
+ use super::{completer::IonCompleter, InteractiveShell};
+ use ion_shell::Shell;
+-use nix::fcntl::{fcntl, FcntlArg, OFlag};
+-use std::io::ErrorKind;
++use nix::{
++    errno::Errno,
++    fcntl::{fcntl, FcntlArg, OFlag},
++    unistd::write,
++};
++use std::io::{self, ErrorKind, Write};
+ 
+ impl<'a> InteractiveShell<'a> {
+     /// Make sure to reset the fd to blocking mode
+     fn change_blocking(fd: std::os::unix::io::RawFd) {
+-        fcntl(fd, FcntlArg::F_SETFL(OFlag::O_RDWR)).unwrap();
++        // Fails when the terminal is gone, which reading from it then shows
++        let _ = fcntl(fd, FcntlArg::F_SETFL(OFlag::O_RDWR));
++    }
++
++    /// Whether the terminal was closed. Reading from it then may look like the
++    /// end of the input (Redox) instead of an error (Linux). Writing nothing
++    /// to it shows it: Redox answers `tcgetattr` for a closed terminal too.
++    fn terminal_closed() -> bool {
++        matches!(write(0, &[]), Err(Errno::EIO) | Err(Errno::EPIPE))
+     }
+ 
+     /// Ion's interface to Liner's `read_line` method, which handles everything related to
+@@ -23,6 +35,13 @@ impl<'a> InteractiveShell<'a> {
+         );
+ 
+         match line {
++            // A line that was not finished when the terminal was closed must
++            // not run
++            Ok(_) if Self::terminal_closed() => {
++                let mut shell = self.shell.borrow_mut();
++                prep_for_exit(&mut shell);
++                std::process::exit(shell.previous_status().as_os_code())
++            }
+             Ok(line) => {
+                 if line.bytes().next() != Some(b'#')
+                     && line.bytes().any(|c| !c.is_ascii_whitespace())
+@@ -43,7 +62,14 @@ impl<'a> InteractiveShell<'a> {
+                 None
+             }
+             Err(err) => {
+-                eprintln!("ion: liner: {}", err);
++                // The terminal was closed: end the session as for Ctrl + D,
++                // instead of asking a terminal that is gone for ever
++                let told = writeln!(io::stderr(), "ion: liner: {}", err);
++                if told.is_err() || err.raw_os_error() == Some(Errno::EIO as i32) {
++                    let mut shell = self.shell.borrow_mut();
++                    prep_for_exit(&mut shell);
++                    std::process::exit(shell.previous_status().as_os_code())
++                }
+                 None
+             }
+         }
+diff --git a/src/main.rs b/src/main.rs
+index c7d6efa4..e27f2354 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,18 @@
++/// The standard macros panic when the write fails, as it does once the
++/// terminal was closed. The shell then still has its history to save.
++macro_rules! println {
++    ($($arg:tt)*) => {{
++        use std::io::Write;
++        let _ = writeln!(std::io::stdout(), $($arg)*);
++    }};
++}
++macro_rules! eprintln {
++    ($($arg:tt)*) => {{
++        use std::io::Write;
++        let _ = writeln!(std::io::stderr(), $($arg)*);
++    }};
++}
++
+ use self::binary::{builtins, InteractiveShell};
+ use atty::Stream;
+ use ion_shell::{BackgroundEvent, BuiltinMap, IonError, PipelineError, Shell, Value};
