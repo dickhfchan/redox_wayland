@@ -1,0 +1,305 @@
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index be78599..fe14535 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -5,6 +5,7 @@
+ // TODO(refactor): split this module into a scheduler and a switch module
+ 
+ use crate::{
++    arch::interrupt,
+     context::{
+         self, arch, memory::AddrSpaceSwitchReadGuard, ArcContextLockWriteGuard, Context,
+         ContextLock, ContextQueueKey, ContextQueueValue, RunContextData, WeakContextRef,
+@@ -120,12 +121,29 @@ pub fn tick(token: &mut CleanLockToken) {
+     ticks_cell.set(new_ticks);
+ 
+     // Trigger a context switch after every 3 ticks (approx. 6.75 ms).
+-    if new_ticks >= TICK_INTERVAL as usize {
++    if new_ticks >= TICK_INTERVAL as usize
++        && PercpuBlock::current().switch_internals.tick_switches.get()
++    {
+         switch(token);
+         crate::context::signal::signal_handler(token);
+     }
+ }
+ 
++/// Takes the interrupts that became pending during a system call.
++///
++/// The caller must hold no locks and no borrows of per-CPU state, as for switch().
++pub fn take_interrupts(token: &mut CleanLockToken) {
++    let percpu = PercpuBlock::current();
++    // tick()'s signal handler could exit this context in the middle of its system call
++    percpu.switch_internals.tick_switches.set(false);
++    unsafe {
++        interrupt::enable_and_nop();
++        interrupt::disable();
++    }
++    percpu.switch_internals.tick_switches.set(true);
++    context::watchdog::held_start(percpu.cpu_id, crate::time::monotonic(token));
++}
++
+ /// Finishes the context switch by clearing any temporary data and resetting the lock.
+ ///
+ /// This function is called after a context switch is completed to perform cleanup, including
+@@ -1395,6 +1413,8 @@ pub struct ContextSwitchPercpu {
+     switch_result: Cell<Option<SwitchResultInner>>,
+     schedule_time: Cell<u128>,
+     pit_ticks: Cell<usize>,
++    /// Off while take_interrupts() lets interrupts in
++    tick_switches: Cell<bool>,
+ 
+     current_ctxt: RefCell<Option<Arc<ContextLock>>>,
+     sched_ctxt: RefCell<Option<Arc<ContextLock>>>,
+@@ -1432,6 +1452,7 @@ impl ContextSwitchPercpu {
+             switch_result: Cell::new(None),
+             schedule_time: Cell::new(0),
+             pit_ticks: Cell::new(0),
++            tick_switches: Cell::new(true),
+             current_ctxt: RefCell::new(None),
+             sched_ctxt: RefCell::new(None),
+             idle_ctxt: RefCell::new(None),
+diff --git a/src/devices/uart_16550.rs b/src/devices/uart_16550.rs
+index cc0a26c..716bb92 100644
+--- a/src/devices/uart_16550.rs
++++ b/src/devices/uart_16550.rs
+@@ -27,6 +27,13 @@ bitflags! {
+     }
+ }
+ 
++/// Bytes the transmit FIFO takes once the port reports it empty
++const TX_FIFO_LEN: usize = 16;
++
++/// Top bits of the interrupt identification register (the FIFO control register when read) when
++/// the FIFOs are present and enabled
++const FIFO_ENABLED: u8 = 0xC0;
++
+ #[allow(dead_code)]
+ pub struct SerialPort<T: Io> {
+     /// Data register, read to receive, write to send
+@@ -43,6 +50,8 @@ pub struct SerialPort<T: Io> {
+     line_sts: ReadOnly<T>,
+     /// Modem status
+     modem_sts: ReadOnly<T>,
++    /// Bytes to send per wait for an empty transmitter: 1 until init() finds a FIFO
++    tx_burst: usize,
+ }
+ 
+ #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+@@ -56,6 +65,7 @@ impl SerialPort<Pio<u8>> {
+             modem_ctrl: Pio::new(base + 4),
+             line_sts: ReadOnly::new(Pio::new(base + 5)),
+             modem_sts: ReadOnly::new(Pio::new(base + 6)),
++            tx_burst: 1,
+         }
+     }
+ }
+@@ -76,6 +86,7 @@ where
+                 modem_ctrl: MmioPtr::new(ptr.add(4)),
+                 line_sts: ReadOnly::new(MmioPtr::new(ptr.add(5))),
+                 modem_sts: ReadOnly::new(MmioPtr::new(ptr.add(6))),
++                tx_burst: 1,
+             }
+         }
+     }
+@@ -105,6 +116,13 @@ where
+             // Enable and clear FIFOs with 14-byte threshold
+             self.fifo_ctrl.write(0xC7.into());
+ 
++            let iir = (self.fifo_ctrl.read() & 0xFF.into())
++                .try_into()
++                .unwrap_or(0);
++            if iir & FIFO_ENABLED == FIFO_ENABLED {
++                self.tx_burst = TX_FIFO_LEN;
++            }
++
+             // IRQs enabled, RTS/DSR set
+             self.modem_ctrl.write(0x0B.into());
+ 
+@@ -152,27 +170,35 @@ where
+         }
+     }
+ 
+-    pub fn send(&mut self, data: u8) {
+-        while !self.line_sts().contains(LineStsFlags::OUTPUT_EMPTY) {}
+-        self.data.write(data.into())
++    /// Sends bytes as they are, filling the transmit FIFO each time it is empty. In a virtual
++    /// machine every register access leaves the guest, so this saves a status read per byte.
++    fn send(&mut self, bytes: &[u8]) {
++        for burst in bytes.chunks(self.tx_burst) {
++            while !self.line_sts().contains(LineStsFlags::OUTPUT_EMPTY) {}
++            for &b in burst {
++                self.data.write(b.into());
++            }
++        }
+     }
+ 
+     pub fn write(&mut self, buf: &[u8]) {
+-        for &b in buf {
+-            match b {
+-                8 | 0x7F => {
+-                    self.send(8);
+-                    self.send(b' ');
+-                    self.send(8);
+-                }
+-                b'\n' => {
+-                    self.send(b'\r');
+-                    self.send(b'\n');
+-                }
+-                _ => {
+-                    self.send(b);
+-                }
++        // The longest translation of one byte is 3 bytes
++        let mut out = [0_u8; TX_FIFO_LEN + 2];
++        let mut len = 0;
++        for b in buf {
++            let translated: &[u8] = match b {
++                8 | 0x7F => &[8, b' ', 8],
++                b'\n' => b"\r\n",
++                _ => core::slice::from_ref(b),
++            };
++            out[len..len + translated.len()].copy_from_slice(translated);
++            len += translated.len();
++            if len >= TX_FIFO_LEN {
++                self.send(&out[..TX_FIFO_LEN]);
++                out.copy_within(TX_FIFO_LEN..len, 0);
++                len -= TX_FIFO_LEN;
+             }
+         }
++        self.send(&out[..len]);
+     }
+ }
+diff --git a/src/scheme/debug.rs b/src/scheme/debug.rs
+index 137c0bd..a6f19ef 100644
+--- a/src/scheme/debug.rs
++++ b/src/scheme/debug.rs
+@@ -1,6 +1,10 @@
+ use syscall::data::GlobalSchemes;
+ 
++use core::sync::atomic::{AtomicBool, Ordering};
++
++use self::chunk::{chunk_len, MAX_CHUNK};
+ use crate::{
++    context,
+     devices::graphical_debug,
+     event,
+     log::Writer,
+@@ -12,6 +16,9 @@ use crate::{
+     },
+ };
+ 
++#[path = "debug_chunk.rs"]
++mod chunk;
++
+ /// Input queue
+ static INPUT: WaitQueue<u8> = WaitQueue::new();
+ 
+@@ -22,6 +29,36 @@ struct Handle {
+ 
+ static HANDLES: RwLock<L1, HandleMap<Handle>> = RwLock::new(HandleMap::new());
+ 
++/// A context is writing a chunk
++static WRITING: AtomicBool = AtomicBool::new(false);
++
++/// How long to sleep because of `WRITING` before a chunk is written regardless
++const MAX_WAIT_NS: u128 = 500_000_000;
++
++/// Lets the rest of the system run between two chunks of a long write.
++///
++/// System calls run with interrupts off, and a serial port is slow (about 50 us per byte in a
++/// virtual machine, 87 us on a wire at 115200 baud). A 40 KB write kept its CPU for 2 s: the
++/// contexts waiting on that CPU, and the interrupts it takes, came that much later. This sleeps
++/// until now, so that other contexts run first, and then takes the pending interrupts.
++/// Returns false if the context is being killed and should stop writing.
++fn pause(token: &mut CleanLockToken) -> bool {
++    let now = crate::time::monotonic(token);
++    {
++        let context_lock = context::current();
++        let mut context = context_lock.write(token.token());
++        context.wake = Some(now);
++        context.block("debug write");
++    }
++    context::switch(token);
++    // The CPU may have come straight back here from another paused writer
++    context::switch::take_interrupts(token);
++    let context_lock = context::current();
++    let mut context = context_lock.write(token.token());
++    context.wake = None;
++    !context.being_sigkilled
++}
++
+ /// Add to the input queue
+ pub fn debug_input(data: u8, token: &mut CleanLockToken) {
+     INPUT.send(data, token);
+@@ -204,16 +241,44 @@ impl KernelScheme for DebugScheme {
+             return Err(Error::new(EINVAL));
+         }
+ 
+-        let mut tmp = [0_u8; 512];
++        let mut tmp = [0_u8; MAX_CHUNK];
++        let mut written = 0;
+ 
+-        for chunk in buf.in_variable_chunks(tmp.len()) {
+-            let byte_count = chunk.copy_common_bytes_to_slice(&mut tmp)?;
+-            let tmp_bytes = &tmp[..byte_count];
++        while let Some(rest) = buf.advance(written)
++            && !rest.is_empty()
++        {
++            if written > 0 && !pause(token) {
++                return Ok(written);
++            }
++
++            let byte_count = rest.copy_common_bytes_to_slice(&mut tmp)?;
++            let tmp_bytes = &tmp[..chunk_len(&tmp[..byte_count])];
++
++            // Wait for another CPU's chunk asleep, not at the console's spin lock with interrupts
++            // off. The flag is only held here, where the context can not be switched away from.
++            // It is not fair, so in the end this queues at the lock after all: a line must not
++            // wait for the end of another context's long write.
++            let deadline = crate::time::monotonic(token) + MAX_WAIT_NS;
++            let claimed = loop {
++                if !WRITING.swap(true, Ordering::Acquire) {
++                    break true;
++                }
++                if crate::time::monotonic(token) >= deadline {
++                    break false;
++                }
++                if !pause(token) {
++                    return Ok(written);
++                }
++            };
+ 
+             // The reason why a new writer is created for each iteration, is because the page fault
+             // handler in usercopy might use the same lock when printing for debug purposes, and
+             // although it most likely won't, it would be dangerous to rely on that assumption.
+             Writer::new().write(tmp_bytes, handle.num != SpecialFds::NoPreserve as usize);
++            if claimed {
++                WRITING.store(false, Ordering::Release);
++            }
++            written += tmp_bytes.len();
+         }
+ 
+         Ok(buf.len())
+diff --git a/src/scheme/debug_chunk.rs b/src/scheme/debug_chunk.rs
+new file mode 100644
+index 0000000..94d7ed1
+--- /dev/null
++++ b/src/scheme/debug_chunk.rs
+@@ -0,0 +1,18 @@
++//! How a write to the debug scheme is split. Each chunk is written in one go, without other
++//! output in between.
++
++/// The most bytes in one chunk
++pub const MAX_CHUNK: usize = 512;
++
++/// A chunk ends at the first line end from here on: short enough not to hold the CPU for long,
++/// and lines up to `MAX_CHUNK` stay whole
++const MIN_CHUNK: usize = 128;
++
++/// How many of these bytes (at most `MAX_CHUNK`, the start of what is left) to write next
++pub fn chunk_len(bytes: &[u8]) -> usize {
++    bytes
++        .iter()
++        .skip(MIN_CHUNK - 1)
++        .position(|&b| b == b'\n')
++        .map_or(bytes.len(), |i| MIN_CHUNK + i)
++}

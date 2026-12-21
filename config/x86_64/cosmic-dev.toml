@@ -101,11 +101,17 @@ cosmic-launcher > /tmp/cosmic-launcher.log 2>&1 &
 cosmic-workspaces > /tmp/cosmic-workspaces.log 2>&1 &
 # Restarted if it exits, as upstream cosmic-session does (without the panel
 # there is no dock or App Library button)
-# Its log (with the applets', e.g. the dock's app launches) also goes to the
-# serial console, as "[cosmic-panel] ...".
+# Its log (with the applets') goes to a file. All but the INFO lines also go to
+# the serial console, as "[cosmic-panel] ...": the applets print thousands of
+# those, and the console is slow. The dock's app launches are not INFO lines.
 (while true; do
-    cosmic-panel 2>&1 | while IFS= read -r l; do printf '[cosmic-panel] %s\\n' "$l"; done \\
-        | tee -a /tmp/cosmic-panel.log > /scheme/debug
+    cosmic-panel 2>&1 | while IFS= read -r l; do
+        printf '%s\\n' "$l" >&3
+        case "$l" in
+            *INFO*) ;;
+            *) printf '[cosmic-panel] %s\\n' "$l" ;;
+        esac
+    done 3>> /tmp/cosmic-panel.log > /scheme/debug
     sleep 2
 done) &
 # Driver tests that need the running session (Wayland EGL client, D-Bus)

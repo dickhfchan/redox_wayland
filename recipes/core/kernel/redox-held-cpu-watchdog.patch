@@ -1,0 +1,140 @@
+diff --git a/src/context/switch.rs b/src/context/switch.rs
+index 0179c2e..be78599 100644
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -1258,6 +1258,13 @@ unsafe fn switch_to(
+         &prev_context_guard,
+     );
+ 
++    // DIAGNOSTIC: a context switched to may go on inside a system call, with interrupts still off
++    context::watchdog::held_switch(
++        percpu.cpu_id,
++        switch_time,
++        percpu.inside_syscall.get().then_some(prev_context_guard.debug_id),
++    );
++
+     // Update context states and prepare for the switch.
+     let prev_context = &mut *prev_context_guard;
+     let next_context = &mut *next_context_guard;
+diff --git a/src/context/watchdog.rs b/src/context/watchdog.rs
+index e28cd8d..7cfb41e 100644
+--- a/src/context/watchdog.rs
++++ b/src/context/watchdog.rs
+@@ -3,10 +3,10 @@
+ //! is runnable, not running, and its `switch_time` is unchanged since the previous scan.
+ 
+ use alloc::vec::Vec;
+-use core::sync::atomic::Ordering;
++use core::sync::atomic::{AtomicU64, Ordering};
+ 
+ use crate::{
+-    cpu_set::LogicalCpuId,
++    cpu_set::{LogicalCpuId, MAX_CPU_COUNT},
+     percpu::get_percpu_block,
+     sync::CleanLockToken,
+ };
+@@ -35,6 +35,17 @@ pub fn scan(now: u128, token: &mut CleanLockToken) {
+     }
+     state.last_scan = now;
+ 
++    for (cpu, report) in HELD_REPORT.iter().enumerate() {
++        let report = report.swap(0, Ordering::Relaxed);
++        if report != 0 {
++            println!(
++                "WATCHDOG held cpu={cpu} ms={} by id={} at a switch",
++                report >> 32,
++                report as u32,
++            );
++        }
++    }
++
+     let Some(mut list) = contexts_try(token) else {
+         return;
+     };
+@@ -118,6 +129,44 @@ pub fn scan(now: u128, token: &mut CleanLockToken) {
+     state.seen = seen;
+ }
+ 
++/// A CPU that runs kernel code this long delays every context that wakes on it: system calls run
++/// with interrupts off, so neither the tick nor a wakeup from another CPU gets in.
++const HELD_NS: u128 = 30_000_000;
++
++/// Per CPU: since when interrupts have been off, as far as is known: the start of a system call,
++/// a switch that was not made inside one, or `held_start` where they were let in
++static HELD_SINCE: [AtomicU64; MAX_CPU_COUNT as usize] =
++    [const { AtomicU64::new(0) }; MAX_CPU_COUNT as usize];
++
++/// Per CPU: a report from a context switch for scan() to print (milliseconds << 32 | context id).
++/// The switch holds context locks, and a serial interrupt on another CPU can hold the console's
++/// lock while it waits for one of them.
++static HELD_REPORT: [AtomicU64; MAX_CPU_COUNT as usize] =
++    [const { AtomicU64::new(0) }; MAX_CPU_COUNT as usize];
++
++/// Interrupts were on until now
++pub fn held_start(cpu: LogicalCpuId, now: u128) {
++    HELD_SINCE[cpu.get() as usize].store(now as u64, Ordering::Relaxed);
++}
++
++/// At the end of a system call: how long interrupts were off, in milliseconds, if too long
++pub fn held_end(cpu: LogicalCpuId, now: u128) -> Option<u64> {
++    let since = HELD_SINCE[cpu.get() as usize].load(Ordering::Relaxed);
++    let held = now.saturating_sub(since as u128);
++    (held > HELD_NS).then_some((held / 1_000_000) as u64)
++}
++
++/// At a context switch; `in_syscall` is the context it leaves inside a system call, if it does
++pub fn held_switch(cpu: LogicalCpuId, now: u128, in_syscall: Option<u32>) {
++    let Some(id) = in_syscall else {
++        return held_start(cpu, now);
++    };
++    if let Some(ms) = held_end(cpu, now) {
++        HELD_REPORT[cpu.get() as usize].fetch_max(ms << 32 | u64::from(id), Ordering::Relaxed);
++        held_start(cpu, now);
++    }
++}
++
+ fn contexts_try(
+     token: &mut CleanLockToken,
+ ) -> Option<crate::sync::RwLockReadGuard<'_, crate::sync::L2, alloc::collections::BTreeSet<super::ContextRef>>> {
+diff --git a/src/syscall/mod.rs b/src/syscall/mod.rs
+index d422b0c..4a8f490 100644
+--- a/src/syscall/mod.rs
++++ b/src/syscall/mod.rs
+@@ -22,7 +22,7 @@ use self::{
+ };
+ 
+ use crate::{
+-    context::{file::FileDescription, memory::AddrSpace},
++    context::{self, file::FileDescription, memory::AddrSpace},
+     percpu::PercpuBlock,
+     scheme::{
+         memory::{MemoryScheme, MemoryType},
+@@ -276,6 +276,8 @@ pub fn syscall(
+     }
+ 
+     PercpuBlock::current().inside_syscall.set(true);
++    let started = crate::time::monotonic(token);
++    context::watchdog::held_start(crate::cpu_id(), started);
+ 
+     debug_start([a, b, c, d, e, f, g], token);
+ 
+@@ -283,6 +285,19 @@ pub fn syscall(
+ 
+     debug_end([a, b, c, d, e, f, g], result, token);
+ 
++    let ended = crate::time::monotonic(token);
++    if let Some(ms) = context::watchdog::held_end(crate::cpu_id(), ended) {
++        let (name, id) = {
++            let context = context::current();
++            let context = context.read(token.token());
++            (context.name.clone(), context.debug_id)
++        };
++        println!(
++            "WATCHDOG held cpu={} ms={ms} by {name} id={id} syscall={a:#x}({b:#x}, {c:#x}, {d:#x}, {e:#x})",
++            crate::cpu_id().get(),
++        );
++    }
++
+     let percpu = PercpuBlock::current();
+     percpu.inside_syscall.set(false);
+ 

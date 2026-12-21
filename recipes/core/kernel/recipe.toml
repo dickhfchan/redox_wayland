@@ -30,6 +30,14 @@ patches = [
     # handler that slept while serving a direct-switched call had none and woke
     # late (amdgpud's nanosleep: up to 51 s)
     "redox-sleep-timer-any-switch.patch",
+    # DIAGNOSTIC (not for upstream): serial reports of CPUs that ran with interrupts
+    # off for more than 30 ms in system calls
+    "redox-held-cpu-watchdog.patch",
+    # A long write to /scheme/debug (the serial console) pauses after every line or
+    # so and lets interrupts in. It ran with interrupts off at about 50 us per byte:
+    # one 40 KB write kept its CPU for 2 s, and everything that woke on that CPU was
+    # as late (late timers, xhcid's "slept through its wakeup")
+    "redox-debug-write-pause.patch",
 ]
 
 [build]
