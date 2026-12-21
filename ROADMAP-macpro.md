@@ -65,6 +65,7 @@ MEI, IOAT, SMBus, LPC, gmux, uncore, VT-d.
 | osd, screenshot, xdg-desktop-portal-cosmic | planned | |
 | cosmic-session, greeter, idle, settings-daemon | planned | needs the session services in §3 |
 | XWayland | planned | for X11 apps |
+| Firefox (Wayland only) | planned | The browser for this desktop; Chrome has no Redox version. `recipes/wip/web/firefox` (Firefox 150 port) is marked "compiled, need testing", but builds for X11 only. GTK 3 already has its Wayland backend in dynamic builds. Steps: Firefox with `cairo-gtk3-wayland-only` and without the X11 dependencies; then test HTTPS pages, input and video; then the JavaScript JIT (off in the recipe). No X11 or XWayland build. Audio needs §3 |
 
 ## 3. System services the host relies on
 
