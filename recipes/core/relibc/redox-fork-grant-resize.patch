@@ -1,0 +1,89 @@
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -1131,6 +1131,11 @@
+ /// already gave the child (EEXIST), or may be skipped. Such a grant changed
+ /// concurrently with the fork, so it is skipped (as if the change came first), and
+ /// the listing is read again until it is stable, to catch grants a shift skipped.
++///
++/// The address may also hold another, smaller file by then: mapping the listed size of
++/// it gives whatever error its scheme has for that (ERANGE from shm). So any error is
++/// first taken for such a change, and fails the fork only if it is still there in the
++/// last pass, with a listing that did not change meanwhile.
+ /// Failing the whole fork here made spawns from GPU apps fail with EINVAL at random.
+ fn remap_shared_grants(
+     cur_thr_fd: &FdGuardUpper,
+@@ -1145,27 +1150,46 @@
+         } else {
+             Some(cur_thr_fd.dup_into_upper(b"addrspace")?)
+         };
+-        let (seen, disturbed) =
+-            grant_pass(fd.as_ref().unwrap_or(first_fd), Some((new_addr_space_fd, pass)))?;
++        let GrantPass {
++            hash: seen,
++            disturbed,
++            failed,
++        } = grant_pass(fd.as_ref().unwrap_or(first_fd), Some((new_addr_space_fd, pass)))?;
+         // Cheap check (reads only) that nothing changed while we were mapping.
+         let check_fd = cur_thr_fd.dup_into_upper(b"addrspace")?;
+-        let (now, _) = grant_pass(&check_fd, None)?;
++        let now = grant_pass(&check_fd, None)?.hash;
+         if !disturbed && seen == now {
+             return Ok(());
+         }
++        if let Some(err) = failed
++            && pass == MAX_PASSES - 1
++            && seen == now
++        {
++            return Err(err);
++        }
+     }
+     Ok(())
+ }
+ 
++/// What one read of the grant listing found.
++struct GrantPass {
++    /// Hash of the listing as read
++    hash: u64,
++    /// A grant had to be skipped (or, after the first pass, was newly mapped)
++    disturbed: bool,
++    /// The last error that a concurrent change may or may not explain
++    failed: Option<Error>,
++}
++
+ /// One read of the grant listing. With `map`, re-maps each shared scheme grant into
+-/// the child. Returns a hash of the listing as read, and whether any grant had to be
+-/// skipped (or, after the first pass, was newly mapped).
++/// the child.
+ fn grant_pass(
+     addr_space_fd: &FdGuardUpper,
+     map: Option<(&FdGuardUpper, usize)>,
+-) -> Result<(u64, bool)> {
++) -> Result<GrantPass> {
+     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+     let mut disturbed = false;
++    let mut failed = None;
+     let mut grant_desc_buf = [GrantDesc::default(); 16];
+     loop {
+         let bytes_read = {
+@@ -1233,11 +1257,19 @@
+                 Ok(_) => disturbed |= pass > 0,
+                 // Already mapped by an earlier pass (or the range changed meanwhile).
+                 Err(err) if err.errno == EEXIST => disturbed |= pass == 0,
+-                Err(err) => return Err(err),
++                // Another file is at this address now, or it really cannot be mapped.
++                Err(err) => {
++                    disturbed = true;
++                    failed = Some(err);
++                }
+             }
+         }
+     }
+-    Ok((hash, disturbed))
++    Ok(GrantPass {
++        hash,
++        disturbed,
++        failed,
++    })
+ }
+ 
+ pub fn fork_inner(initial_rsp: *mut usize, args: &ForkArgs) -> Result<usize> {

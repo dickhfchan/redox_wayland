@@ -62,6 +62,14 @@ patches = [
     # readdir: read directories 16 KiB at a time instead of 512 bytes (about 10
     # names), as each read is a round trip to the file system
     "redox-readdir-buffer.patch",
+    # fork: a shared mapping replaced by a smaller one at the same address while fork
+    # lists them made fork fail with ERANGE; read the listing again instead
+    "redox-fork-grant-resize.patch",
+    # fork: reserve the last fd before the file table is copied for the child. If that
+    # one made the table grow, the child had relibc's new table and the kernel's old
+    # one, and its own fork failed with EEXIST: the dock starts apps with a double
+    # fork, so now and then a clicked app did not start
+    "redox-fork-filetable-grow.patch",
 ]
 
 [build]

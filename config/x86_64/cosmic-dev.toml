@@ -332,6 +332,10 @@ pre)
     run spawn-test2 60 spawn-test2
     # A thread waiting on a futex is still woken after the process forks
     run futex-fork 60 futex-fork-test
+    # A forked child can fork again (as the dock starts apps)
+    run double-fork 60 double-fork-test
+    # fork works while other threads replace shared mappings with smaller ones
+    run fork-remap 60 fork-remap-test 1000
     # A process finishes exiting while its other threads are going to sleep
     run exit-race 120 exit-race-test
     run coreutils-smoke 180 coreutils-smoke

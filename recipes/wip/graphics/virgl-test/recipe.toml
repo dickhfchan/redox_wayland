@@ -19,6 +19,8 @@ ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/poll-test" "${COOKBOOK_SOURCE}/pol
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-test" "${COOKBOOK_SOURCE}/spawn-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-test2" "${COOKBOOK_SOURCE}/spawn-test2.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/fork-race-test" "${COOKBOOK_SOURCE}/fork-race-test.c" -lpthread
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/fork-remap-test" "${COOKBOOK_SOURCE}/fork-remap-test.c" -lpthread
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/double-fork-test" "${COOKBOOK_SOURCE}/double-fork-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/park-test" "${COOKBOOK_SOURCE}/park-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/futex-fork-test" "${COOKBOOK_SOURCE}/futex-fork-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/exit-race-test" "${COOKBOOK_SOURCE}/exit-race-test.c" -lpthread

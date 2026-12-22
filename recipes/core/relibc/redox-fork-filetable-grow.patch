@@ -1,0 +1,41 @@
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -1062,26 +1062,28 @@
+         Ok(out)
+     }
+ 
++    // The slot for the new address space. This may grow the table, so do it before taking
++    // the allocator, and before the kernel's table is copied: grown in between, the child
++    // got a kernel table of the old size and memory that says it has the new one. Its next
++    // fd in the new part then failed with EEXIST (a double fork's second fork, so an app
++    // clicked in the dock did not start).
++    let out = inner.insert_upper(0, sync_fd.as_ref())? | syscall::UPPER_FDTBL_TAG;
++
+     // The kernel copy of the file table: from here until the address space snapshot
+     // no other thread can change either table.
+-    let new_filetable = dup_locked(
++    let new_filetable = match dup_locked(
+         &mut *inner,
+         sync_fd.as_ref(),
+         cur_filetable_fd.as_raw_fd(),
+         b"copy",
+-    )?;
+-    set_new_filetable(new_filetable);
+-
+-    // May grow the table, so do it before taking the allocator.
+-    let out = match inner.insert_upper(0, sync_fd.as_ref()) {
+-        Ok(idx) => idx | syscall::UPPER_FDTBL_TAG,
++    ) {
++        Ok(fd) => fd,
+         Err(err) => {
+-            drop(sync_fd);
+-            drop(inner);
+-            drop(FdGuard::new(new_filetable).to_upper());
++            let _ = inner.remove(out);
+             return Err(err);
+         }
+     };
++    set_new_filetable(new_filetable);
+ 
+     let name = b"exclusive";
+     fork_alloc_hook(true);
