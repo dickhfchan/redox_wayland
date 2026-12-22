@@ -398,7 +398,13 @@ give_back() {
     else
         say "not back:${bad:- no DRM nodes}. SI GPUs often do not reset: reboot to recover"
     fi
-    for v in ${VTCONS}; do echo 1 > "$v/bind" 2>/dev/null || true; done
+    # Without a framebuffer (amdgpu makes none when it finds no monitor) binding the
+    # console crashes the kernel: NULL pointer in fbcon_cursor, 2026-12-22
+    if [ -n "$(cat /proc/fb 2>/dev/null)" ]; then
+        for v in ${VTCONS}; do echo 1 > "$v/bind" 2>/dev/null || true; done
+    elif [ -n "${VTCONS}" ]; then
+        say "no framebuffer (no monitor found?): the text console stays off"
+    fi
     chown -R "${SUDO_UID:-0}:${SUDO_GID:-0}" "${OUT}"
     say "serial log: ${SERIAL}"
     grep -aE 'amdgpu|panicked' "${SERIAL}" | tail -n 100 || true
