@@ -1,0 +1,58 @@
+diff -ruN a/src/config.rs b/src/config.rs
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -3,6 +3,11 @@
+ 
+ /// Query system to see if dark theming should be preferred.
+ pub(crate) fn prefer_dark() -> bool {
++    // Redox has no desktop portal: don't start a process to find out
++    if cfg!(target_os = "redox") {
++        return false;
++    }
++
+     // outputs something like: `variant       variant          uint32 1`
+     let stdout = Command::new("dbus-send")
+         .arg("--reply-timeout=100")
+@@ -27,6 +32,11 @@
+ /// Should be updated to use standard xdg-desktop-portal specs once available
+ /// https://github.com/flatpak/xdg-desktop-portal/pull/996
+ pub(crate) fn get_button_layout_config() -> Option<(String, String)> {
++    // Redox has no desktop portal: don't start a process to find out
++    if cfg!(target_os = "redox") {
++        return None;
++    }
++
+     let config_string = Command::new("dbus-send")
+         .arg("--reply-timeout=100")
+         .arg("--print-reply=literal")
+diff -ruN a/src/title/ab_glyph_renderer.rs b/src/title/ab_glyph_renderer.rs
+--- a/src/title/ab_glyph_renderer.rs
++++ b/src/title/ab_glyph_renderer.rs
+@@ -196,6 +196,12 @@
+ 
+ /// Font-config without dynamically linked dependencies
+ fn font_file_matching(pref: &FontPreference) -> Option<File> {
++    // Redox: starting a process is slow, and this ran in every app, most of which
++    // draw their own title bar. The built-in font does for the others.
++    if cfg!(target_os = "redox") {
++        return None;
++    }
++
+     let mut pattern = pref.name.clone();
+     if let Some(style) = &pref.style {
+         pattern.push(':');
+diff -ruN a/src/title/config.rs b/src/title/config.rs
+--- a/src/title/config.rs
++++ b/src/title/config.rs
+@@ -4,6 +4,11 @@
+ 
+ /// Query system for which font to use for window titles.
+ pub(crate) fn titlebar_font() -> Option<FontPreference> {
++    // Redox has no GNOME settings: don't start a process to find out
++    if cfg!(target_os = "redox") {
++        return None;
++    }
++
+     // outputs something like: `'Cantarell Bold 12'`
+     let stdout = Command::new("gsettings")
+         .args(["get", "org.gnome.desktop.wm.preferences", "titlebar-font"])

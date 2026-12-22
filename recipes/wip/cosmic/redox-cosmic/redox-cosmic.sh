@@ -17,6 +17,8 @@
 #   libcosmic-redox-gpu.patch: wgpu limits an ES 3.0 GPU (virgl) meets, a log
 #   line when the renderer falls back to tiny-skia, and popups wait for their
 #   first configure before drawing.
+#   libcosmic-redox-startup.patch: the system's default settings are read once per
+#   app, not for every load of the theme, and no wait for a GPU id Redox can't use.
 # - winit (pop-os fork, 0.31): winit-redox-wayland.patch. Winit picks
 #   Wayland on Redox when its `wayland` feature is on, Orbital otherwise.
 # - softbuffer (pop-os fork, tiny-skia's presenter):
@@ -63,6 +65,9 @@
 #   and files): compio-driver-redox.patch. rustix has no openat/unlinkat/
 #   mkdirat/symlinkat/linkat/statat/preadv/pwritev on Redox; relibc has them,
 #   so a small module calls them through libc (fsync stands in for fdatasync).
+# - sctk-adwaita 0.11 (crates.io; winit's window frames): sctk-adwaita-redox-no-helpers.patch.
+#   Every app started dbus-send twice, gsettings and fc-match to ask for settings
+#   Redox does not have (one waited out a 100 ms timeout).
 # - drm 0.14.1 -> 0.14.2 (crates.io, a version bump, not a patch): 0.14.1 uses
 #   rustix 0.38, which has no major()/minor() on Redox.
 #
@@ -116,7 +121,8 @@ lock = os.path.join(os.path.dirname(manifest), "Cargo.lock")
 # repo name -> patches applied to its copy
 REPOS = {
     "pop-os/libcosmic": ["libcosmic-redox-wayland.patch", "libcosmic-redox-gpu.patch",
-                         "libcosmic-redox-config-watch.patch", "libcosmic-redox-config-listing.patch"],
+                         "libcosmic-redox-config-watch.patch", "libcosmic-redox-config-listing.patch",
+                         "libcosmic-redox-startup.patch"],
     "pop-os/winit": ["winit-redox-wayland.patch"],
     "iced-rs/cryoglyph": ["cryoglyph-int-attribs.patch"],
     "pop-os/softbuffer": ["softbuffer-redox-wayland.patch"],
@@ -132,6 +138,7 @@ CRATES = {
     "wgpu-core": [(r"28\.", ["wgpu-core-redox-gles.patch"])],
     "wgpu-core-deps-windows-linux-android": [(r"28\.", ["wgpu-core-deps-windows-linux-android-redox-gles.patch"])],
     "fork": [(r"0\.11\.", ["fork-redox.patch"]), (r"0\.12\.", ["fork-0.12-redox.patch"])],
+    "sctk-adwaita": [(r"0\.11\.", ["sctk-adwaita-redox-no-helpers.patch"])],
     "compio-driver": [(r"0\.12\.", ["compio-driver-redox.patch"])],
 }
 

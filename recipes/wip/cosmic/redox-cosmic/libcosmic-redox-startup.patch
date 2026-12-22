@@ -1,0 +1,89 @@
+diff -ruN a/cosmic-config/src/lib.rs b/cosmic-config/src/lib.rs
+--- a/cosmic-config/src/lib.rs
++++ b/cosmic-config/src/lib.rs
+@@ -9,7 +9,7 @@
+ use std::ffi::OsString;
+ use std::io::{self, Write};
+ use std::path::{Path, PathBuf};
+-use std::sync::Mutex;
++use std::sync::{Arc, LazyLock, Mutex};
+ use std::{env, fmt, fs};
+ 
+ /// The names in each directory of keys, `None` if it could not be listed
+@@ -64,6 +64,26 @@
+     listed != Some(false) && path.is_file()
+ }
+ 
++/// Contents of the system's default for a key, `None` if it has none.
++///
++/// Read once: the defaults are part of the installed system, and an app loads the
++/// theme (some 80 keys, most of them only there) several times while it starts.
++fn read_default(path: &Path) -> io::Result<Option<Arc<str>>> {
++    static DEFAULTS: LazyLock<Mutex<HashMap<PathBuf, Option<Arc<str>>>>> =
++        LazyLock::new(Mutex::default);
++
++    if let Some(data) = DEFAULTS.lock().unwrap().get(path) {
++        return Ok(data.clone());
++    }
++    let data = match fs::read_to_string(path) {
++        Ok(data) => Some(Arc::from(data)),
++        Err(why) if why.kind() == io::ErrorKind::NotFound => None,
++        Err(why) => return Err(why),
++    };
++    DEFAULTS.lock().unwrap().insert(path.to_path_buf(), data.clone());
++    Ok(data)
++}
++
+ /// Get the config directory, with Flatpak sandbox support.
+ /// In Flatpak, HOST_XDG_CONFIG_HOME points to the real user config directory,
+ /// allowing sandboxed apps to read host config files.
+@@ -523,9 +543,9 @@
+     fn get_system_default<T: DeserializeOwned>(&self, key: &str) -> Result<T, Error> {
+         // Load system default
+         let default_path = self.default_path(key)?;
+-        match fs::read_to_string(default_path) {
+-            Ok(data) => Ok(ron::from_str(&data)?),
+-            Err(why) if why.kind() == io::ErrorKind::NotFound => Err(Error::NotFound),
++        match read_default(&default_path) {
++            Ok(Some(data)) => Ok(ron::from_str(&data)?),
++            Ok(None) => Err(Error::NotFound),
+             Err(why) => Err(Error::GetKey(key.to_string(), why)),
+         }
+     }
+@@ -645,6 +665,22 @@
+     }
+ 
+     #[test]
++    fn a_default_is_read_once() {
++        let dir = env::temp_dir().join(format!("cosmic-config-{}-default", std::process::id()));
++        fs::create_dir_all(&dir).unwrap();
++        let (key, missing) = (dir.join("key"), dir.join("missing"));
++        fs::write(&key, "1").unwrap();
++        for _ in 0..2 {
++            assert_eq!(read_default(&key).unwrap().as_deref(), Some("1"));
++            assert_eq!(read_default(&missing).unwrap(), None);
++            // An error is not kept
++            assert!(read_default(&dir).is_err());
++            fs::write(&key, "2").unwrap();
++        }
++        fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
+     fn a_directory_that_is_gone_has_no_keys() {
+         let (root, config) = config("gone");
+         fs::remove_dir_all(root).unwrap();
+diff -ruN a/iced/wgpu/src/window/wayland.rs b/iced/wgpu/src/window/wayland.rs
+--- a/iced/wgpu/src/window/wayland.rs
++++ b/iced/wgpu/src/window/wayland.rs
+@@ -68,7 +68,9 @@
+ }
+ 
+ pub fn get_wayland_device_ids<W: Window>(window: &W) -> Option<(u16, u16)> {
+-    if !wayland_sys::client::is_lib_available() {
++    // Redox: a device number does not lead to PCI ids there (`ids_from_dev`), so
++    // don't wait for the compositor to send it
++    if cfg!(target_os = "redox") || !wayland_sys::client::is_lib_available() {
+         return None;
+     }
+ 
