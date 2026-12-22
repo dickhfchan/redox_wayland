@@ -59,6 +59,9 @@ patches = [
     # the kernel had not switched the child over when its signal state was set up:
     # fork failed with EINVAL in every bash (no session, no desktop)
     "redox-fork-addrspace-order.patch",
+    # readdir: read directories 16 KiB at a time instead of 512 bytes (about 10
+    # names), as each read is a round trip to the file system
+    "redox-readdir-buffer.patch",
 ]
 
 [build]

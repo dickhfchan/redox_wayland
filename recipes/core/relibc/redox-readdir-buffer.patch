@@ -1,0 +1,15 @@
+--- a/src/header/dirent/mod.rs
++++ b/src/header/dirent/mod.rs
+@@ -48,8 +48,11 @@
+ 
+ // values of above constants taken from musl
+ 
++/// Room for some 200 to 300 names. Each fill is a round trip to the file system
++/// (about 1 ms), and 512 bytes hold only about 10: a directory of 190 names took 29 ms.
++///
+ /// cbindgen:ignore
+-const INITIAL_BUFSIZE: usize = 512;
++const INITIAL_BUFSIZE: usize = 16 * 1024;
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/dirent.h.html>.
+ ///
