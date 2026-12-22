@@ -1,0 +1,165 @@
+diff -ruN a/cosmic-config/src/lib.rs b/cosmic-config/src/lib.rs
+--- a/cosmic-config/src/lib.rs	2026-12-21 10:25:37.932578360 -0800
++++ b/cosmic-config/src/lib.rs	2026-12-21 10:25:38.093157627 -0800
+@@ -4,11 +4,66 @@
+ use notify::{RecommendedWatcher, Watcher};
+ use serde::Serialize;
+ use serde::de::DeserializeOwned;
++use std::cell::RefCell;
++use std::collections::{HashMap, HashSet};
++use std::ffi::OsString;
+ use std::io::{self, Write};
+ use std::path::{Path, PathBuf};
+ use std::sync::Mutex;
+ use std::{env, fmt, fs};
+ 
++/// The names in each directory of keys, `None` if it could not be listed
++type Listings = HashMap<PathBuf, Option<HashSet<OsString>>>;
++
++thread_local! {
++    static LISTINGS: RefCell<Option<Listings>> = const { RefCell::new(None) };
++}
++
++/// Runs `f`, in which a directory of keys is listed once instead of asking for
++/// every key whether it is there.
++///
++/// For loading a whole entry: most keys are only in the system's defaults, and
++/// each was first looked for in the user's directories of this and the previous
++/// version. On Redox every check is a round trip to the file system (about 1 ms),
++/// so one load of the theme spent some 80 ms on files that do not exist.
++pub fn with_listings<T>(f: impl FnOnce() -> T) -> T {
++    struct Reset;
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            LISTINGS.with_borrow_mut(|listings| *listings = None);
++        }
++    }
++
++    // Inside another call: its listings are used, and dropped when it ends
++    let _reset = LISTINGS.with_borrow_mut(|listings| {
++        listings.is_none().then(|| {
++            *listings = Some(Listings::new());
++            Reset
++        })
++    });
++    f()
++}
++
++/// Whether there is a file for this key
++fn key_exists(path: &Path) -> bool {
++    let listed = LISTINGS.with_borrow_mut(|listings| {
++        let (dir, name) = (path.parent()?, path.file_name()?);
++        let listing = listings
++            .as_mut()?
++            .entry(dir.to_path_buf())
++            .or_insert_with(|| match fs::read_dir(dir) {
++                Ok(entries) => entries
++                    .map(|entry| entry.map(|entry| entry.file_name()))
++                    .collect::<Result<_, _>>()
++                    .ok(),
++                Err(why) if why.kind() == io::ErrorKind::NotFound => Some(HashSet::new()),
++                Err(_) => None,
++            });
++        Some(listing.as_ref()?.contains(name))
++    });
++    listed != Some(false) && path.is_file()
++}
++
+ /// Get the config directory, with Flatpak sandbox support.
+ /// In Flatpak, HOST_XDG_CONFIG_HOME points to the real user config directory,
+ /// allowing sandboxed apps to read host config files.
+@@ -446,7 +501,7 @@
+     fn get_local<T: DeserializeOwned>(&self, key: &str) -> Result<T, Error> {
+         // If key path exists
+         match self.key_path(key) {
+-            Ok(key_path) if key_path.is_file() => {
++            Ok(key_path) if key_exists(&key_path) => {
+                 // Load user override
+                 match fs::read_to_string(key_path) {
+                     Ok(data) => Ok(ron::from_str(&data)?),
+@@ -547,3 +602,55 @@
+     pub keys: Vec<&'static str>,
+     pub config: T,
+ }
++
++#[cfg(test)]
++mod listing_tests {
++    use super::*;
++
++    fn config(name: &str) -> (PathBuf, Config) {
++        let root = env::temp_dir().join(format!("cosmic-config-{}-{name}", std::process::id()));
++        let _ = fs::remove_dir_all(&root);
++        let config = Config::with_custom_path("test", 2, root.clone()).unwrap();
++        (root, config)
++    }
++
++    #[test]
++    fn finds_the_same_keys_as_without_listings() {
++        let (root, config) = config("same");
++        config.set("new", 2).unwrap();
++        config.previous().unwrap().set("old", 1).unwrap();
++        fs::create_dir(config.user_path().unwrap().join("dir")).unwrap();
++        for key in ["new", "old", "dir", "missing"] {
++            let plain = config.get_local::<i32>(key).ok();
++            assert_eq!(with_listings(|| config.get_local::<i32>(key).ok()), plain, "{key}");
++        }
++        assert_eq!(with_listings(|| config.get_local::<i32>("new").ok()), Some(2));
++        assert_eq!(with_listings(|| config.get_local::<i32>("old").ok()), Some(1));
++        fs::remove_dir_all(root).unwrap();
++    }
++
++    #[test]
++    fn lists_once_and_forgets_after() {
++        let (root, config) = config("once");
++        with_listings(|| {
++            assert!(config.get_local::<i32>("key").is_err());
++            config.set("key", 5).unwrap();
++            // An inner call neither lists again nor ends the outer one
++            assert!(with_listings(|| config.get_local::<i32>("key")).is_err());
++            assert!(config.get_local::<i32>("key").is_err());
++        });
++        assert_eq!(config.get_local::<i32>("key").ok(), Some(5));
++        assert_eq!(with_listings(|| config.get_local::<i32>("key").ok()), Some(5));
++        fs::remove_dir_all(root).unwrap();
++    }
++
++    #[test]
++    fn a_directory_that_is_gone_has_no_keys() {
++        let (root, config) = config("gone");
++        fs::remove_dir_all(root).unwrap();
++        assert!(matches!(
++            with_listings(|| config.get_local::<i32>("key")),
++            Err(Error::NotFound)
++        ));
++    }
++}
+diff -ruN a/cosmic-config-derive/src/lib.rs b/cosmic-config-derive/src/lib.rs
+--- a/cosmic-config-derive/src/lib.rs	2026-12-21 10:25:37.666104697 -0800
++++ b/cosmic-config-derive/src/lib.rs	2026-12-21 10:25:38.093352651 -0800
+@@ -190,16 +190,18 @@
+             }
+ 
+             fn get_entry(config: &cosmic_config::Config) -> Result<Self, (Vec<cosmic_config::Error>, Self)> {
+-                let mut default = Self::default();
+-                let mut errors = Vec::new();
++                cosmic_config::with_listings(|| {
++                    let mut default = Self::default();
++                    let mut errors = Vec::new();
+ 
+-                #(#get_each_config_field)*
++                    #(#get_each_config_field)*
+ 
+-                if errors.is_empty() {
+-                    Ok(default)
+-                } else {
+-                    Err((errors, default))
+-                }
++                    if errors.is_empty() {
++                        Ok(default)
++                    } else {
++                        Err((errors, default))
++                    }
++                })
+             }
+ 
+             fn update_keys<T: AsRef<str>>(&mut self, config: &cosmic_config::Config, changed_keys: &[T]) -> (Vec<cosmic_config::Error>, Vec<&'static str>){

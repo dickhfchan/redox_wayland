@@ -1,7 +1,26 @@
-diff -ru a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs	2026-12-08 20:55:34
-+++ b/src/lib.rs	2026-12-08 21:27:35
-@@ -234,7 +234,10 @@
+diff -ruN a/src/cache.rs b/src/cache.rs
+--- a/src/cache.rs
++++ b/src/cache.rs
+@@ -25,6 +25,7 @@
+ 
+ impl Cache {
+     pub fn clear(&self) {
++        crate::theme::clear_listings();
+         self.0.write().unwrap().clear();
+     }
+ 
+@@ -61,6 +62,7 @@
+     }
+ 
+     pub fn reset_none(&self) {
++        crate::theme::clear_listings();
+         let mut inner = self.0.write().unwrap();
+         for (_theme_name, theme) in inner.iter_mut() {
+             for (_, cached_icons) in theme.iter_mut() {
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -244,7 +244,10 @@
          }
  
          // Lookup for an icon in the given theme and fallback to 'hicolor' default theme
@@ -13,16 +32,16 @@ diff -ru a/src/lib.rs b/src/lib.rs
      }
  
      fn new<'b: 'a>(name: &'b str) -> Self {
-diff -ru a/src/theme/mod.rs b/src/theme/mod.rs
---- a/src/theme/mod.rs	2026-12-08 20:55:34
-+++ b/src/theme/mod.rs	2026-12-08 21:27:35
+diff -ruN a/src/theme/mod.rs b/src/theme/mod.rs
+--- a/src/theme/mod.rs
++++ b/src/theme/mod.rs
 @@ -3,11 +3,12 @@
  use memmap2::Mmap;
  pub(crate) use paths::BASE_PATHS;
  use std::cmp::Ordering;
 -use std::collections::BTreeMap;
 +use std::collections::{BTreeMap, HashMap, HashSet};
-+use std::ffi::OsString;
++use std::ffi::{OsStr, OsString};
  use std::ops::ControlFlow;
  use std::os::unix::ffi::OsStrExt;
  use std::path::{Path, PathBuf};
@@ -31,7 +50,16 @@ diff -ru a/src/theme/mod.rs b/src/theme/mod.rs
  
  mod directories;
  mod parse;
-@@ -149,7 +150,73 @@
+@@ -61,6 +62,8 @@
+         name: &str,
+         prefer_svg: bool,
+     ) -> Option<PathBuf> {
++        load_names(self.path());
++
+         let extensions = if prefer_svg {
+             [".svg", ".png", ".xpm"]
+         } else {
+@@ -159,7 +162,73 @@
      name_buf.truncate(name.len());
      name_buf.push_str(ext);
      path.set_file_name(&name_buf);
@@ -39,70 +67,116 @@ diff -ru a/src/theme/mod.rs b/src/theme/mod.rs
 +    file_exists(path)
 +}
 +
-+/// One lookup checks every directory of every theme it falls back through
-+/// (hicolor alone lists hundreds, most of them absent) for each file
-+/// extension. Where a stat is a costly IPC round trip (Redox: about 1 ms)
-+/// that took seconds per app start, so: a directory is only searched if its
-+/// parent's listing has it (parents are the small theme and size
-+/// directories, each listed once), and each file is checked once. A
-+/// directory searched often (apps that show many icons) is listed too, as a
-+/// listing costs about as much as a stat per few entries.
-+static LISTINGS: LazyLock<RwLock<HashMap<PathBuf, Option<HashSet<OsString>>>>> =
++/// One lookup checks every directory of every theme it falls back through (a
++/// full theme such as Pop has 65) for each file extension, and an icon that only
++/// hicolor has misses in all of them. Where a stat is a costly IPC round trip
++/// (Redox: about 1 ms) that took seconds per app start, so every directory is
++/// listed once, when it is first searched. Listing a full theme is slow there too
++/// (4 s for Pop), so its package may bring the listings in a file (load_names).
++static LISTINGS: LazyLock<RwLock<HashMap<PathBuf, HashSet<OsString>>>> =
 +    LazyLock::new(Default::default);
-+static FILES: LazyLock<RwLock<HashMap<PathBuf, bool>>> = LazyLock::new(Default::default);
 +
-+fn dir_exists(dir: &Path) -> bool {
-+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
-+        return dir.is_dir();
-+    };
-+    if let Some(listing) = LISTINGS.read().unwrap().get(parent) {
-+        return listing.as_ref().is_some_and(|names| names.contains(name));
++/// Reads the listings of all of a theme's directories from its `icon-names`, if
++/// it has one: every directory as a line ending in '/' (the theme's own is './'),
++/// followed by the names in it.
++fn load_names(theme: &Path) {
++    if LISTINGS.read().unwrap().contains_key(theme) {
++        return;
 +    }
-+    let listing = std::fs::read_dir(parent).ok().map(|entries| {
-+        entries
-+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
-+            .collect::<HashSet<_>>()
-+    });
-+    let found = listing.as_ref().is_some_and(|names| names.contains(name));
-+    LISTINGS.write().unwrap().insert(parent.to_path_buf(), listing);
++    let Ok(file) = std::fs::read_to_string(theme.join("icon-names")) else {
++        // Lists the theme's own directory, so that this is not tried again
++        listed(theme, OsStr::new(""));
++        return;
++    };
++    let mut listings = LISTINGS.write().unwrap();
++    let mut names = None;
++    for line in file.lines() {
++        if let Some(dir) = line.strip_suffix('/') {
++            let dir = if dir == "." { theme.to_path_buf() } else { theme.join(dir) };
++            names = Some(listings.entry(dir).or_default());
++        } else if let Some(names) = &mut names {
++            names.insert(line.into());
++        }
++    }
++    // Even if the file is empty
++    listings.entry(theme.to_path_buf()).or_default();
++}
++
++/// Forget the listings, so that icons installed since are found
++pub(crate) fn clear_listings() {
++    LISTINGS.write().unwrap().clear();
++}
++
++fn listed(dir: &Path, name: &OsStr) -> bool {
++    if let Some(names) = LISTINGS.read().unwrap().get(dir) {
++        return names.contains(name);
++    }
++    let names = std::fs::read_dir(dir)
++        .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
++        .unwrap_or_else(|_| HashSet::new());
++    let found = names.contains(name);
++    LISTINGS.write().unwrap().insert(dir.to_path_buf(), names);
 +    found
 +}
 +
-+/// Checks in a directory after which it is listed
-+const LIST_AFTER: u32 = 32;
-+static CHECKS: LazyLock<RwLock<HashMap<PathBuf, u32>>> = LazyLock::new(Default::default);
-+
 +fn file_exists(path: &Path) -> bool {
-+    if let Some(&found) = FILES.read().unwrap().get(path) {
-+        return found;
-+    }
 +    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
 +        return path.exists();
 +    };
-+    if let Some(listing) = LISTINGS.read().unwrap().get(dir) {
-+        return listing.as_ref().is_some_and(|names| names.contains(name));
++    // Most directories an index names are absent: their parents' listings tell
++    if let (Some(parent), Some(dir_name)) = (dir.parent(), dir.file_name())
++        && !listed(parent, dir_name)
++    {
++        return false;
 +    }
-+    let found = dir_exists(dir) && {
-+        let checks = {
-+            let mut checks = CHECKS.write().unwrap();
-+            let n = checks.entry(dir.to_path_buf()).or_default();
-+            *n += 1;
-+            *n
-+        };
-+        if checks >= LIST_AFTER {
-+            let listing = std::fs::read_dir(dir).ok().map(|entries| {
-+                entries
-+                    .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
-+                    .collect::<HashSet<_>>()
-+            });
-+            let found = listing.as_ref().is_some_and(|names| names.contains(name));
-+            LISTINGS.write().unwrap().insert(dir.to_path_buf(), listing);
-+            return found;
-+        }
-+        path.exists()
-+    };
-+    FILES.write().unwrap().insert(path.to_path_buf(), found);
-+    found
++    // The file is still checked: it may be a dangling link, or gone since
++    listed(dir, name) && path.exists()
  }
  
  // Iter through the base paths and get all theme directories
+@@ -299,3 +368,45 @@
+         ));
+     }
+ }
++
++#[cfg(test)]
++mod listing_tests {
++    use super::*;
++
++    #[test]
++    fn listings_find_what_stat_finds() {
++        let root = std::env::temp_dir().join(format!("icon-listings-{}", std::process::id()));
++        let dir = root.join("16x16/apps");
++        std::fs::create_dir_all(&dir).unwrap();
++        std::fs::write(dir.join("a.png"), "").unwrap();
++        std::os::unix::fs::symlink("a.png", dir.join("link.png")).unwrap();
++        std::os::unix::fs::symlink("none.png", dir.join("dangling.png")).unwrap();
++        for path in [
++            "16x16/apps/a.png",
++            "16x16/apps/link.png",
++            "16x16/apps/dangling.png",
++            "16x16/apps/b.png",
++            "32x32/apps/a.png",
++        ] {
++            let path = root.join(path);
++            assert_eq!(file_exists(&path), path.exists(), "{path:?}");
++            assert_eq!(file_exists(&path), path.exists(), "{path:?} again");
++        }
++        std::fs::write(dir.join("b.png"), "").unwrap();
++        clear_listings();
++        assert!(file_exists(&dir.join("b.png")));
++
++        // The theme's own list is used instead
++        clear_listings();
++        std::fs::write(
++            root.join("icon-names"),
++            "./\n16x16\n16x16/\napps\n16x16/apps/\na.png\n",
++        )
++        .unwrap();
++        load_names(&root);
++        assert!(file_exists(&dir.join("a.png")));
++        assert!(!file_exists(&dir.join("b.png")));
++        assert!(!file_exists(&root.join("32x32/apps/a.png")));
++        std::fs::remove_dir_all(root).unwrap();
++    }
++}

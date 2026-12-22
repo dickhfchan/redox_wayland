@@ -1,0 +1,17 @@
+[package]
+description = "Name lists of the installed icon themes, for quick icon lookups"
+
+# The COSMIC apps' icon lookup (freedesktop-icons-dir-cache.patch in
+# recipes/wip/cosmic/redox-cosmic) reads a theme's `icon-names` instead of listing
+# its directories: listing all of Pop took over 4 s (redoxfs reads a block per
+# name). Only for themes that one package owns; hicolor gets icons from every app.
+# Rebuild this package when one of the themes changes.
+[build]
+template = "custom"
+dependencies = [
+    "cosmic-icons",
+    "pop-icon-theme",
+]
+script = """
+python3 "${COOKBOOK_RECIPE}/icon-names.py" "${COOKBOOK_SYSROOT}/usr/share/icons" "${COOKBOOK_STAGE}/usr/share/icons" Cosmic Pop
+"""

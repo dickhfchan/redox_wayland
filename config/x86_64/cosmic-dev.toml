@@ -33,6 +33,8 @@ cosmic-edit = "ignore"
 cosmic-edit-wayland = "source"
 cosmic-files = "ignore"
 cosmic-files-wayland = "source"
+# Name lists of the icon themes, for quick icon lookups at app start
+icon-names = "source"
 # Image viewer (HEIF left out: no libheif on Redox)
 cosmic-viewer = "source"
 # Media player (decoding by GStreamer over FFmpeg)
