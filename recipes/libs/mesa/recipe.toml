@@ -23,6 +23,8 @@ patches = [
     # first, so a second copy got its winsys from the first one's code and crashed in it
     # once that copy was dlclosed (wgpu re-creating its EGL display for a Wayland window)
     "redox-dri-local-winsys.patch",
+    # The on-disk shader cache: relibc has no ftw.h, which it includes but does not use
+    "redox-shader-cache.patch",
 ]
 [build]
 template = "custom"
@@ -120,12 +122,14 @@ else
     COOKBOOK_MESON_FLAGS+=(-Dshared-llvm=disabled -Dshared-glapi=disabled -Dgbm=disabled -Dplatforms=)
 fi
 
+# shader-cache: compiled shaders are kept in ~/.cache/mesa_shader_cache. Without it every
+# app compiled all of its shaders with LLVM at each start, about 1 s of a 4 to 5 s start.
 cookbook_meson \
     -Ddri-drivers-path=/usr/lib/dri \
     -Dglx=disabled \
     -Dllvm=enabled \
     -Dosmesa=true \
-    -Dshader-cache=disabled \
+    -Dshader-cache=enabled \
     -Dgallium-drivers="${GALLIUM_DRIVERS}"
 
 # install_megadrivers hardlinks the DRI drivers; strip fails on hardlinks on

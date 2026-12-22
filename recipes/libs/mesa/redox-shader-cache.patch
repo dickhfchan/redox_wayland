@@ -1,0 +1,10 @@
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -24,7 +24,6 @@
+ #ifdef ENABLE_SHADER_CACHE
+ 
+ #include <ctype.h>
+-#include <ftw.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
