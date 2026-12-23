@@ -1,8 +1,6 @@
-diff --git a/src/app.rs b/src/app.rs
-index b838303..6382f81 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -185,14 +185,22 @@ pub fn run() -> cosmic::iced::Result {
+@@ -185,14 +185,22 @@
          .no_main_window(true)
          .exit_on_close(false);
  
@@ -27,7 +25,7 @@ index b838303..6382f81 100644
  pub struct AppSource(PathSource);
  
  impl AppSource {
-@@ -652,12 +660,17 @@ impl CosmicAppLibrary {
+@@ -652,12 +660,17 @@
          self.surface_state = SurfaceState::Hidden;
          self.hand_over.clear();
  
@@ -47,7 +45,72 @@ index b838303..6382f81 100644
      }
  
      fn activate_app(
-@@ -1911,7 +1924,8 @@ impl cosmic::Application for CosmicAppLibrary {
+@@ -667,6 +680,7 @@
+     ) -> Task<<Self as cosmic::Application>::Message> {
+         self.edit_name = None;
+         if let Some(de) = self.entry_path_input.get(i).cloned() {
++            eprintln!("app-library: launch asked for {}", de.id);
+             request_token(
+                 Some(String::from(<Self as cosmic::Application>::APP_ID)),
+                 Some(SurfaceId::RESERVED),
+@@ -885,7 +899,9 @@
+                 token,
+                 gpu_override,
+             } => {
++                eprintln!("app-library: launching {} (token: {})", entry.id, token.is_some());
+                 let Some(conn) = SHARED_ZBUS_SESSION.get().unwrap() else {
++                    eprintln!("app-library: no session bus: not launched");
+                     return self.update(Message::Hide);
+                 };
+ 
+@@ -897,23 +913,31 @@
+ 
+                 let conn = conn.clone();
+                 let gpus = self.gpus.clone();
+-                tokio::spawn(async move {
+-                    if entry.exec.is_some()
+-                        && let Err(why) = cosmic_launch::spawn(
+-                            &conn,
+-                            &*entry,
+-                            action.as_deref(),
+-                            gpus.as_deref().unwrap_or_default(),
+-                            gpu_override,
+-                            env_vars,
+-                            &[] as &[String],
+-                        )
+-                        .await
+-                    {
+-                        log::error!("failed to spawn application: {why:?}");
++                let launch = async move {
++                    if entry.exec.is_none() {
++                        return;
++                    }
++                    let launched = cosmic_launch::spawn(
++                        &conn,
++                        &*entry,
++                        action.as_deref(),
++                        gpus.as_deref().unwrap_or_default(),
++                        gpu_override,
++                        env_vars,
++                        &[] as &[String],
++                    )
++                    .await;
++                    match launched {
++                        Ok(()) => eprintln!("app-library: launched {}", entry.id),
++                        Err(why) => eprintln!("app-library: could not launch {}: {why:?}", entry.id),
+                     }
+-                });
++                };
+ 
++                // Hiding a standalone instance ends the process: start the app first
++                if STANDALONE.load(std::sync::atomic::Ordering::Relaxed) {
++                    return Task::perform(launch, |()| cosmic::Action::App(Message::Hide));
++                }
++                tokio::spawn(launch);
+                 return self.update(Message::Hide);
+             }
+             Message::SelectGroup(group) => {
+@@ -1911,7 +1935,8 @@
          };
  
          // Auto-activate when running in standalone mode
