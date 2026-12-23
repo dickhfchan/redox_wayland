@@ -52,6 +52,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     let irq = vector.irq_handle().try_clone().expect("wl-kpid: IRQ handle");
     let mut rx_wake = plat::init(pcid_handle, irq);
     let conf = read_wifi_conf();
+    let off = std::path::Path::new(wifi::OFF_PATH).exists();
     let eapol = plat::eapol_frames();
     let rand = std::fs::File::open("/scheme/rand")
         .map_err(|err| log::error!("/scheme/rand: {err}"))
@@ -79,7 +80,7 @@ fn daemon(daemon: daemon::Daemon, mut pcid_handle: PciFunctionHandle) -> ! {
     let shared = ctl::SharedRef::default();
     let (commands_tx, commands) = std::sync::mpsc::channel();
     ctl::spawn(shared.clone(), commands_tx);
-    wifi::spawn(wifi::Setup { netdev, mac, conf, eapol, rand, commands, shared });
+    wifi::spawn(wifi::Setup { netdev, mac, conf, off, eapol, rand, commands, shared });
 
     user_data! {
         enum Source {

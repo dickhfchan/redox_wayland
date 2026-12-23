@@ -62,6 +62,13 @@ static int get_var_int(void *dev, const char *name, int *v)
 
 int kpi_wl_up(void *dev) { return wl_ioc(dev, WLC_UP, NULL, 0, 1); }
 
+int kpi_wl_set_radio(void *dev, int on)
+{
+	/* high half: which switch to set; low half: its state (as wl_iw.c does) */
+	uint32 v = WL_RADIO_SW_DISABLE << 16 | (on ? 0 : WL_RADIO_SW_DISABLE);
+	return wl_ioc(dev, WLC_SET_RADIO, &v, sizeof(v), 1);
+}
+
 int kpi_wl_scan(void *dev)
 {
 	wlc_ssid_t any = { .SSID_len = 0 };   /* broadcast: every network */

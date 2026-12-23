@@ -1,108 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Wi-Fi on Redox: the page of the `wifi` scheme, which the Wi-Fi daemon
-//! (wl-kpid) serves. Upstream's page talks to NetworkManager, which Redox
-//! does not have. This one lists the networks of the daemon's last scan,
-//! joins one (with its password), and leaves it. The network is written to
-//! the daemon's wifi.conf too, so it is joined again at the next boot.
+//! Wi-Fi on Redox: upstream's page (networking/wifi.rs), which talks to
+//! NetworkManager, laid out the same over the `wifi` scheme of the Wi-Fi
+//! daemon (wl-kpid): the switch, known networks, visible networks, and the
+//! password and forget dialogs.
 //!
-//! The protocol (wifictl.rs) is the daemon's own file, copied in by the recipe.
+//! The protocol (wifictl.rs) and what is done with it (wificlient.rs, shared
+//! with the panel's network applet) are the daemon's own files, copied in by
+//! the recipe.
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::{Alignment, Length};
 use cosmic::widget::space::horizontal;
-use cosmic::widget::{self, settings};
+use cosmic::widget::{self, icon, settings};
 use cosmic::{Apply, Element, Task};
 use cosmic_settings_page::{self as page, Section, section};
 use slotmap::SlotMap;
 
-use super::wifictl::{self, Command, Network, State, Status};
+use super::wificlient::{self, Files, Lease, Snapshot};
+use super::wifictl::{self, State};
 
 /// How often the page reads the daemon's state while it is open
 const REFRESH: Duration = Duration::from_secs(2);
-/// dhcpd runs after a join; it fails while another dhcpd holds the port
-const DHCP_TRIES: u32 = 6;
-const ADDRESS_PATH: &str = "/scheme/netcfg/ifaces/eth0/addr/list";
-
-/// The scheme's files. `REDOX_WIFI_DIR` names a directory of plain files
-/// instead, for trying the page without an adapter.
-fn dir() -> PathBuf {
-    match std::env::var_os("REDOX_WIFI_DIR") {
-        Some(dir) => dir.into(),
-        None => PathBuf::from(format!("/scheme/{}", wifictl::SCHEME)),
-    }
-}
-
-/// The daemon's wifi.conf: the network it joins at boot
-fn conf_path() -> PathBuf {
-    match std::env::var_os("REDOX_WIFI_DIR") {
-        Some(dir) => PathBuf::from(dir).join("wifi.conf"),
-        None => PathBuf::from("/etc/wl-kpid/wifi.conf"),
-    }
-}
-
-/// What the page shows, read in one go
-#[derive(Clone, Debug, Default)]
-pub struct Snapshot {
-    /// None: there is no `wifi` scheme (no adapter, or its daemon is not running)
-    status: Option<Status>,
-    networks: Vec<Network>,
-    /// The machine's address (a.b.c.d/n), empty if it has none
-    address: String,
-}
-
-fn snapshot() -> Snapshot {
-    let status = std::fs::read_to_string(dir().join("status"))
-        .ok()
-        .and_then(|text| Status::parse(&text));
-    let networks = match &status {
-        Some(_) => std::fs::read_to_string(dir().join("networks"))
-            .map(|text| wifictl::choices(&wifictl::parse_networks(&text)))
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    // "Not configured" until DHCP has set an address
-    let address = std::fs::read_to_string(ADDRESS_PATH)
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find(|l| l.starts_with(|c: char| c.is_ascii_digit()) && l.contains('/'))
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    Snapshot {
-        status,
-        networks,
-        address,
-    }
-}
-
-fn send(command: &Command) -> Result<(), String> {
-    let path = dir().join("ctl");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .and_then(|mut ctl| ctl.write_all(command.to_text().as_bytes()))
-        .map_err(|why| format!("{}: {why}", path.display()))
-}
+/// How often it has the daemon look for networks meanwhile
+const RESCAN: Duration = Duration::from_secs(30);
+/// Before dhcpd is run again after a failure
+const DHCP_PAUSE: Duration = Duration::from_secs(5);
+/// Upstream's connection-secure-symbolic is not in the image's icon themes
+const LOCK_ICON: &str = "channel-secure-symbolic";
 
 #[derive(Clone, Debug)]
 pub enum Message {
     /// Time to read the daemon's state again (of the visit with this number)
     Tick(u64),
     Loaded(Snapshot),
-    Scan,
-    /// Join this network, asking for its password first if it has one
-    Select(String),
+    Enable(bool),
+    /// Join this network, asking for its password if it needs one
+    Connect(String),
     Password(String),
     TogglePassword,
-    /// Join the selected network with the password typed
+    /// Join the network of the password dialog
     Join,
-    Cancel,
-    Leave,
+    Disconnect,
+    ViewMore(Option<String>),
+    ForgetRequest(String),
+    Forget(String),
+    CancelDialog,
     DhcpDone(bool),
 }
 
@@ -112,20 +57,46 @@ impl From<Message> for crate::pages::Message {
     }
 }
 
-#[derive(Default)]
+enum Dialog {
+    Password {
+        ssid: String,
+        password: String,
+        hidden: bool,
+    },
+    Forget(String),
+}
+
 pub struct Page {
     entity: page::Entity,
+    files: Files,
     snapshot: Snapshot,
     /// Counts visits, so the refresh loop of an earlier visit ends
     visit: u64,
-    /// The network whose password is being typed
-    selected: Option<String>,
-    password: String,
-    password_hidden: bool,
+    scanned: Option<Instant>,
+    dialog: Option<Dialog>,
+    password_id: widget::Id,
+    /// The network whose menu is open
+    view_more: Option<String>,
     /// What went wrong with the last action
     error: Option<String>,
-    dhcp_running: bool,
-    dhcp_tries: u32,
+    lease: Lease,
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Self {
+            entity: page::Entity::default(),
+            files: Files::new(),
+            snapshot: Snapshot::default(),
+            visit: 0,
+            scanned: None,
+            dialog: None,
+            password_id: widget::Id::unique(),
+            view_more: None,
+            error: None,
+            lease: Lease::default(),
+        }
+    }
 }
 
 impl page::AutoBind<crate::pages::Message> for Page {}
@@ -146,30 +117,32 @@ impl page::Page<crate::pages::Message> for Page {
         &self,
         sections: &mut SlotMap<section::Entity, Section<crate::pages::Message>>,
     ) -> Option<page::Content> {
-        Some(vec![sections.insert(view())])
+        Some(vec![sections.insert(
+            Section::default().view::<Page>(move |_binder, page, _section| {
+                page.view().map(crate::pages::Message::WifiRedox)
+            }),
+        )])
+    }
+
+    fn dialog(&self) -> Option<Element<'_, crate::pages::Message>> {
+        self.dialog
+            .as_ref()
+            .map(|dialog| self.view_dialog(dialog).map(crate::pages::Message::WifiRedox))
     }
 
     fn on_enter(&mut self) -> Task<crate::pages::Message> {
         self.visit += 1;
-        self.password_hidden = true;
+        self.scanned = None;
+        self.error = None;
         cosmic::task::message(crate::pages::Message::WifiRedox(Message::Tick(self.visit)))
     }
 
     fn on_leave(&mut self) -> Task<crate::pages::Message> {
         self.visit += 1;
-        self.selected = None;
-        self.password.clear();
+        self.dialog = None;
+        self.view_more = None;
         Task::none()
     }
-}
-
-fn load() -> Task<crate::pages::Message> {
-    cosmic::task::future(async move {
-        let snapshot = tokio::task::spawn_blocking(snapshot)
-            .await
-            .unwrap_or_default();
-        crate::pages::Message::WifiRedox(Message::Loaded(snapshot))
-    })
 }
 
 impl Page {
@@ -180,122 +153,115 @@ impl Page {
                     tokio::time::sleep(REFRESH).await;
                     crate::pages::Message::WifiRedox(Message::Tick(visit))
                 });
-                return Task::batch([load(), again]);
+                return Task::batch([self.load(), again]);
             }
             Message::Tick(_) => {}
             Message::Loaded(snapshot) => {
                 self.snapshot = snapshot;
+                self.scan_if_due();
                 return self.dhcp_if_needed();
             }
-            Message::Scan => {
-                self.error = send(&Command::Scan).err();
-                return load();
+            Message::Enable(on) => {
+                self.view_more = None;
+                self.error = self.files.set_enabled(on).err();
+                return self.load();
             }
-            Message::Select(ssid) => {
-                let secure = self
-                    .snapshot
-                    .networks
-                    .iter()
-                    .any(|n| n.ssid == ssid && n.secure);
-                if secure {
-                    self.selected = Some(ssid);
-                    self.password.clear();
-                    self.password_hidden = true;
-                    self.error = None;
-                } else {
-                    return self.join(ssid, None);
-                }
-            }
-            Message::Password(password) => self.password = password,
-            Message::TogglePassword => self.password_hidden = !self.password_hidden,
-            Message::Join => {
-                let Some(ssid) = self.selected.clone() else {
-                    return Task::none();
-                };
-                if !wifictl::valid_psk(&self.password) {
-                    self.error = Some("A Wi-Fi password has 8 to 63 characters.".into());
-                    return Task::none();
-                }
-                let password = std::mem::take(&mut self.password);
-                return self.join(ssid, Some(password));
-            }
-            Message::Cancel => {
-                self.selected = None;
-                self.password.clear();
+            Message::Connect(ssid) => {
+                self.view_more = None;
                 self.error = None;
-            }
-            Message::Leave => {
-                self.error = send(&Command::Leave).err();
-                // Not joined again at the next boot either
-                match std::fs::remove_file(conf_path()) {
-                    Err(why) if why.kind() != std::io::ErrorKind::NotFound => {
-                        self.error = Some(format!("{}: {why}", conf_path().display()));
-                    }
-                    _ => {}
+                if self.snapshot.known.as_deref() == Some(ssid.as_str()) {
+                    self.error = self.files.join_known().err();
+                    return self.load();
                 }
-                return load();
+                if self.snapshot.network(&ssid).is_some_and(|n| !n.secure) {
+                    self.error = self.files.join(&ssid, None).err();
+                    return self.load();
+                }
+                self.dialog = Some(Dialog::Password {
+                    ssid,
+                    password: String::new(),
+                    hidden: true,
+                });
+                return widget::text_input::focus(self.password_id.clone());
             }
+            Message::Password(text) => {
+                if let Some(Dialog::Password { password, .. }) = &mut self.dialog {
+                    *password = text;
+                }
+            }
+            Message::TogglePassword => {
+                if let Some(Dialog::Password { hidden, .. }) = &mut self.dialog {
+                    *hidden = !*hidden;
+                }
+            }
+            Message::Join => match self.dialog.take() {
+                Some(Dialog::Password { ssid, password, .. }) if wifictl::valid_psk(&password) => {
+                    self.error = self.files.join(&ssid, Some(&password)).err();
+                    return self.load();
+                }
+                // Enter on a password that is too short: the dialog stays
+                dialog => self.dialog = dialog,
+            },
+            Message::Disconnect => {
+                self.view_more = None;
+                self.error = self.files.disconnect().err();
+                return self.load();
+            }
+            Message::ViewMore(ssid) => self.view_more = ssid,
+            Message::ForgetRequest(ssid) => {
+                self.view_more = None;
+                self.dialog = Some(Dialog::Forget(ssid));
+            }
+            Message::Forget(ssid) => {
+                self.dialog = None;
+                self.error = self.files.forget(&ssid).err();
+                return self.load();
+            }
+            Message::CancelDialog => self.dialog = None,
             Message::DhcpDone(ok) => {
-                self.dhcp_running = false;
-                if ok {
-                    return load();
-                }
+                self.lease.done(ok);
+                return self.load();
             }
         }
         Task::none()
     }
 
-    fn join(&mut self, ssid: String, psk: Option<String>) -> Task<crate::pages::Message> {
-        self.selected = None;
-        self.dhcp_tries = 0;
-        let conf = conf_path();
-        let saved = conf
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&conf, wifictl::conf_text(&ssid, psk.as_deref())));
-        let sent = send(&Command::Join { ssid, psk });
-        self.error = match (sent, saved) {
-            (Err(why), _) => Some(why),
-            (Ok(()), Err(why)) => Some(format!(
-                "Joining, but the network is not saved for the next boot ({}: {why})",
-                conf.display()
-            )),
-            (Ok(()), Ok(())) => None,
-        };
-        load()
+    fn load(&self) -> Task<crate::pages::Message> {
+        let files = self.files.clone();
+        cosmic::task::future(async move {
+            let snapshot = tokio::task::spawn_blocking(move || files.snapshot())
+                .await
+                .unwrap_or_default();
+            crate::pages::Message::WifiRedox(Message::Loaded(snapshot))
+        })
     }
 
-    /// Once the network is joined the machine needs an address: runs dhcpd
-    /// until there is one (a few times: an earlier dhcpd may hold the port)
-    fn dhcp_if_needed(&mut self) -> Task<crate::pages::Message> {
-        let connected = self
+    /// Keeps the list fresh while the page is open. Not during a join, which
+    /// a scan would start over.
+    fn scan_if_due(&mut self) {
+        let busy = self
             .snapshot
             .status
             .as_ref()
-            .is_some_and(|s| s.state == State::Connected);
-        if !connected {
-            self.dhcp_tries = 0;
+            .is_none_or(|s| s.off || s.scanning || s.state == State::Joining);
+        if !busy && self.scanned.is_none_or(|at| at.elapsed() >= RESCAN) {
+            self.scanned = Some(Instant::now());
+            if let Err(why) = self.files.scan() {
+                tracing::warn!("Wi-Fi scan: {why}");
+            }
+        }
+    }
+
+    fn dhcp_if_needed(&mut self) -> Task<crate::pages::Message> {
+        if !self.lease.wanted(&self.snapshot) {
             return Task::none();
         }
-        if !self.snapshot.address.is_empty() || self.dhcp_running || self.dhcp_tries >= DHCP_TRIES {
-            return Task::none();
-        }
-        self.dhcp_running = true;
-        self.dhcp_tries += 1;
         cosmic::task::future(async move {
-            let ok = tokio::task::spawn_blocking(|| {
-                std::process::Command::new("dhcpd")
-                    .arg("-v")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|status| status.success())
-            })
-            .await
-            .unwrap_or(false);
+            let ok = tokio::task::spawn_blocking(wificlient::run_dhcpd)
+                .await
+                .unwrap_or(false);
             if !ok {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(DHCP_PAUSE).await;
             }
             crate::pages::Message::WifiRedox(Message::DhcpDone(ok))
         })
@@ -304,138 +270,194 @@ impl Page {
     fn view(&self) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
         let Some(status) = &self.snapshot.status else {
-            return settings::section()
-                .title(fl!("wifi"))
-                .add(widget::text::body(
-                    "No Wi-Fi adapter: its driver is not running (there is no wifi scheme).",
-                ))
-                .into();
+            return widget::text::body(
+                "No Wi-Fi adapter: its driver is not running (there is no wifi scheme).",
+            )
+            .apply(widget::container)
+            .center_x(Length::Fill)
+            .into();
         };
 
-        let mut current = settings::section().title(fl!("wifi"));
-        current = current.add(match status.state {
-            State::Idle => settings::item_row(vec![widget::text::body("Not connected").into()]),
-            State::Joining => settings::item_row(vec![
-                label(
-                    format!("{} {}", fl!("connecting"), status.ssid),
-                    status.error.clone(),
-                ),
-                horizontal().into(),
-                widget::button::standard(fl!("cancel"))
-                    .on_press(Message::Leave)
-                    .into(),
-            ]),
-            State::Connected => settings::item_row(vec![
-                label(
-                    status.ssid.clone(),
-                    format!(
-                        "{} · {} · {}",
-                        fl!("connected"),
-                        signal(status.rssi),
-                        if self.snapshot.address.is_empty() {
-                            "getting an address…"
-                        } else {
-                            self.snapshot.address.as_str()
-                        }
-                    ),
-                ),
-                horizontal().into(),
-                widget::button::standard(fl!("disconnect"))
-                    .on_press(Message::Leave)
-                    .into(),
-            ]),
-        });
+        let switch = widget::list_column().add(
+            settings::item::builder(fl!("wifi")).toggler(!status.off, Message::Enable),
+        );
+        let mut view = widget::column::with_capacity(4)
+            .spacing(spacing.space_l)
+            .push(switch);
         if let Some(error) = &self.error {
-            current = current.add(widget::text::body(error.as_str()));
+            view = view.push(widget::warning(error.as_str()));
+        }
+        if status.off {
+            return view.into();
         }
 
-        let mut networks = settings::section().title(fl!("visible-networks"));
-        for network in &self.snapshot.networks {
-            let ours = status.state != State::Idle && status.ssid == network.ssid;
-            let about = format!(
-                "{} · {}",
-                signal(network.rssi),
-                if network.secure { "Secured" } else { "Open" }
-            );
-            let control: Element<'_, Message> = if ours {
-                widget::text::body(match status.state {
-                    State::Connected => fl!("connected"),
-                    _ => fl!("connecting"),
-                })
-                .into()
+        let known = self.snapshot.known_names();
+        let mut visible = self.snapshot.visible().peekable();
+        if known.is_empty() && visible.peek().is_none() {
+            let text = if status.scanning || status.scans == 0 {
+                "Scanning…".to_string()
             } else {
-                widget::button::standard(fl!("connect"))
-                    .on_press(Message::Select(network.ssid.clone()))
-                    .into()
+                fl!("no-networks")
             };
-            networks = networks.add(settings::item_row(vec![
-                label(network.ssid.clone(), about),
-                horizontal().into(),
-                control,
-            ]));
-            if self.selected.as_deref() == Some(network.ssid.as_str()) {
-                networks = networks.add(self.password_row());
+            return view
+                .push(widget::container(widget::text::body(text)).center_x(Length::Fill))
+                .into();
+        }
+        if !known.is_empty() {
+            let mut section = settings::section().title(fl!("known-networks"));
+            for ssid in known {
+                section = section.add(self.network_row(ssid, true));
             }
+            view = view.push(section);
         }
-        if self.snapshot.networks.is_empty() {
-            networks = networks.add(widget::text::body(if status.scanning {
-                "Scanning…"
-            } else {
-                "No networks found"
-            }));
+        if visible.peek().is_some() {
+            let mut section = settings::section().title(fl!("visible-networks"));
+            for network in visible {
+                section = section.add(self.network_row(&network.ssid, false));
+            }
+            view = view.push(section);
         }
-        let scan = widget::button::standard(if status.scanning {
-            "Scanning…"
-        } else {
-            "Scan again"
-        })
-        .on_press_maybe((!status.scanning).then_some(Message::Scan));
-
-        widget::column::with_capacity(3)
-            .spacing(spacing.space_m)
-            .push(current)
-            .push(networks)
-            .push(widget::container(scan).align_x(Alignment::End).width(Length::Fill))
-            .into()
+        view.into()
     }
 
-    fn password_row(&self) -> Element<'_, Message> {
+    /// Signal, lock and name; then Connect or how far it is, and the menu of
+    /// a known network
+    fn network_row<'a>(&'a self, ssid: &'a str, known: bool) -> Element<'a, Message> {
         let spacing = cosmic::theme::spacing();
-        let input = widget::text_input::secure_input(
-            fl!("password"),
-            self.password.as_str(),
-            Some(Message::TogglePassword),
-            self.password_hidden,
-        )
-        .on_input(Message::Password)
-        .on_submit(|_| Message::Join);
-        widget::row::with_capacity(3)
-            .spacing(spacing.space_xs)
+        let network = self.snapshot.network(ssid);
+        let current = self
+            .snapshot
+            .status
+            .as_ref()
+            .filter(|_| self.snapshot.current() == Some(ssid));
+
+        let signal = match (current, network) {
+            (Some(s), _) if s.state == State::Connected => wificlient::signal_icon(s.rssi),
+            (_, Some(n)) => wificlient::signal_icon(n.rssi),
+            _ => "network-wireless-signal-none-symbolic",
+        };
+        let identifier = widget::row::with_capacity(3)
+            .push(icon::from_name(signal))
+            .push_maybe(
+                network
+                    .is_some_and(|n| n.secure)
+                    .then(|| icon::from_name(LOCK_ICON)),
+            )
+            .push(self.name_and_detail(ssid))
             .align_y(Alignment::Center)
-            .push(input)
-            .push(widget::button::suggested(fl!("connect")).on_press(Message::Join))
-            .push(widget::button::standard(fl!("cancel")).on_press(Message::Cancel))
-            .apply(|row| settings::item_row(vec![row.into()]))
+            .spacing(spacing.space_xxs);
+
+        let connect: Element<'_, Message> = match current.map(|s| s.state) {
+            Some(State::Connected) => widget::text::body(fl!("connected")).into(),
+            Some(_) => widget::text::body(fl!("connecting")).into(),
+            None => widget::button::text(fl!("connect"))
+                .on_press(Message::Connect(ssid.to_string()))
+                .into(),
+        };
+        let controls = widget::row::with_capacity(2)
+            .push(connect)
+            .push_maybe(known.then(|| self.menu(ssid, current.is_some())))
+            .align_y(Alignment::Center)
+            .spacing(spacing.space_xxs);
+
+        settings::item_row(vec![identifier.into(), horizontal().into(), controls.into()]).into()
+    }
+
+    /// The name; under that of the current network its address, or why it is
+    /// not joined yet
+    fn name_and_detail<'a>(&'a self, ssid: &'a str) -> Element<'a, Message> {
+        let mut column = widget::column::with_capacity(2)
+            .push(widget::text::body(ssid).wrapping(Wrapping::Glyph));
+        let detail = match &self.snapshot.status {
+            Some(s) if self.snapshot.current() == Some(ssid) => match s.state {
+                State::Connected => self.snapshot.address.as_str(),
+                _ => s.error.as_str(),
+            },
+            _ => "",
+        };
+        if !detail.is_empty() {
+            column = column.push(widget::text::caption(detail));
+        }
+        column.into()
+    }
+
+    fn menu<'a>(&'a self, ssid: &'a str, current: bool) -> Element<'a, Message> {
+        let button = widget::button::icon(icon::from_name("view-more-symbolic"));
+        if self.view_more.as_deref() != Some(ssid) {
+            return button
+                .on_press(Message::ViewMore(Some(ssid.to_string())))
+                .into();
+        }
+        let entries = widget::column::with_capacity(2)
+            .push_maybe(current.then(|| popup_button(Message::Disconnect, fl!("disconnect"))))
+            .push(popup_button(
+                Message::ForgetRequest(ssid.to_string()),
+                fl!("forget"),
+            ))
+            .width(Length::Fixed(200.0))
+            .apply(widget::container)
+            .padding(cosmic::theme::spacing().space_xxs)
+            .class(cosmic::theme::Container::Dropdown);
+        widget::popover(button.on_press(Message::ViewMore(None)))
+            .position(widget::popover::Position::Bottom)
+            .on_close(Message::ViewMore(None))
+            .popup(entries)
             .into()
     }
-}
 
-/// A name with a line of detail under it
-fn label<'a>(title: String, detail: String) -> Element<'a, Message> {
-    let mut column = widget::column::with_capacity(2).push(widget::text::body(title));
-    if !detail.is_empty() {
-        column = column.push(widget::text::caption(detail));
+    fn view_dialog<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
+        let cancel = widget::button::standard(fl!("cancel")).on_press(Message::CancelDialog);
+        match dialog {
+            Dialog::Password {
+                ssid,
+                password,
+                hidden,
+            } => {
+                let input = widget::text_input::secure_input(
+                    fl!("password"),
+                    password.as_str(),
+                    Some(Message::TogglePassword),
+                    *hidden,
+                )
+                .id(self.password_id.clone())
+                .on_input(Message::Password)
+                .on_submit(|_| Message::Join);
+                // Upstream's text also offers the router's WPS button, which
+                // the daemon cannot use
+                widget::dialog()
+                    .title(fl!("auth-dialog"))
+                    .icon(icon::from_name("network-wireless-signal-good-symbolic").size(64))
+                    .body(format!("Enter the password of “{ssid}” (8 to 63 characters)."))
+                    .control(input)
+                    .primary_action(
+                        widget::button::suggested(fl!("connect"))
+                            .on_press_maybe(wifictl::valid_psk(password).then_some(Message::Join)),
+                    )
+                    .secondary_action(cancel)
+                    .into()
+            }
+            Dialog::Forget(ssid) => widget::dialog()
+                .title(fl!("forget-dialog"))
+                .icon(icon::from_name("dialog-information").size(64))
+                .body(fl!("forget-dialog", "description"))
+                .primary_action(
+                    widget::button::destructive(fl!("forget"))
+                        .on_press(Message::Forget(ssid.clone())),
+                )
+                .secondary_action(cancel)
+                .into(),
+        }
     }
-    column.into()
 }
 
-fn signal(rssi: i32) -> String {
-    let bars = usize::from(wifictl::bars(rssi));
-    format!("{}{} {rssi} dBm", "●".repeat(bars), "○".repeat(4 - bars))
-}
-
-fn view() -> Section<crate::pages::Message> {
-    Section::default().view::<Page>(move |_binder, page, _section| {
-        page.view().map(crate::pages::Message::WifiRedox)
-    })
+fn popup_button<'a>(message: Message, text: String) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+    widget::text::body(text)
+        .align_y(Alignment::Center)
+        .apply(widget::button::custom)
+        .padding([spacing.space_xxxs, spacing.space_xs])
+        .width(Length::Fill)
+        .class(cosmic::theme::Button::MenuItem)
+        .on_press(message)
+        .into()
 }

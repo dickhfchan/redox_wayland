@@ -1,6 +1,6 @@
 diff -ru a/cosmic-settings/Cargo.toml b/cosmic-settings/Cargo.toml
---- a/cosmic-settings/Cargo.toml	2026-12-19 15:56:09.658704541 -0800
-+++ b/cosmic-settings/Cargo.toml	2026-12-19 15:56:20.587255724 -0800
+--- a/cosmic-settings/Cargo.toml
++++ b/cosmic-settings/Cargo.toml
 @@ -183,6 +183,8 @@
  page-legacy-applications = ["cosmic-comp-config", "dep:cosmic-randr"]
  page-networking = ["xdg-portal", "dep:nmrs", "dep:secret-service", "dep:zbus"]
@@ -11,9 +11,18 @@ diff -ru a/cosmic-settings/Cargo.toml b/cosmic-settings/Cargo.toml
      "gettext",
      "dep:locales-rs",
 diff -ru a/cosmic-settings/src/app.rs b/cosmic-settings/src/app.rs
---- a/cosmic-settings/src/app.rs	2026-12-19 15:56:09.660680089 -0800
-+++ b/cosmic-settings/src/app.rs	2026-12-19 15:56:20.587851260 -0800
-@@ -233,6 +233,8 @@
+--- a/cosmic-settings/src/app.rs
++++ b/cosmic-settings/src/app.rs
+@@ -155,6 +155,8 @@
+             PageCommands::Wired => self.pages.page_id::<networking::wired::Page>(),
+             #[cfg(feature = "page-networking")]
+             PageCommands::Wireless => self.pages.page_id::<networking::wifi::Page>(),
++            #[cfg(all(feature = "page-wifi-redox", not(feature = "page-networking")))]
++            PageCommands::Wireless => self.pages.page_id::<crate::pages::wifi_redox::Page>(),
+             #[cfg(feature = "page-workspaces")]
+             PageCommands::Workspaces => self.pages.page_id::<desktop::workspaces::Page>(),
+         }
+@@ -233,6 +235,8 @@
          app.insert_page::<networking::Page>();
          #[cfg(feature = "page-bluetooth")]
          app.insert_page::<bluetooth::Page>();
@@ -22,11 +31,10 @@ diff -ru a/cosmic-settings/src/app.rs b/cosmic-settings/src/app.rs
          #[cfg(feature = "page-accessibility")]
          app.insert_page::<accessibility::Page>();
          let desktop_id = app.insert_page::<desktop::Page>().id();
-@@ -742,6 +744,16 @@
-                         return page.update(message).map(Into::into);
+@@ -743,6 +747,16 @@
                      }
                  }
-+
+ 
 +                #[cfg(feature = "page-wifi-redox")]
 +                crate::pages::Message::WifiRedox(message) => {
 +                    if let Some(page) = self.pages.page_mut::<crate::pages::wifi_redox::Page>() {
@@ -36,13 +44,26 @@ diff -ru a/cosmic-settings/src/app.rs b/cosmic-settings/src/app.rs
 +                            .map(Into::into);
 +                    }
 +                }
- 
++
                  #[cfg(feature = "page-workspaces")]
                  crate::pages::Message::Workspaces(message) => {
+                     if let Some(page) = self.pages.page_mut::<desktop::workspaces::Page>() {
+diff -ru a/cosmic-settings/src/main.rs b/cosmic-settings/src/main.rs
+--- a/cosmic-settings/src/main.rs
++++ b/cosmic-settings/src/main.rs
+@@ -177,7 +177,7 @@
+     #[cfg(feature = "page-networking")]
+     Wired,
+     /// WiFi settings page
+-    #[cfg(feature = "page-networking")]
++    #[cfg(any(feature = "page-networking", feature = "page-wifi-redox"))]
+     Wireless,
+     /// Workspaces settings page
+     #[cfg(feature = "page-workspaces")]
 diff -ru a/cosmic-settings/src/pages/mod.rs b/cosmic-settings/src/pages/mod.rs
---- a/cosmic-settings/src/pages/mod.rs	2026-12-19 15:56:09.662713190 -0800
-+++ b/cosmic-settings/src/pages/mod.rs	2026-12-19 15:56:20.587411287 -0800
-@@ -21,6 +21,12 @@
+--- a/cosmic-settings/src/pages/mod.rs
++++ b/cosmic-settings/src/pages/mod.rs
+@@ -21,6 +21,16 @@
  pub mod sound;
  pub mod system;
  pub mod time;
@@ -52,10 +73,14 @@ diff -ru a/cosmic-settings/src/pages/mod.rs b/cosmic-settings/src/pages/mod.rs
 +#[cfg(feature = "page-wifi-redox")]
 +#[allow(dead_code)]
 +mod wifictl;
++/// What a settings program does with it, shared with the network applet
++#[cfg(feature = "page-wifi-redox")]
++#[allow(dead_code)]
++mod wificlient;
  
  pub type Element<'a> = cosmic::Element<'a, Message>;
  
-@@ -109,6 +115,8 @@
+@@ -109,6 +119,8 @@
      Vpn(networking::vpn::Message),
      #[cfg(feature = "page-networking")]
      WiFi(networking::wifi::Message),

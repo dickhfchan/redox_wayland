@@ -140,8 +140,8 @@ NoDisplay=true
 """
 
 # Panel: upstream's layout less the applets that need Linux services (status
-# area, audio, bluetooth, network, battery, power: StatusNotifierWatcher,
-# PipeWire, BlueZ, NetworkManager, UPower, logind).
+# area, audio, bluetooth, battery, power: StatusNotifierWatcher, PipeWire,
+# BlueZ, UPower, logind). The network applet is our own, for wl-kpid.
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicPanel/v1/entries"
 data = """["Panel", "Dock"]"""
@@ -167,7 +167,7 @@ data = """[
 
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_wings"
-data = """Some((["com.system76.CosmicPanelWorkspacesButton", "com.system76.CosmicPanelAppButton", "com.system76.CosmicAppletWorkspaces"], ["com.system76.CosmicAppletInputSources", "com.system76.CosmicAppletA11y", "com.system76.CosmicAppletTiling", "com.system76.CosmicAppletNotifications"]))"""
+data = """Some((["com.system76.CosmicPanelWorkspacesButton", "com.system76.CosmicPanelAppButton", "com.system76.CosmicAppletWorkspaces"], ["com.system76.CosmicAppletInputSources", "com.system76.CosmicAppletA11y", "com.system76.CosmicAppletTiling", "com.system76.CosmicAppletNetwork", "com.system76.CosmicAppletNotifications"]))"""
 
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center"

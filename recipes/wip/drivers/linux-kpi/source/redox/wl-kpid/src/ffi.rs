@@ -45,6 +45,7 @@ extern "C" {
     pub fn kpi_net_open(netdev: *mut c_void) -> c_int;
     pub fn kpi_net_xmit(netdev: *mut c_void, frame: *const c_void, len: usize) -> c_int;
     pub fn kpi_wl_up(netdev: *mut c_void) -> c_int;
+    pub fn kpi_wl_set_radio(netdev: *mut c_void, on: c_int) -> c_int;
     pub fn kpi_wl_scan(netdev: *mut c_void) -> c_int;
     pub fn kpi_wl_scan_results(netdev: *mut c_void, out: *mut KpiWlBss, max: c_int) -> c_int;
     pub fn kpi_wl_connect_wpa2_psk(netdev: *mut c_void, ssid: *const c_char) -> c_int;

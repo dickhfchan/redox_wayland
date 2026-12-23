@@ -20,6 +20,8 @@ use crate::plat::fmt_mac;
 use crate::supplicant::Session;
 
 pub const CONF_PATH: &str = "/etc/wl-kpid/wifi.conf";
+/// There if Wi-Fi was switched off in the settings (wificlient.rs writes it)
+pub const OFF_PATH: &str = "/etc/wl-kpid/wifi.off";
 const SCAN_WAIT: Duration = Duration::from_secs(4);
 const MAX_BSS: usize = 64;
 const ASSOC_POLL: Duration = Duration::from_millis(250);
@@ -37,6 +39,8 @@ pub struct Setup {
     pub netdev: *mut c_void,
     pub mac: [u8; 6],
     pub conf: Option<WifiConf>,
+    /// Wi-Fi was switched off before the restart
+    pub off: bool,
     /// Received EAPOL frames (plat::eapol_frames)
     pub eapol: Receiver<Vec<u8>>,
     /// /scheme/rand for handshake nonces; None if it could not be opened
@@ -92,8 +96,13 @@ fn run(setup: Setup) {
         target: None,
         pending: None,
     };
-    worker.scan();
+    if setup.off {
+        worker.set_radio(false);
+    } else {
+        worker.scan();
+    }
     match setup.conf {
+        _ if setup.off => log::info!("Wi-Fi is switched off ({OFF_PATH})"),
         Some(conf) => worker.choose(conf.ssid, conf.psk),
         None => log::info!("no {CONF_PATH}: not joining a network until told to"),
     }
@@ -120,11 +129,48 @@ impl Worker {
         match command {
             Command::Scan => self.scan(),
             Command::Leave => self.leave(),
+            Command::Off => {
+                self.leave();
+                self.set_radio(false);
+            }
+            Command::On => {
+                self.set_radio(true);
+                self.scan();
+            }
             Command::Join { ssid, psk } => {
                 self.leave();
+                self.set_radio(true);
                 self.choose(ssid, psk);
             }
         }
+    }
+
+    fn is_off(&self) -> bool {
+        ctl::lock(&self.shared).status.off
+    }
+
+    /// The radio switch; nothing to do if it is so already
+    fn set_radio(&mut self, on: bool) {
+        if self.is_off() != on {
+            return;
+        }
+        let ret = unsafe { ffi::kpi_wl_set_radio(self.netdev, on.into()) };
+        if on {
+            // Harmless if wl brought the interface up with the radio
+            unsafe { ffi::kpi_wl_up(self.netdev) };
+        }
+        if ret != 0 {
+            // Off then still means no network and no scans
+            log::warn!("radio {}: error {ret}", if on { "on" } else { "off" });
+        } else {
+            log::info!("radio {}", if on { "on" } else { "off" });
+        }
+        self.update(|s| {
+            s.status.off = !on;
+            if !on {
+                s.networks.clear();
+            }
+        });
     }
 
     /// Makes `ssid` the network to join; the main loop then joins it
@@ -173,6 +219,9 @@ impl Worker {
     }
 
     fn scan(&mut self) {
+        if self.is_off() {
+            return;
+        }
         if unsafe { ffi::kpi_wl_scan(self.netdev) } != 0 {
             log::warn!("scan request failed");
             return;

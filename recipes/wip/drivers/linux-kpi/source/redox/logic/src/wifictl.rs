@@ -1,9 +1,9 @@
 //! The text protocol of the `wifi` scheme, which a Wi-Fi daemon serves and
 //! a settings program uses. Three files:
 //!
-//! - `ctl` (write): one command a write. `scan`, `leave`, or `join` followed
-//!   by the lines of a wifi.conf (`ssid=`, and `psk=` unless the network is
-//!   open).
+//! - `ctl` (write): one command a write. `scan`, `leave`, `off` (the radio, until
+//!   `on` or a `join`), `on`, or `join` followed by the lines of a wifi.conf
+//!   (`ssid=`, and `psk=` unless the network is open).
 //! - `status` (read): `key=value` lines, see [`Status`].
 //! - `networks` (read): the last scan, one access point a line:
 //!   `rssi <tab> channel <tab> 0|1 (secured) <tab> bssid <tab> ssid`.
@@ -23,6 +23,10 @@ pub enum Command {
     Scan,
     Join { ssid: String, psk: Option<String> },
     Leave,
+    /// The radio on again, without joining
+    On,
+    /// Leaves the network and switches the radio off
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +45,8 @@ impl Command {
         match verb.ok_or(CommandError::Empty)? {
             "scan" => Ok(Self::Scan),
             "leave" => Ok(Self::Leave),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
             "join" => {
                 let (mut ssid, mut psk) = (None, None);
                 for line in lines.filter(|l| !l.is_empty()) {
@@ -65,6 +71,8 @@ impl Command {
         match self {
             Self::Scan => "scan\n".into(),
             Self::Leave => "leave\n".into(),
+            Self::On => "on\n".into(),
+            Self::Off => "off\n".into(),
             Self::Join { ssid, psk } => format!("join\n{}", conf_text(ssid, psk.as_deref())),
         }
     }
@@ -124,19 +132,22 @@ pub struct Status {
     pub scanning: bool,
     /// Counts finished scans, so a reader sees when `networks` is new
     pub scans: u64,
+    /// Wi-Fi is switched off
+    pub off: bool,
 }
 
 impl Status {
     pub fn to_text(&self) -> String {
         format!(
-            "state={}\nssid={}\nbssid={}\nrssi={}\nerror={}\nscanning={}\nscans={}\n",
+            "state={}\nssid={}\nbssid={}\nrssi={}\nerror={}\nscanning={}\nscans={}\noff={}\n",
             self.state.name(),
             self.ssid,
             self.bssid,
             self.rssi,
             self.error.replace(['\n', '\r'], " "),
             u8::from(self.scanning),
-            self.scans
+            self.scans,
+            u8::from(self.off)
         )
     }
 
@@ -162,6 +173,7 @@ impl Status {
                 "error" => status.error = value.to_string(),
                 "scanning" => status.scanning = value == "1",
                 "scans" => status.scans = value.parse().unwrap_or(0),
+                "off" => status.off = value == "1",
                 _ => {}
             }
         }
@@ -254,7 +266,7 @@ mod tests {
     fn commands_round_trip() {
         let join = Command::Join { ssid: "Home Network".into(), psk: Some("correct horse".into()) };
         let open = Command::Join { ssid: "cafe = free".into(), psk: None };
-        for cmd in [Command::Scan, Command::Leave, join, open] {
+        for cmd in [Command::Scan, Command::Leave, Command::On, Command::Off, join, open] {
             assert_eq!(Command::parse(&cmd.to_text()), Ok(cmd));
         }
         assert_eq!(Command::parse("scan"), Ok(Command::Scan));
@@ -295,6 +307,7 @@ mod tests {
             error: String::new(),
             scanning: true,
             scans: 3,
+            off: true,
         };
         assert_eq!(Status::parse(&status.to_text()), Some(status));
         assert_eq!(Status::parse(&Status::default().to_text()), Some(Status::default()));

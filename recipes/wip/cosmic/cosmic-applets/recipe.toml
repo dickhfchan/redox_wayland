@@ -1,4 +1,4 @@
-#TODO more applets (audio, network, bluetooth, battery, power, status area need Linux services)
+#TODO more applets (audio, bluetooth, battery, power, status area need Linux services)
 # COSMIC 1.12 (epoch-1.12.0), with upstream's Cargo.lock and the shared Redox
 # crate patches (../redox-cosmic/redox-cosmic.sh).
 [source]
@@ -29,11 +29,20 @@ patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-app-list-click-log.patch"
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-app-list-launch-guard.patch"
 # The minimize applet's capture buffer without memfd_create (as the app list's)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-minimize-shm.patch"
+# Network applet for Redox: upstream's talks to NetworkManager. Ours takes its
+# place in the crate (the translations and the desktop file stay) and uses the
+# `wifi` scheme of the Wi-Fi daemon (wl-kpid in linux-kpi), whose protocol and
+# client files it takes as they are
+rm -r ./src/cosmic-applet-network/src
+cp -r "${COOKBOOK_RECIPE}/redox-applet-network/." ./src/cosmic-applet-network/
+cp ./src/cosmic-applet-a11y/src/localize.rs \\
+    "${COOKBOOK_RECIPE}/../../drivers/linux-kpi/source/redox/logic/src/"{wifictl,wificlient}.rs \\
+    ./src/cosmic-applet-network/src/
 # Only keep the workspace members we build (the others need Linux-only crates)
 python3 - ./src/Cargo.toml <<'PY'
 import sys
 p = sys.argv[1]; s = open(p).read()
-keep = '"cosmic-app-list", "cosmic-app-list/cosmic-app-list-config", "cosmic-applet-time", "cosmic-applet-workspaces", "cosmic-panel-button", "cosmic-applets-config", "cosmic-applet-minimize", "cosmic-applet-tiling", "cosmic-applet-input-sources", "cosmic-applet-a11y", "cosmic-applet-notifications"'
+keep = '"cosmic-app-list", "cosmic-app-list/cosmic-app-list-config", "cosmic-applet-time", "cosmic-applet-workspaces", "cosmic-panel-button", "cosmic-applets-config", "cosmic-applet-minimize", "cosmic-applet-tiling", "cosmic-applet-input-sources", "cosmic-applet-a11y", "cosmic-applet-notifications", "cosmic-applet-network"'
 i = s.index("default-members = ["); j = s.index("]", i)
 s = s[:i] + s[j + 1:]
 i = s.index("members = ["); j = s.index("]", i)
@@ -68,7 +77,7 @@ cookbook_cargo_packages cosmic-app-list cosmic-applet-time cosmic-applet-workspa
 # eleven GPU applets it ran out on the Mac Pro (every window came up
 # corrupted). These are the panel buttons and the applets of upstream's panel
 # and dock that need no Linux service: minimized windows, tiling, keyboard
-# layouts, accessibility; notifications talks to cosmic-notifications.
+# layouts, accessibility, our network applet; notifications talks to cosmic-notifications.
 python3 - ./src/Cargo.toml <<'PY'
 import sys
 p = sys.argv[1]; s = open(p).read()
@@ -77,13 +86,15 @@ assert s.count(a) == 1
 open(p, 'w').write(s.replace(a, ' "desktop",'))
 PY
 cookbook_cargo_packages cosmic-panel-button \\
-    cosmic-applet-minimize cosmic-applet-tiling cosmic-applet-input-sources cosmic-applet-a11y cosmic-applet-notifications
+    cosmic-applet-minimize cosmic-applet-tiling cosmic-applet-input-sources cosmic-applet-a11y cosmic-applet-notifications \\
+    cosmic-applet-network
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor"
 # cosmic-panel-button is the program behind all three panel buttons
 for d in cosmic-app-list cosmic-applet-time cosmic-applet-workspaces cosmic-panel-app-button \\
     cosmic-panel-launcher-button cosmic-panel-workspaces-button \\
-    cosmic-applet-minimize cosmic-applet-tiling cosmic-applet-input-sources cosmic-applet-a11y cosmic-applet-notifications; do
+    cosmic-applet-minimize cosmic-applet-tiling cosmic-applet-input-sources cosmic-applet-a11y cosmic-applet-notifications \\
+    cosmic-applet-network; do
     cp -v src/$d/data/*.desktop "${COOKBOOK_STAGE}/usr/share/applications/"
     if [ -d src/$d/data/icons ]; then cp -rv src/$d/data/icons/. "${COOKBOOK_STAGE}/usr/share/icons/hicolor/"; fi
 done

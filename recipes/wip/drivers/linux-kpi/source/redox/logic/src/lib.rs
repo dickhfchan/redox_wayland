@@ -8,6 +8,7 @@ pub mod irqguard;
 pub mod joinresult;
 pub mod pacing;
 pub mod rxqueue;
+pub mod wificlient;
 pub mod wificonf;
 pub mod wifictl;
 pub mod wpa;

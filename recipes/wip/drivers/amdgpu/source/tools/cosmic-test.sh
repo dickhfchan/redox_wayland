@@ -3,13 +3,15 @@
 # --stage cosmic): stops the host desktop, runs the test with the host's
 # keyboard and mouse given to the guest, and starts the desktop again.
 #
-#   tools/cosmic-test.sh [--wifi] [--no-vm] [seconds]   (time to use the desktop, default 300)
+#   tools/cosmic-test.sh [--no-wifi] [--no-vm] [seconds]   (time to use the desktop, default 300)
 #
-# With --wifi the guest also gets the host's Wi-Fi card, to join a network
-# from Settings > Wi-Fi: the host is offline for the run and reconnects after.
+# The guest also gets the host's Wi-Fi card: THE HOST IS OFFLINE for the run
+# and reconnects after. The network joined in Settings > Wi-Fi is remembered
+# for the next runs (in build/wifi.conf). With --no-wifi the host keeps its
+# card and its network, and Redox has none.
 # With --no-vm the cards are taken from Linux and given straight back, with no
-# VM in between (the screen is dark for about 20 seconds): a test of the
-# takeover alone.
+# VM in between (the screen is dark for about 20 seconds, the network away for
+# up to two minutes; --no-wifi for the GPU alone): a test of the takeover.
 # THE HOST SCREEN GOES TO REDOX for the run, and every program in the host
 # desktop session is closed: save your work first. The run goes on as a
 # systemd unit, so it survives the terminal it was started from. Both Ctrl
@@ -24,12 +26,13 @@ TOOLS="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "${TOOLS}/../../../../../.." && pwd)"   # redox checkout
 OUT="${ROOT}/build/cosmic-amdgpu"
 IMG="${ROOT}/build/x86_64/cosmic-amdgpu/harddrive.img"
-WIFI=0
+WIFI=1
 NOVM=0
 FLAGS=()
 while :; do
     case "${1:-}" in
-        --wifi) WIFI=1 ;;
+        --no-wifi) WIFI=0 ;;
+        --wifi) WIFI=1 ;;   # the default; was needed once
         --no-vm) NOVM=1 ;;
         *) break ;;
     esac
@@ -52,7 +55,7 @@ if [ "${1:-}" = --in-unit ]; then   # the part that runs as the systemd unit
     done
     window=()   # seconds 0: take the cards and hand them back, no VM
     [ "${4:-0}" != 1 ] || window=(0)
-    HOLD="$2" WIFI="${3:-0}" "${TOOLS}/vfio-gpu-display-test.sh" --take-host-display --stage cosmic "${window[@]}"
+    HOLD="$2" WIFI="${3:-1}" "${TOOLS}/vfio-gpu-display-test.sh" --take-host-display --stage cosmic "${window[@]}"
     exit
 fi
 
@@ -74,6 +77,7 @@ fi
 # can take two minutes) and leave the cards with vfio-pci
 systemd-run --quiet --collect --unit "${UNIT}" -p TimeoutStopSec=300 --setenv "PATH=${PATH}" "$0" --in-unit "${HOLD}" "${WIFI}" "${NOVM}"
 echo "started ${UNIT}: the screen goes to Redox in a few seconds (stop early: sudo systemctl stop ${UNIT})"
+[ "${WIFI}" = 0 ] || echo "this computer is OFFLINE until the run ends: Redox has its Wi-Fi card (--no-wifi to keep it)"
 # Follow the run while this terminal lives
 tail -n +1 -F "${OUT}/run.log" 2>/dev/null &
 TAIL=$!

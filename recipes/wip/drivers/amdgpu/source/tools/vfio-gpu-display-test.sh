@@ -29,13 +29,15 @@
 # QEMU grabs for the run; INPUT=0 to leave them): the COSMIC desktop on
 # amdgpud. No RESULT line: the run ends HOLD (90) seconds after amdgpud scans
 # out the compositor's tiled buffer, or after 300 seconds.
-# With WIFI=1 (stage cosmic) the guest also gets the host's Broadcom Wi-Fi
-# card, to join a network from Settings > Wi-Fi: THE HOST IS OFFLINE for the
-# run. Afterwards the card goes back to Linux's wl, the host's connection is
-# brought up again, and the network saved by Settings (with its password) is
-# removed from the image. If build/wifi.conf exists on the host (ssid= and
-# psk= lines, as wl-kpid's wifi.conf; outside git), it is put into the image
-# for the run, so the guest joins that network at boot.
+# In stage cosmic the guest also gets the host's Broadcom Wi-Fi card: THE HOST
+# IS OFFLINE for the run (WIFI=0 leaves the card, and the network, to the
+# host). Afterwards the card goes back to Linux's wl and the host's connection
+# is brought up again. The network is remembered between runs in the host's
+# build/wifi.conf (ssid= and psk= lines, as wl-kpid's wifi.conf; mode 600,
+# outside git): it is put into the image for the run, so the guest joins it at
+# boot, and taken out again after. A network joined in Settings > Wi-Fi is
+# saved there at the hand-back; one forgotten in Settings is not joined again.
+# Either way the file before it is kept as build/wifi.conf.prev.
 #
 #   sudo tools/vfio-gpu-display-test.sh --take-host-display [--stage M1a|M1b|M1c|M1c2|cosmic] [seconds]
 #   (seconds: test window, default 120)
@@ -102,6 +104,7 @@ WIFI_IFACE=""
 WIFI_CONN=""            # NetworkManager's connection on it before the run
 WIFI_ARGS=()
 WIFI_CONF="${WIFI_CONF:-${ROOT}/build/wifi.conf}"   # the network to join at boot, if the file is there
+WIFI_PRESET=""          # it was put into the image for this run
 KLOG_PID=""
 GIVEN_BACK=""
 
@@ -236,14 +239,14 @@ open(out, "wb").write(table)
 PY
 }
 
-# Lends the host's Wi-Fi card to the guest (WIFI=1); see linux-kpi's
+# Lends the host's Wi-Fi card to the guest (unless WIFI=0); see linux-kpi's
 # tools/vfio-wifi-test.sh, which tests the driver alone the same way.
 wifi_take() {
-    [ -e "$(sysdev "${WIFI_DEV}")" ] || { say "WIFI=1: no PCI device ${WIFI_DEV}: the guest gets no Wi-Fi"; return; }
+    [ -e "$(sysdev "${WIFI_DEV}")" ] || { say "Wi-Fi: no PCI device ${WIFI_DEV}: the guest gets no Wi-Fi"; return; }
     WIFI_IFACE="$(ls "$(sysdev "${WIFI_DEV}")/net" 2>/dev/null | head -n 1)" || true
-    [ -n "${WIFI_IFACE}" ] || { say "WIFI=1: ${WIFI_DEV} has no network interface (is wl loaded?): the guest gets no Wi-Fi"; return; }
+    [ -n "${WIFI_IFACE}" ] || { say "Wi-Fi: ${WIFI_DEV} has no network interface (is wl loaded?): the guest gets no Wi-Fi"; return; }
     WIFI_CONN="$(nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null | sed -n "s/^\(.*\):${WIFI_IFACE}\$/\1/p" | head -n 1)" || true
-    say "taking the Wi-Fi card ${WIFI_DEV} (${WIFI_IFACE}${WIFI_CONN:+, \"${WIFI_CONN}\"}): the host is offline until the hand-back"
+    say "taking the Wi-Fi card ${WIFI_DEV} (${WIFI_IFACE}${WIFI_CONN:+, \"${WIFI_CONN}\"}): the host is OFFLINE until the hand-back (WIFI=0 to keep the host's network)"
     WIFI_TAKEN=1
     # wl is unbound next: leave the network first, so it is not torn off an
     # associated interface that NetworkManager is using
@@ -301,27 +304,90 @@ image_unmount() {
 }
 
 wifi_conf_install() { install -D -m 600 "${WIFI_CONF}" "$1/etc/wl-kpid/wifi.conf"; }
-wifi_conf_remove() { rm -f "$1/etc/wl-kpid/wifi.conf"; }
+# wifi.conf.new: a network Settings was still joining (its password too)
+wifi_conf_remove() { rm -f "$1/etc/wl-kpid/wifi.conf" "$1/etc/wl-kpid/wifi.conf.new"; }
+
+# Whether FILE is a wifi.conf that wl-kpid takes (linux-kpi's wificonf.rs has
+# the same rules). Prints nothing: the file has a password in it.
+wifi_conf_valid() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %s "$1")" -le 4096 ] || return 1
+    local LC_ALL=C line ssid="" psk="" has_psk=""   # C: lengths in bytes
+    while IFS= read -r line || [ -n "${line}" ]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "${line}" in
+            ''|'#'*) ;;
+            ssid=*) ssid="${line#ssid=}" ;;
+            psk=*) psk="${line#psk=}"; has_psk=1 ;;
+            *) return 1 ;;
+        esac
+    done < "$1"
+    [ "${#ssid}" -ge 1 ] && [ "${#ssid}" -le 32 ] || return 1
+    [ -z "${has_psk}" ] || { [ "${#psk}" -ge 8 ] && [ "${#psk}" -le 63 ]; }
+}
+wifi_conf_ssid() { sed -n 's/^[[:space:]]*ssid=//p' "$1" | tail -n 1 | tr -d '\r'; }
+
+# Puts FILE in WIFI_CONF's place, whole or not at all, readable by its owner
+# only (the owner of the directory: this runs as root); what was there stays
+# as WIFI_CONF.prev
+wifi_conf_keep() {
+    local dir new
+    dir="$(dirname "${WIFI_CONF}")"
+    new="$(mktemp "${dir}/.wifi.conf.XXXXXX")" || return 1   # mktemp: mode 600
+    if cat "$1" > "${new}" && chown --reference="${dir}" "${new}" \
+        && { [ ! -e "${WIFI_CONF}" ] || cp -pf "${WIFI_CONF}" "${WIFI_CONF}.prev"; } \
+        && mv -f "${new}" "${WIFI_CONF}"; then
+        [ ! -e "${WIFI_CONF}.prev" ] || chmod 600 "${WIFI_CONF}.prev"
+        return 0
+    fi
+    rm -f "${new}"
+    return 1
+}
+
+# After the run: takes over what the guest did with its network (MNT: the
+# image). The host's file is only ever replaced by a valid one, or set aside.
+wifi_conf_save() {
+    local conf="$1/etc/wl-kpid/wifi.conf"
+    if [ ! -e "${conf}" ] && [ ! -L "${conf}" ]; then
+        # Gone although it was put there: forgotten in Settings
+        if [ -n "${WIFI_PRESET}" ] && [ -e "${WIFI_CONF}" ]; then
+            if mv -f "${WIFI_CONF}" "${WIFI_CONF}.prev"; then
+                say "the network was forgotten in Settings: the next run joins none (to undo: mv ${WIFI_CONF}.prev ${WIFI_CONF})"
+            else
+                say "the network was forgotten in Settings, but ${WIFI_CONF} could not be set aside: the next run joins it again"
+            fi
+        fi
+    elif ! wifi_conf_valid "${conf}"; then
+        say "the image's Wi-Fi network is not valid: ${WIFI_CONF} is left as it was"
+    elif cmp -s "${conf}" "${WIFI_CONF}"; then
+        say "Wi-Fi network unchanged"
+    elif wifi_conf_keep "${conf}"; then
+        say "Wi-Fi network \"$(wifi_conf_ssid "${WIFI_CONF}")\" saved for the next runs in ${WIFI_CONF}"
+    else
+        say "could not save the Wi-Fi network to ${WIFI_CONF}: join it again in the next run"
+    fi
+}
+wifi_conf_collect() { wifi_conf_save "$1"; wifi_conf_remove "$1"; }
 
 # A network kept on the host (WIFI_CONF, wl-kpid's wifi.conf format: ssid=
 # and psk= lines) goes into the image for the run, so the guest joins it at
 # boot with nothing typed. The file stays on the host only: it is outside
 # git, and the image's copy is removed again at the hand-back.
 wifi_preset_in_image() {
-    [ -s "${WIFI_CONF}" ] || { say "no ${WIFI_CONF}: join a network from Settings > Wi-Fi"; return 0; }
+    [ -s "${WIFI_CONF}" ] || { say "no ${WIFI_CONF}: join a network from Settings > Wi-Fi (it is remembered)"; return 0; }
     local ret=0
     with_image_mounted wifi_conf_install || ret=$?
     case "${ret}" in
-        0) say "Wi-Fi network \"$(sed -n 's/^ssid=//p' "${WIFI_CONF}" | head -n 1)\" set in the image from ${WIFI_CONF}" ;;
+        0) WIFI_PRESET=1; say "Wi-Fi network \"$(wifi_conf_ssid "${WIFI_CONF}")\" set in the image from ${WIFI_CONF}" ;;
         2) say "${IMG} is still mounted on the host: not starting the guest on it"; return 1 ;;
         *) say "could not put ${WIFI_CONF} into ${IMG}: join a network from Settings > Wi-Fi" ;;
     esac
 }
 
 # The network in the image (preset, or saved by Settings) carries its
-# password: take it out
+# password: keep it on the host for the next run, and take it out
 wifi_forget_in_image() {
-    if with_image_mounted wifi_conf_remove; then
+    if with_image_mounted wifi_conf_collect; then
         say "Wi-Fi network removed from the image"
     else
         say "could not mount ${IMG}: a Wi-Fi network (with its password) may still be in it"
@@ -495,7 +561,7 @@ for f in ${FUNCS}; do
 done
 say "VFIO has ${FUNCS}"
 
-if [ "${STAGE}" = cosmic ] && [ "${WIFI:-0}" = 1 ]; then wifi_take; fi
+if [ "${STAGE}" = cosmic ] && [ "${WIFI:-1}" != 0 ]; then wifi_take; fi
 [ -z "${WIFI_TAKEN}" ] || wifi_preset_in_image || exit 1   # the EXIT trap hands the cards back
 
 if [ "${DURATION}" = 0 ]; then say "hand-back test: no VM"; sleep 3; exit 0; fi

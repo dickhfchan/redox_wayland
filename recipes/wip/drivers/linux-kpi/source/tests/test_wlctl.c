@@ -357,6 +357,26 @@ static void test_up_scan_disconnect(void)
 	free_netdev(d);
 }
 
+static void test_radio_switch(void)
+{
+	struct net_device *d = fake_dev();
+	KT_EQ(kpi_wl_set_radio(d, 0), 0);
+	const struct logged *off = find(WLC_SET_RADIO, NULL);
+	KT_CHECK(off && off->set);
+	uint32 v = 0;
+	memcpy(&v, off->data, sizeof(v));
+	KT_EQ(v, WL_RADIO_SW_DISABLE << 16 | WL_RADIO_SW_DISABLE);
+	free_netdev(d);
+
+	d = fake_dev();
+	KT_EQ(kpi_wl_set_radio(d, 1), 0);
+	const struct logged *on = find(WLC_SET_RADIO, NULL);
+	KT_CHECK(on && on->set);
+	memcpy(&v, on->data, sizeof(v));
+	KT_EQ(v, WL_RADIO_SW_DISABLE << 16);
+	free_netdev(d);
+}
+
 static void test_power_save_off(void)
 {
 	struct net_device *d = fake_dev();
@@ -420,6 +440,7 @@ void test_wlctl(void)
 	KT_RUN(test_ccmp_key_leaves_wsec_alone);
 	KT_RUN(test_set_key_validates_input);
 	KT_RUN(test_up_scan_disconnect);
+	KT_RUN(test_radio_switch);
 	KT_RUN(test_power_save_off);
 	KT_RUN(test_scan_results_parse_variable_length_entries);
 	KT_RUN(test_status);

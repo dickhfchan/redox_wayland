@@ -20,6 +20,8 @@ struct kpi_wl_status {
 	int rssi;
 };
 int kpi_wl_up(void *netdev);
+/* The software radio switch (Linux's rfkill): 0 or a negative errno */
+int kpi_wl_set_radio(void *netdev, int on);
 /* Starts a scan; results are ready a few seconds later */
 int kpi_wl_scan(void *netdev);
 /* Copies up to max results; returns how many */
