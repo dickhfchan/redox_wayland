@@ -19,8 +19,8 @@ include = ["cosmic-dev.toml"]
 
 [general]
 # cosmic-dev's 4096 MiB plus amdgpud's firmware, the source LLVM's AMDGPU
-# backend and the test clients
-filesystem_size = 4608
+# backend and the test clients, and room to work with the development tools
+filesystem_size = 8192
 
 [packages]
 amdgpu = "source"
@@ -32,6 +32,24 @@ libdrm = "source"
 llvm21 = "source"
 elfutils = "source"
 mesa = "source"
+# Development tools. Prebuilt, except what has a fix here: Python (asyncio, pip)
+# and libuv (Node's child processes)
+python312 = "source"
+libuv = "source"
+nodejs-21 = "binary"
+rust = "binary"
+gcc13 = "binary"
+"gcc13.cxx" = "binary"
+gnu-make = "binary"
+git = "binary"
+# ... and what they need
+c-ares = "binary"
+libbrotli = "binary"
+nghttp3 = "binary"
+ngtcp2 = "binary"
+gnu-binutils = "binary"
+libmpfr = "binary"
+mpc = "binary"
 
 [[files]]
 path = "/usr/bin/amdgpu-cosmic-log"
@@ -73,4 +91,13 @@ type = "oneshot_async"
 [[files]]
 path = "/home/root/session-env"
 data = """
+"""
+
+# Cargo cannot find out the number of CPUs on Redox ("failed to determine the
+# amount of parallelism available") and stops unless it is told
+[[files]]
+path = "/home/root/.cargo/config.toml"
+data = """
+[build]
+jobs = 8
 """

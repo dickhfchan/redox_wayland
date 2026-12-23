@@ -1,0 +1,77 @@
+--- source/src/unix/process.c
++++ source-new/src/unix/process.c
+@@ -1011,6 +1011,23 @@
+   }
+ 
+   for (i = 0; i < options->stdio_count; i++) {
++#if defined(__redox__)
++    /* A reader of a Redox Unix socket is not woken when the other end closes: a
++     * child waiting for the end of its stdin slept forever. The standard streams
++     * go one way each, so a pipe does; the parent's end is pipes[i][0]. */
++    if (i < 3 && (options->stdio[i].flags & UV_CREATE_PIPE) &&
++        options->stdio[i].data.stream->type == UV_NAMED_PIPE &&
++        !((uv_pipe_t*) options->stdio[i].data.stream)->ipc) {
++      int fds[2];
++
++      err = uv_pipe(fds, 0, 0);
++      if (err)
++        goto error;
++      pipes[i][0] = fds[i == 0];
++      pipes[i][1] = fds[i != 0];
++      continue;
++    }
++#endif
+     err = uv__process_init_stdio(options->stdio + i, pipes[i]);
+     if (err)
+       goto error;
+--- source/src/unix/stream.c
++++ source-new/src/unix/stream.c
+@@ -631,6 +631,36 @@
+ }
+ 
+ 
++#if defined(__redox__)
++/* Neither pipes (a child's stdin, see uv_spawn) nor Redox's Unix sockets have
++ * shutdown(), and the child waits for the end of its stdin. If nothing is read from the stream, end
++ * the connection by putting /dev/null in its place: the peer then sees the end
++ * of file, and the fd stays valid until the stream is closed. */
++static int uv__shutdown_unix(uv_stream_t* stream) {
++  int fd;
++  int err;
++
++  if (stream->type != UV_NAMED_PIPE || (stream->flags & UV_HANDLE_READING))
++    return UV_ENOTSUP;
++
++  fd = uv__open_cloexec("/dev/null", O_RDWR);
++  if (fd < 0)
++    return fd;
++
++  uv__io_stop(stream->loop, &stream->io_watcher, POLLIN | POLLOUT);
++  err = 0;
++  if (dup2(fd, uv__stream_fd(stream)) == -1)
++    err = UV__ERR(errno);
++  else {
++    uv__cloexec(uv__stream_fd(stream), 1);
++    stream->flags |= UV_HANDLE_SHUT;
++  }
++  uv__close(fd);
++  return err;
++}
++#endif
++
++
+ static void uv__drain(uv_stream_t* stream) {
+   uv_shutdown_t* req;
+   int err;
+@@ -661,6 +691,11 @@
+     else /* Success. */
+       stream->flags |= UV_HANDLE_SHUT;
+ 
++#if defined(__redox__)
++    if (err == UV__ERR(EOPNOTSUPP) || err == UV__ERR(ENOTSOCK))
++      err = uv__shutdown_unix(stream);
++#endif
++
+     if (req->cb != NULL)
+       req->cb(req, err);
+   }

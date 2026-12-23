@@ -1,0 +1,12 @@
+--- a/Lib/asyncio/selector_events.py
++++ b/Lib/asyncio/selector_events.py
+@@ -35,7 +35,8 @@
+ if _HAS_SENDMSG:
+     try:
+         SC_IOV_MAX = os.sysconf('SC_IOV_MAX')
+-    except OSError:
++    except (OSError, ValueError):
++        # ValueError: a system without this sysconf name (Redox)
+         # Fallback to send
+         _HAS_SENDMSG = False
+ 

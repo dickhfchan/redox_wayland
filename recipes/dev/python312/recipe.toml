@@ -5,7 +5,9 @@ description = "Object-oriented interpreted programming language, version 3.12.x"
 tar = "https://www.python.org/ftp/python/3.12.16/Python-3.12.16.tar.xz"
 blake3 = "64f6bad790874696e4b6cbcf02d5e1d6ec668044857fca97e82d9f894abc1817"
 patches = [
-    "redox.patch"
+    "redox.patch",
+    # asyncio could not be imported: relibc has no _SC_IOV_MAX
+    "redox-asyncio.patch",
 ]
 
 [build]
@@ -44,6 +46,11 @@ if [ "$TARGET" != "$COOKBOOK_HOST_TARGET" ]; then
         --with-ssl-default-suites=openssl
         ac_cv_file__dev_ptmx=no
         ac_cv_file__dev_ptc=no
+        # relibc takes a condition variable's clock but waits by CLOCK_REALTIME: every
+        # timed wait on the monotonic clock is over at once, and with it the second
+        # thread spun on the interpreter lock forever. Without it Python uses the
+        # realtime clock
+        ac_cv_func_pthread_condattr_setclock=no
     )
 else
     COOKBOOK_CONFIGURE_FLAGS=(--prefix=/usr)
@@ -65,6 +72,14 @@ if [ "$TARGET" != "$COOKBOOK_HOST_TARGET" ]; then
     CONF="$COOKBOOK_STAGE/usr/lib/$COOKBOOK_PYTHON_V/$_PYTHON_SYSCONFIGDATA_NAME.py"
     sed -i "s/sccache //g" "$CONF"
     sed -i "s|${COOKBOOK_SYSROOT}|/usr|g" "$CONF"
+    # ensurepip does not run in a cross build: install the pip it bundles (a pure
+    # Python wheel), so `python3 -m pip` and `pip3` are there
+    "${COOKBOOK_TOOLCHAIN}/usr/bin/python3.12" -m zipfile -e \
+        "${COOKBOOK_SOURCE}"/Lib/ensurepip/_bundled/pip-*.whl \
+        "${COOKBOOK_STAGE}/usr/lib/${COOKBOOK_PYTHON_V}/site-packages"
+    printf '%s\\n' '#!/usr/bin/env python3' 'import sys' \
+        'from pip._internal.cli.main import main' 'sys.exit(main())' > "${COOKBOOK_STAGE}/usr/bin/pip3"
+    chmod 755 "${COOKBOOK_STAGE}/usr/bin/pip3"
 fi
 """
 

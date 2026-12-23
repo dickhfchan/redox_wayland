@@ -4,7 +4,12 @@ description = "C asynchronous IO/event loop library"
 [source]
 tar = "https://dist.libuv.org/dist/v1.51.0/libuv-v1.51.0.tar.gz"
 blake3 = "e8b5e68bc2d0776ac4ea67df59d694fca58d5cc570c103443a2284e723d01fc2"
-patches = ["redox.patch"]
+patches = [
+    "redox.patch",
+    # Child processes get the end of their stdin: pipes for the standard streams, as a
+    # Unix socket's reader is not woken by a close, and an end for one without shutdown()
+    "redox-unix-shutdown.patch",
+]
 
 [build]
 template = "custom"
