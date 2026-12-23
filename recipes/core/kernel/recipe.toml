@@ -42,6 +42,11 @@ patches = [
     # killed program could be left to free that program's memory, asked itself to
     # unmap its files' part and spun with interrupts off: the whole system froze
     "redox-scheme-self-munmap.patch",
+    # Scheduler: a context that wakes owes at most one slice of virtual time. The
+    # clocks of the CPUs drift apart, and a scheme's handler taken to another CPU by
+    # a direct switch kept its time from the old one: with every CPU busy (Firefox)
+    # redoxfs waited up to 15 s for its turn, and everything that reads files with it
+    "redox-sched-vtime-migrate.patch",
 ]
 
 [build]

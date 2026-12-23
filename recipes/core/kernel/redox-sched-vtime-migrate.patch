@@ -1,0 +1,24 @@
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -416,12 +416,18 @@
+                 }
+                 guard.cpu_id = Some(percpu.cpu_id);
+ 
+-                let new_vtime = guard.vtime.max(run_queue.v);
+-                guard.vtime = new_vtime;
+-
+                 let weight = SCHED_PRIO_TO_WEIGHT[guard.prio] as u64;
+                 let scaled_slice = (BASE_SLICE_TICKS as u128 * SCALE) / weight as u128;
+ 
++                // Every CPU has its own virtual time, and they drift apart. A direct switch
++                // takes a context (a scheme's handler) to the caller's CPU as it is, so its
++                // vtime may come from another CPU's clock: one that was seconds ahead kept the
++                // context off a busy CPU for as long. Owe one slice at most.
++                let new_vtime = guard
++                    .vtime
++                    .clamp(run_queue.v, run_queue.v.saturating_add(scaled_slice as u64));
++                guard.vtime = new_vtime;
++
+                 if !guard.is_active {
+                     guard.is_active = true;
+                     run_queue.total_weight += weight;
