@@ -70,6 +70,9 @@ patches = [
     # one, and its own fork failed with EEXIST: the dock starts apps with a double
     # fork, so now and then a clicked app did not start
     "redox-fork-filetable-grow.patch",
+    # futex wake: no panic when another thread freed the word after seeing the store
+    # (pthread_join, which crashed the App Library while it closed)
+    "redox-futex-wake-freed.patch",
 ]
 
 [build]

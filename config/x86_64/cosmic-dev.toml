@@ -336,6 +336,8 @@ pre)
     run double-fork 60 double-fork-test
     # fork works while other threads replace shared mappings with smaller ones
     run fork-remap 60 fork-remap-test 1000
+    # A thread can be joined at the moment it ends
+    run join-race 60 join-race-test
     # A process finishes exiting while its other threads are going to sleep
     run exit-race 120 exit-race-test
     run coreutils-smoke 180 coreutils-smoke
