@@ -50,6 +50,10 @@ ngtcp2 = "binary"
 gnu-binutils = "binary"
 libmpfr = "binary"
 mpc = "binary"
+# Web browsers: Firefox (the published build) and Chrominos
+firefox = "binary"
+nspr = "binary"
+chrominos = "source"
 
 [[files]]
 path = "/usr/bin/amdgpu-cosmic-log"
@@ -101,3 +105,75 @@ data = """
 [build]
 jobs = 8
 """
+
+# Firefox: the package has the program only
+[[files]]
+path = "/usr/bin/firefox-wayland"
+mode = 0o755
+data = """
+#!/usr/bin/env bash
+# Its Wayland proxy thread does not work here; the desktop's GL is not for its use yet
+export GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1 MOZ_DISABLE_WAYLAND_PROXY=1
+export MOZ_AVOID_OPENGL_ALTOGETHER=1
+exec /usr/lib/firefox/firefox "$@"
+"""
+
+# The program it starts for its other processes (pages, network, ...): the build
+# has the placeholder "dummy" for the name, and without it every page stays empty
+[[files]]
+path = "/usr/lib/firefox/dummy"
+data = "firefox"
+symlink = true
+
+[[files]]
+path = "/usr/lib/firefox/defaults/pref/redox.js"
+data = """
+// Page processes have no sandbox on Redox
+pref("security.sandbox.content.level", 0);
+pref("dom.ipc.forkserver.enable", false);
+// Software rendering, in the main process
+pref("layers.gpu-process.enabled", false);
+pref("gfx.webrender.software", true);
+// No codecs or GPU to keep apart
+pref("media.rdd-process.enabled", false);
+pref("media.utility-process.enabled", false);
+pref("dom.ipc.processPrelaunch.enabled", false);
+pref("browser.shell.checkDefaultBrowser", false);
+pref("browser.aboutwelcome.enabled", false);
+pref("datareporting.policy.dataSubmissionEnabled", false);
+"""
+
+[[files]]
+path = "/usr/share/applications/firefox.desktop"
+data = """
+[Desktop Entry]
+Type=Application
+Name=Firefox
+GenericName=Web Browser
+Comment=Browse the web
+Exec=firefox-wayland %u
+Icon=/usr/lib/firefox/browser/chrome/icons/default/default128.png
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=false
+StartupWMClass=firefox-default
+"""
+
+# Dock favorites: cosmic-dev's and Firefox
+[[files]]
+path = "/home/root/.config/cosmic/com.system76.CosmicAppList/v1/favorites"
+data = """[
+    "firefox",
+    "com.system76.CosmicFiles",
+    "com.system76.CosmicEdit",
+    "com.system76.CosmicTerm",
+    "com.system76.CosmicViewer",
+    "com.system76.CosmicPlayer",
+    "com.system76.CosmicSettings",
+]"""
+
+# The driver tests hold the desktop back for one to two minutes: off here. To
+# run them, `echo on > /home/root/run-driver-tests` in the guest and restart.
+[[files]]
+path = "/home/root/run-driver-tests"
+data = ""

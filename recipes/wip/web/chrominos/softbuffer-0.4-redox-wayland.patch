@@ -1,0 +1,61 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -137,15 +137,15 @@
+ optional = true
+ default-features = false
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.fastrand]
++[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_family = "wasm", target_os = "windows")))'.dependencies.fastrand]
+ version = "2.0.0"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.memmap2]
++[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_family = "wasm", target_os = "windows")))'.dependencies.memmap2]
+ version = "0.9.0"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.rustix]
++[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_family = "wasm", target_os = "windows")))'.dependencies.rustix]
+ version = "1.0.1"
+ features = [
+     "fs",
+@@ -160,16 +160,16 @@
+ version = "0.2.1"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-backend]
++[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-backend]
+ version = "0.3.0"
+ features = ["client_system"]
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-client]
++[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-client]
+ version = "0.31.0"
+ optional = true
+ 
+-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-sys]
++[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_family = "wasm", target_os = "windows")))'.dependencies.wayland-sys]
+ version = "0.31.0"
+ optional = true
+ 
+--- a/src/backend_dispatch.rs
++++ b/src/backend_dispatch.rs
+@@ -249,7 +249,6 @@
+         not(any(
+             target_os = "android",
+             target_vendor = "apple",
+-            target_os = "redox",
+             target_family = "wasm",
+             target_os = "windows"
+         ))
+--- a/src/backends/mod.rs
++++ b/src/backends/mod.rs
+@@ -23,7 +23,6 @@
+     not(any(
+         target_os = "android",
+         target_vendor = "apple",
+-        target_os = "redox",
+         target_family = "wasm",
+         target_os = "windows"
+     ))

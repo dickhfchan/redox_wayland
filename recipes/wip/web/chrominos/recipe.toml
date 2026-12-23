@@ -1,0 +1,51 @@
+# Chrominos, a web browser engine and shell in Rust, as a native Wayland client
+# for cosmic-comp on Redox, with upstream's Cargo.lock and the shared Redox
+# crate patches (../../cosmic/redox-cosmic/redox-cosmic.sh).
+#
+# - redox.patch: scripts run on QuickJS (V8 is only a prebuilt library, and there
+#   is none for Redox); no AVIF images (no dav1d package); Wayland's clipboard in
+#   place of arboard's X11 one; the Wayland app id, for the .desktop file and icon.
+# - winit-0.30-redox-wayland.patch, softbuffer-0.4-redox-wayland.patch: the
+#   released crates (COSMIC uses forks) know only Orbital on Redox.
+# - openh264-sys2-redox.patch: its build script and CPU count know Redox.
+# - rquickjs-sys-redox.patch: the 64-bit Unix bindings on Redox.
+[source]
+git = "https://github.com/dickhfchan/chrominos.git"
+rev = "a97b6f0749422c62593a7dee1c8aa271a5b6297c"
+
+[build]
+template = "custom"
+dependencies = [
+    "libwayland",
+    "libxkbcommon",
+]
+script = """
+DYNAMIC_INIT
+# C code built for the host by build dependencies needs the host compiler
+HOST_TRIPLE="${COOKBOOK_HOST_TARGET//-/_}"
+export "CC_${HOST_TRIPLE}=cc" "AR_${HOST_TRIPLE}=ar" "CFLAGS_${HOST_TRIPLE}="
+
+rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox.patch"
+COSMIC="${COOKBOOK_RECIPE}/../../cosmic/redox-cosmic"
+. "${COSMIC}/redox-cosmic.sh"
+REDOX_COSMIC_EXTRA="winit:0\\.30\\.:${COOKBOOK_RECIPE}/winit-0.30-redox-wayland.patch \
+softbuffer:0\\.4\\.:${COOKBOOK_RECIPE}/softbuffer-0.4-redox-wayland.patch \
+openh264-sys2:0\\.9\\.:${COOKBOOK_RECIPE}/openh264-sys2-redox.patch \
+rquickjs-sys:0\\.15\\.:${COOKBOOK_RECIPE}/rquickjs-sys-redox.patch \
+sctk-adwaita:0\\.10\\.:${COSMIC}/sctk-adwaita-redox-no-helpers.patch" redox_cosmic ./src/Cargo.toml
+COOKBOOK_SOURCE="${PWD}/src"
+bin_name=chrominos bin_final_name=chrominos bin_flags="--package chrominos-shell --features quickjs" cookbook_cargo_build
+
+install -Dvm644 "${COOKBOOK_RECIPE}/res/chrominos.desktop" "${COOKBOOK_STAGE}/usr/share/applications/chrominos.desktop"
+install -Dvm644 "${COOKBOOK_RECIPE}/res/chrominos.svg" "${COOKBOOK_STAGE}/usr/share/icons/hicolor/scalable/apps/chrominos.svg"
+"""
+
+[package]
+description = "Chrominos web browser (Wayland)"
+dependencies = [
+    # libEGL/libGLESv2 for WebGL and WebGPU (loaded at run time)
+    "mesa",
+    "libwayland",
+    "libxkbcommon",
+]

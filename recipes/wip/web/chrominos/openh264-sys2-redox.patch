@@ -1,0 +1,40 @@
+--- a/build.rs
++++ b/build.rs
+@@ -91,6 +91,8 @@
+                 "macos" => TargetOs::Macos,
+                 "ios" => TargetOs::Ios,
+                 "linux" => TargetOs::Linux,
++                // Redox (relibc) is close enough to Linux for the C++ parts
++                "redox" => TargetOs::Linux,
+                 "android" => TargetOs::Android,
+                 "freebsd" => TargetOs::Freebsd,
+                 "dragonfly" => TargetOs::Dragonfly,
+@@ -112,7 +114,7 @@
+                 _ => panic!("Unknown target arch: {arch}"),
+             };
+             let env = match env.as_str() {
+-                "" => TargetEnv::NoEnv,
++                "" | "relibc" => TargetEnv::NoEnv,
+                 "gnu" => TargetEnv::Gnu,
+                 "msvc" => TargetEnv::Msvc,
+                 "musl" => TargetEnv::Musl,
+--- a/upstream/codec/common/src/WelsThreadLib.cpp
++++ b/upstream/codec/common/src/WelsThreadLib.cpp
+@@ -50,7 +50,7 @@
+ #include <unistd.h>
+ #ifdef __EMSCRIPTEN__
+ #include <emscripten/threading.h>
+-#elif !defined(__Fuchsia__)
++#elif !defined(__Fuchsia__) && !defined(__redox__)
+ #include <sys/sysctl.h>
+ #endif
+ #ifdef __APPLE__
+@@ -515,7 +515,7 @@
+   pInfo->ProcessorCount = emscripten_num_logical_cores();
+   return WELS_THREAD_ERROR_OK;
+ 
+-#elif defined(__Fuchsia__)
++#elif defined(__Fuchsia__) || defined(__redox__)
+ 
+   pInfo->ProcessorCount = sysconf(_SC_NPROCESSORS_ONLN);
+   return WELS_THREAD_ERROR_OK;

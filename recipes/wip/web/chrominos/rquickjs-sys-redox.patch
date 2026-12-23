@@ -1,0 +1,17 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -15,9 +15,13 @@
+ 
+ include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+ 
+-#[cfg(not(feature = "bindgen"))]
++#[cfg(all(not(feature = "bindgen"), not(target_os = "redox")))]
+ include!(concat!("bindings/", bindings_env!("TARGET"), ".rs"));
+ 
++// The same for every 64-bit Unix (glibc's and musl's are identical): QuickJS's own types
++#[cfg(all(not(feature = "bindgen"), target_os = "redox", target_pointer_width = "64"))]
++include!("bindings/x86_64-unknown-linux-gnu.rs");
++
+ #[cfg(target_pointer_width = "64")]
+ include!("inlines/ptr_64.rs");
+ 
