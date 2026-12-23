@@ -1,8 +1,23 @@
+# Chinese, Japanese and Korean text. The two static collections (regular and
+# bold, 40 MB) have the family names programs ask for ("Noto Sans CJK SC", ...);
+# each holds the forms for China, Taiwan, Hong Kong, Japan and Korea.
 [build]
 template = "custom"
 script = """
-mkdir -pv "${COOKBOOK_BUILD}"/fonts "${COOKBOOK_STAGE}/usr/share/fonts/Noto-Sans-CJK"
-wget https://github.com/notofonts/noto-cjk/releases/download/Sans2.004/02_NotoSansCJK-TTF-VF.zip
-unzip "${COOKBOOK_BUILD}"/02_NotoSansCJK-TTF-VF.zip -d "${COOKBOOK_BUILD}"/fonts
-cp -rv "${COOKBOOK_BUILD}"/fonts/Variable/TTF/* "${COOKBOOK_STAGE}/usr/share/fonts/Noto-Sans-CJK"
+DEST="${COOKBOOK_STAGE}/usr/share/fonts/Noto-Sans-CJK"
+mkdir -pv "${DEST}"
+URL=https://github.com/notofonts/noto-cjk/raw/Sans2.004
+wget -nv -O "${DEST}/NotoSansCJK-Regular.ttc" "${URL}/Sans/OTC/NotoSansCJK-Regular.ttc"
+wget -nv -O "${DEST}/NotoSansCJK-Bold.ttc" "${URL}/Sans/OTC/NotoSansCJK-Bold.ttc"
+wget -nv -O "${DEST}/LICENSE" "${URL}/LICENSE"
+(cd "${DEST}" && sha256sum -c - <<'SUMS'
+b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a  NotoSansCJK-Regular.ttc
+faa5f3656a78b2e2d450d27fe8382c778bc2b6bb5ea29c986664a6a435056ceb  NotoSansCJK-Bold.ttc
+6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2  LICENSE
+SUMS
+)
+install -Dvm644 "${COOKBOOK_RECIPE}/64-noto-sans-cjk.conf" "${COOKBOOK_STAGE}/etc/fonts/conf.d/64-noto-sans-cjk.conf"
 """
+
+[package]
+description = "Noto Sans CJK: Chinese, Japanese and Korean font"

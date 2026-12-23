@@ -54,6 +54,9 @@ mpc = "binary"
 firefox = "binary"
 nspr = "binary"
 chrominos = "source"
+# Chinese (also Japanese and Korean) and emoji, for the desktop and the browsers
+noto-sans-cjk = "source"
+noto-color-emoji = "source"
 
 [[files]]
 path = "/usr/bin/amdgpu-cosmic-log"

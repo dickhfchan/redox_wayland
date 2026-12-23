@@ -1,13 +1,12 @@
 [package]
 description = "Google Noto emoji font"
 
-[source]
-git = "https://github.com/googlefonts/noto-emoji"
-rev = "e8073ab740292f8d5f19b5de144087ac58044d06"
+# The one file: a clone of its repository is 1.5 GB
 [build]
 template = "custom"
 script = """
 DEST="${COOKBOOK_STAGE}/usr/share/fonts/Emoji/Noto"
 mkdir -pv "${DEST}"
-cp -v "${COOKBOOK_SOURCE}/fonts/NotoColorEmoji.ttf" "${DEST}"
+wget -nv -O "${DEST}/NotoColorEmoji.ttf" "https://github.com/googlefonts/noto-emoji/raw/e8073ab740292f8d5f19b5de144087ac58044d06/fonts/NotoColorEmoji.ttf"
+echo "5a953e4c2c3c650c37d9e996eae6fef08414854871e1f9a916daf4c59527f008  ${DEST}/NotoColorEmoji.ttf" | sha256sum -c -
 """
