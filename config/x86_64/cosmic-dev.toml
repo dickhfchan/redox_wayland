@@ -117,7 +117,7 @@ cosmic-workspaces > /tmp/cosmic-workspaces.log 2>&1 &
     sleep 2
 done) &
 # Driver tests that need the running session (Wayland EGL client, D-Bus)
-if [ -e /home/root/run-driver-tests ]; then
+if [ -s /home/root/run-driver-tests ]; then
     (sleep 20; driver-tests session) &
 fi
 wait
@@ -239,7 +239,7 @@ mkdir -p /tmp/run/user/0
 glib-compile-schemas /usr/share/glib-2.0/schemas/
 # Driver tests that need the display to themselves (before the compositor);
 # results on the serial console and in /home/root/driver-tests.log
-if [ -e /home/root/run-driver-tests ]; then
+if [ -s /home/root/run-driver-tests ]; then
     driver-tests pre
 fi
 # D-Bus session bus (notifications, settings daemon, single-instance apps).
@@ -262,11 +262,11 @@ data = """
 """
 
 
-# Driver tests at boot (virgl-test package), on while this file exists:
+# Driver tests at boot (virgl-test package), on while this file is not empty:
 # `rm /home/root/run-driver-tests` in the guest to boot without them.
 [[files]]
 path = "/home/root/run-driver-tests"
-data = ""
+data = "on"
 
 # driver-tests pre|session: runs the tests of one phase, each with a timeout.
 # Every line goes to the serial console (/scheme/debug, the QEMU terminal) and
@@ -338,6 +338,11 @@ pre)
     run fork-remap 60 fork-remap-test 1000
     # A thread can be joined at the moment it ends
     run join-race 60 join-race-test
+    # Timed waits go by the clock that was asked for (Firefox and Python use the monotonic one)
+    run cond-clock 60 cond-clock-test
+    run proc-limits 60 proc-limits-test
+    run fd-race 60 fd-race-test 10
+    run sched-wake 90 sched-wake-test
     # A process finishes exiting while its other threads are going to sleep
     run exit-race 120 exit-race-test
     run coreutils-smoke 180 coreutils-smoke

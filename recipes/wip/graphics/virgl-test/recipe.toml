@@ -22,6 +22,10 @@ ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/fork-race-test" "${COOKBOOK_SOURCE
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/fork-remap-test" "${COOKBOOK_SOURCE}/fork-remap-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/double-fork-test" "${COOKBOOK_SOURCE}/double-fork-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/join-race-test" "${COOKBOOK_SOURCE}/join-race-test.c" -lpthread
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/cond-clock-test" "${COOKBOOK_SOURCE}/cond-clock-test.c" -lpthread
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/proc-limits-test" "${COOKBOOK_SOURCE}/proc-limits-test.c" -lpthread
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/fd-race-test" "${COOKBOOK_SOURCE}/fd-race-test.c" -lpthread
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/sched-wake-test" "${COOKBOOK_SOURCE}/sched-wake-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/park-test" "${COOKBOOK_SOURCE}/park-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/futex-fork-test" "${COOKBOOK_SOURCE}/futex-fork-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/exit-race-test" "${COOKBOOK_SOURCE}/exit-race-test.c" -lpthread
