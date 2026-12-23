@@ -73,6 +73,19 @@ patches = [
     # futex wake: no panic when another thread freed the word after seeing the store
     # (pthread_join, which crashed the App Library while it closed)
     "redox-futex-wake-freed.patch",
+    # condition variables: timed waits go by the clock set with pthread_condattr_setclock
+    # (it was dropped, so waits on the monotonic clock were over at once and threads spun),
+    # and release the mutex even when the deadline has passed. timespec::subtract borrows
+    # a second the right way: waits that crossed one took up to 2 s too long
+    "redox-cond-clock.patch",
+    # getrlimit: the open file limit is the kernel's, not "unlimited" (Firefox's child
+    # processes close every descriptor up to it); threads may ask for stacks from
+    # 16 KiB, as on Linux (Firefox's compositor thread asks for 40 KiB)
+    "redox-limits.patch",
+    # dup2/fcntl: take the locks of the file table in the order everything else does.
+    # A thread in dup2 and one opening a file each held the lock the other wanted and
+    # both spun for good (Firefox, on closing a connection)
+    "redox-fdcntl-lock-order.patch",
 ]
 
 [build]

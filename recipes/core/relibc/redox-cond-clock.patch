@@ -1,0 +1,186 @@
+--- a/src/header/bits_timespec/mod.rs
++++ b/src/header/bits_timespec/mod.rs
+@@ -45,17 +45,10 @@
+         let delta_sec = later.tv_sec.checked_sub(earlier.tv_sec)?;
+         let delta_nsec = later.tv_nsec.checked_sub(earlier.tv_nsec)?;
+ 
+-        let time = if delta_nsec < 0 {
+-            let roundup_sec = -delta_nsec / NANOSECONDS + 1;
+-            timespec {
+-                tv_sec: delta_sec - time_t::from(roundup_sec),
+-                tv_nsec: roundup_sec * NANOSECONDS - delta_nsec,
+-            }
+-        } else {
+-            timespec {
+-                tv_sec: delta_sec + time_t::from(delta_nsec / NANOSECONDS),
+-                tv_nsec: delta_nsec % NANOSECONDS,
+-            }
++        // Borrows a second when the nanoseconds are negative
++        let time = timespec {
++            tv_sec: delta_sec + time_t::from(delta_nsec.div_euclid(NANOSECONDS)),
++            tv_nsec: delta_nsec.rem_euclid(NANOSECONDS),
+         };
+ 
+         if time.tv_sec < 0 {
+--- a/src/header/pthread/cond.rs
++++ b/src/header/pthread/cond.rs
+@@ -3,7 +3,7 @@
+ use crate::{
+     header::{
+         pthread::{PTHREAD_PROCESS_PRIVATE, PTHREAD_PROCESS_SHARED, RlctMutex, e},
+-        time::{CLOCK_REALTIME, timespec},
++        time::{CLOCK_MONOTONIC, CLOCK_REALTIME, timespec},
+     },
+     platform::types::{c_int, clockid_t, pthread_cond_t, pthread_condattr_t, pthread_mutex_t},
+ };
+@@ -78,12 +78,7 @@
+         .copied()
+         .unwrap_or_default();
+ 
+-    if attr.clock != CLOCK_REALTIME {
+-        // As monotonic clock always smaller than realtime clock, this always result in instant timeout.
+-        todo_skip!(0, "pthread_cond_init with monotonic clock");
+-    }
+-
+-    unsafe { cond.cast::<RlctCond>().write(RlctCond::new()) };
++    unsafe { cond.cast::<RlctCond>().write(RlctCond::with_clock(attr.clock)) };
+ 
+     0
+ }
+@@ -280,10 +275,8 @@
+ ///
+ /// Sets the clock attribute in the attributes object referenced by `attr`.
+ /// Upon success, returns `0`. Upon failure, an error number is returned to
+-/// indicated the error.
+-///
+-/// # Implementation
+-/// Always successful, so will never return an error number.
++/// indicated the error: `EINVAL` for a clock other than `CLOCK_REALTIME` and
++/// `CLOCK_MONOTONIC`.
+ ///
+ /// # Safety
+ /// It is undefined behaviour if `attr` is uninitialized.
+@@ -292,9 +285,14 @@
+     attr: *mut pthread_condattr_t,
+     clock_id: clockid_t,
+ ) -> c_int {
+-    // TODO return EINVAL if clock_id is invalid or a CPU-time clock
+-    (unsafe { *attr.cast::<RlctCondAttr>() }).clock = clock_id;
+-    0
++    match clock_id {
++        CLOCK_REALTIME | CLOCK_MONOTONIC => {
++            // Not `(unsafe { *attr }).clock = ...`: that sets the field of a copy
++            unsafe { (*attr.cast::<RlctCondAttr>()).clock = clock_id };
++            0
++        }
++        _ => crate::header::errno::EINVAL,
++    }
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/pthread_condattr_setpshared.html>.
+@@ -314,7 +312,7 @@
+ ) -> c_int {
+     match pshared {
+         PTHREAD_PROCESS_SHARED | PTHREAD_PROCESS_PRIVATE => {
+-            (unsafe { *attr.cast::<RlctCondAttr>() }).pshared = pshared;
++            unsafe { (*attr.cast::<RlctCondAttr>()).pshared = pshared };
+             0
+         }
+         _ => crate::header::errno::EINVAL,
+--- a/src/header/pthread/rwlock.rs
++++ b/src/header/pthread/rwlock.rs
+@@ -140,7 +140,7 @@
+         return EINVAL;
+     };
+ 
+-    (unsafe { *attr.cast::<RlctRwlockAttr>() }).pshared = pshared;
++    unsafe { (*attr.cast::<RlctRwlockAttr>()).pshared = pshared };
+     0
+ }
+ 
+--- a/src/sync/cond.rs
++++ b/src/sync/cond.rs
+@@ -28,8 +28,16 @@
+     }
+ }
+ 
++/// Set in [`Cond::prev`] when `timedwait` deadlines are on `CLOCK_MONOTONIC`.
++///
++/// `pthread_cond_t` has no room for another field, and its size is part of the ABI. Zero is
++/// `CLOCK_REALTIME`, the default, so that `PTHREAD_COND_INITIALIZER` can stay all zeros.
++const MONOTONIC: u32 = 1 << 31;
++
+ pub struct Cond {
++    /// The futex word: a sequence number, in the bits that `MONOTONIC` leaves.
+     cur: AtomicUint,
++    /// The sequence number last waited for, and the `MONOTONIC` flag, which never changes.
+     prev: AtomicUint,
+ }
+ 
+@@ -48,10 +56,30 @@
+             prev: AtomicUint::new(0),
+         }
+     }
++    /// `clock` is the one `timedwait` deadlines are on: `CLOCK_REALTIME` or `CLOCK_MONOTONIC`.
++    pub fn with_clock(clock: clockid_t) -> Self {
++        let flag = if clock == CLOCK_MONOTONIC {
++            MONOTONIC
++        } else {
++            0
++        };
++        Self {
++            cur: AtomicUint::new(0),
++            prev: AtomicUint::new(flag),
++        }
++    }
++    fn clock(&self) -> clockid_t {
++        if self.prev.load(Ordering::Relaxed) & MONOTONIC != 0 {
++            CLOCK_MONOTONIC
++        } else {
++            CLOCK_REALTIME
++        }
++    }
+     fn wake(&self, count: i32) -> Result<(), Errno> {
+-        // This is formally correct as long as we don't have more than u32::MAX threads.
++        // This is formally correct as long as we don't have more than MONOTONIC threads.
+         let prev = self.prev.load(Ordering::Relaxed);
+-        self.cur.store(prev.wrapping_add(1), Ordering::Relaxed);
++        self.cur
++            .store(prev.wrapping_add(1) & !MONOTONIC, Ordering::Relaxed);
+ 
+         crate::sync::futex_wake(&self.cur, count);
+         Ok(())
+@@ -72,15 +100,20 @@
+         let relative = match clock_id {
+             // FUTEX expect monotonic clock
+             CLOCK_MONOTONIC => timeout.clone(),
+-            CLOCK_REALTIME => timespec_realtime_to_monotonic(timeout)?,
++            CLOCK_REALTIME => match timespec_realtime_to_monotonic(timeout) {
++                // Already over. Wait all the same, until a time that is over on the monotonic
++                // clock too: the mutex has to be released, or a thread that polls like this
++                // never lets the others in.
++                Err(Errno(ETIMEDOUT)) => timespec::default(),
++                converted => converted?,
++            },
+             _ => return Err(Errno(EINVAL)),
+         };
+ 
+         self.wait_inner(mutex, Some(&relative))
+     }
+     pub fn timedwait(&self, mutex: &RlctMutex, timeout: &timespec) -> Result<(), Errno> {
+-        // TODO: The clock can be other than CLOCK_REALTIME depends on CondAttr
+-        self.clockwait(mutex, timeout, CLOCK_REALTIME)
++        self.clockwait(mutex, timeout, self.clock())
+     }
+     fn wait_inner(&self, mutex: &RlctMutex, timeout: Option<&timespec>) -> Result<(), Errno> {
+         self.wait_inner_generic(|| mutex.unlock(), || mutex.lock(), timeout)
+@@ -115,7 +148,8 @@
+         // TODO: Error checking for certain types (i.e. robust and errorcheck) of mutexes, e.g. if the
+         // mutex is not locked.
+         let current = self.cur.load(Ordering::Relaxed);
+-        self.prev.store(current, Ordering::Relaxed);
++        let flag = self.prev.load(Ordering::Relaxed) & MONOTONIC;
++        self.prev.store(current | flag, Ordering::Relaxed);
+ 
+         unlock()?;
+         let futex_r = crate::sync::futex_wait(&self.cur, current, deadline);

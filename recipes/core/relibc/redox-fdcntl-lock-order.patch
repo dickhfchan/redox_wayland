@@ -1,0 +1,37 @@
+--- a/redox-rt/src/sys.rs
++++ b/redox-rt/src/sys.rs
+@@ -724,12 +724,14 @@
+     }
+     let _siglock = tmp_disable_signals();
+ 
+-    let fd_guard = current_filetable().fd.lock();
+     let mut old_flags = None;
+     let out;
+ 
+-    {
++    // `inner`, then `fd`, as everywhere else: the other way round, this and a thread
++    // opening a file each waited for the lock the other had, spinning for good.
++    let fd_guard = {
+         let mut fdtbl_guard = current_filetable().inner.lock();
++        let fd_guard = current_filetable().fd.lock();
+ 
+         let _ = fdtbl_guard.get_fd_flags(fd)?;
+ 
+@@ -760,7 +762,8 @@
+             }
+             _ => return Err(Error::new(EINVAL)),
+         };
+-    }
++        fd_guard
++    };
+ 
+     let res = {
+         let Some(ref sync_fd) = *fd_guard else {
+@@ -776,6 +779,7 @@
+             &[cmd as u64],
+         )
+     };
++    drop(fd_guard);
+ 
+     let mut fdtbl_guard = current_filetable().inner.lock();
+ 
