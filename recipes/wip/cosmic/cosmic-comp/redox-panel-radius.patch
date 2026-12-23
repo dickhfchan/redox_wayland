@@ -1,0 +1,39 @@
+--- a/src/wayland/protocols/corner_radius.rs
++++ b/src/wayland/protocols/corner_radius.rs
+@@ -714,23 +714,19 @@
+             return;
+         };
+ 
+-        if corners.0.as_ref().is_some_and(|corners| {
+-            let half_min_dim = (padded_box.size.w.min(padded_box.size.h) / 2) as u32;
+-            corners.top_right > half_min_dim
+-                || corners.top_left > half_min_dim
+-                || corners.bottom_right > half_min_dim
+-                || corners.bottom_left > half_min_dim
+-        }) && let Some(hook) = surface_data.data_map.get::<LayerHookId>()
+-        {
+-            let hook_ref = hook.lock().unwrap();
+-            if let Some((_, obj)) = hook_ref.as_ref()
+-                && let Ok(obj) = obj.upgrade()
+-            {
+-                obj.post_error(
+-                    cosmic_corner_radius_layer_v1::Error::RadiusTooLarge as u32,
+-                    format!("{obj:?} corner radius too large"),
+-                );
+-            }
++        // A radius that does not fit is cut down, not an error. The panel sets it from the size
++        // it is about to have, which is one commit ahead of the buffer when it changes shape for
++        // a maximized window; the error disconnected it, and the desktop lost its panel and dock.
++        if let Some(mut fitted) = corners.0 {
++            let half_min_dim = (padded_box.size.w.min(padded_box.size.h) / 2).max(0) as u32;
++            fitted.top_right = fitted.top_right.min(half_min_dim);
++            fitted.top_left = fitted.top_left.min(half_min_dim);
++            fitted.bottom_right = fitted.bottom_right.min(half_min_dim);
++            fitted.bottom_left = fitted.bottom_left.min(half_min_dim);
++            *surface_data
++                .cached_state
++                .get::<CacheableCorners>()
++                .pending() = CacheableCorners(Some(fitted));
+         }
+     });
+ }

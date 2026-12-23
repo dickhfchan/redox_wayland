@@ -35,6 +35,9 @@ patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-client-log.patch"
 # Settings > Displays: the modes the display offers, switching between them, and
 # a turned screen (scale works without this)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-display-config.patch"
+# A maximized window makes the panel change shape; its corner radius could be too
+# large for one commit, which was a protocol error: panel and dock were gone
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-panel-radius.patch"
 # smithay at the locked revision, with Redox patches (Orbital EGL surface for
 # the winit backend, no dma-buf sync ioctl / eventfd, siginfo layout)
 CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
