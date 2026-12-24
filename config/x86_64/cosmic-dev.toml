@@ -353,6 +353,8 @@ pre)
     run spawn-flags 10 spawn-flags-test
     run gnu-unique 10 gnu-unique-test
     run wcsftime 10 wcsftime-test
+    # FFmpeg and GStreamer decode an MP4
+    run mp4 90 mp4-test
     # A process finishes exiting while its other threads are going to sleep
     run exit-race 120 exit-race-test
     run coreutils-smoke 180 coreutils-smoke
