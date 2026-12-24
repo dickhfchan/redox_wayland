@@ -1,0 +1,250 @@
+diff -ru a/src/header/pthread/tls.rs b/src/header/pthread/tls.rs
+--- a/src/header/pthread/tls.rs	2026-12-23 16:04:29.914078914 -0800
++++ b/src/header/pthread/tls.rs	2026-12-23 16:04:30.005433248 -0800
+@@ -135,4 +135,7 @@
+     // implementation-defined. We can choose to stop calling them or continue
+     // calling them until none are left. Both musl and glibc choose to stop
+     // calling them so we do the same.
++
++    // The thread is ending, and nothing else drops its thread-locals.
++    drop(VALUES.take());
+ }
+diff -ru a/src/ld_so/tcb.rs b/src/ld_so/tcb.rs
+--- a/src/ld_so/tcb.rs	2026-12-23 16:04:29.930073322 -0800
++++ b/src/ld_so/tcb.rs	2026-12-23 16:04:30.000782172 -0800
+@@ -1,5 +1,6 @@
+-use alloc::{boxed::Box, vec::Vec};
++use alloc::{alloc::dealloc, boxed::Box, vec::Vec};
+ use core::{
++    alloc::Layout,
+     cell::UnsafeCell,
+     mem,
+     ops::{Deref, DerefMut},
+@@ -295,11 +296,63 @@
+             dtv.resize(n, ptr::null_mut());
+ 
+             let (ptr, len, _) = dtv.into_raw_parts();
++            let (old_ptr, old_len) = (self.dtv_ptr, self.dtv_len);
+             self.dtv_ptr = ptr;
+             self.dtv_len = len;
++            unsafe { Self::free_dtv(old_ptr, old_len) };
+         }
+     }
+ 
++    /// Free a DTV that is no longer in use.
++    unsafe fn free_dtv(ptr: *mut *mut u8, len: usize) {
++        if len != 0 {
++            // The allocator goes by the pointer alone, so it does not matter that
++            // the vector's capacity is not known here.
++            unsafe { dealloc(ptr.cast(), Layout::array::<*mut u8>(len).unwrap()) };
++        }
++    }
++
++    /// Free what `__tls_get_addr` allocated for this thread: the TLS of
++    /// `dlopen`ed objects, and the DTV.
++    ///
++    /// # Safety
++    ///
++    /// The thread must have ended, or be this one and use no such thread-local
++    /// again.
++    pub unsafe fn free_dynamic_tls(&mut self) {
++        if let Some(masters) = self.masters() {
++            for (block, master) in self.dtv_mut().iter().zip(masters) {
++                if !master.is_static() && !block.is_null() {
++                    // As allocated in `__tls_get_addr`
++                    unsafe {
++                        dealloc(
++                            *block,
++                            Layout::from_size_align_unchecked(master.segment_size, 16),
++                        )
++                    };
++                }
++            }
++        }
++
++        let (ptr, len) = (self.dtv_ptr, self.dtv_len);
++        self.dtv_ptr = ptr::null_mut();
++        self.dtv_len = 0;
++        unsafe { Self::free_dtv(ptr, len) };
++    }
++
++    /// The pages mapped by [`Tcb::new`] (start and size): the ABI page, the static
++    /// TLS block and the TCB
++    pub fn mapping(&self) -> (usize, usize) {
++        let page_size = Sys::getpagesize();
++        let tcb = ptr::from_ref(self) as usize;
++        if self.tls_end as usize != tcb {
++            // Not laid out by `os_new`: only the TCB is known to be ours.
++            return (tcb, page_size);
++        }
++        let start = tcb - self.tls_len - page_size;
++        (start, tcb + page_size - start)
++    }
++
+     pub fn dtv_mut(&mut self) -> &'static mut [*mut u8] {
+         if self.dtv_len != 0 {
+             unsafe { slice::from_raw_parts_mut(self.dtv_ptr, self.dtv_len) }
+diff -ru a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+--- a/src/platform/redox/mod.rs	2026-12-23 16:04:29.932145135 -0800
++++ b/src/platform/redox/mod.rs	2026-12-23 16:04:30.106740596 -0800
+@@ -67,7 +67,7 @@
+         },
+     },
+     pthread,
+-    sync::rwlock::RwLock,
++    sync::{Mutex, rwlock::RwLock},
+ };
+ 
+ pub use redox_rt::proc::FdGuard;
+@@ -107,6 +107,32 @@
+ 
+ static CLONE_LOCK: RwLock<()> = RwLock::new(());
+ 
++/// The status fds of threads that are ending or have ended. A thread ends itself by a
++/// write to one, so it cannot close it; left open, it keeps the thread's context in the
++/// kernel, with its kernel stack. Used with [`CLONE_LOCK`] held, so that a forked child
++/// never inherits the list locked.
++static EXIT_FDS: Mutex<alloc::vec::Vec<usize>> = Mutex::new(alloc::vec::Vec::new());
++
++/// Have `status_fd`, with which the calling thread is about to end, closed some time after.
++pub fn close_after_exit(status_fd: &redox_rt::proc::FdGuardUpper) {
++    let _guard = CLONE_LOCK.read();
++    EXIT_FDS.lock().push(status_fd.as_raw_fd());
++}
++
++/// Close the status fds of the threads that have ended.
++fn close_exited() {
++    EXIT_FDS.lock().retain(|&fd| {
++        let mut status = [0; size_of::<usize>()];
++        let read = redox_rt::sys::posix_read(fd, &mut status);
++        let ended = read == Ok(status.len())
++            && usize::from_ne_bytes(status) == syscall::ContextStatus::Dead as usize;
++        if ended {
++            let _ = redox_rt::sys::close(fd);
++        }
++        !ended
++    });
++}
++
+ // TODO: close on thread exit?
+ #[thread_local]
+ static CACHED_RANDOM_FD: Cell<Option<[usize; 2]>> = Cell::new(None);
+@@ -1166,6 +1192,7 @@
+         os_specific: &mut OsSpecific,
+     ) -> Result<crate::pthread::OsTid> {
+         let _guard = CLONE_LOCK.read();
++        close_exited();
+         let res = unsafe { redox_rt::thread::rlct_clone_impl(stack, os_specific) };
+ 
+         res.map(|thread_fd| crate::pthread::OsTid { thread_fd })
+diff -ru a/src/pthread/mod.rs b/src/pthread/mod.rs
+--- a/src/pthread/mod.rs	2026-12-23 16:04:29.933463709 -0800
++++ b/src/pthread/mod.rs	2026-12-23 16:04:30.003493751 -0800
+@@ -70,6 +70,9 @@
+ bitflags::bitflags! {
+     pub struct PthreadFlags: usize {
+         const DETACHED = 1;
++        /// The thread has looked at `DETACHED` for the last time: a thread detached
++        /// after that is freed by whoever detaches it.
++        const EXITED = 2;
+     }
+ }
+ 
+@@ -210,17 +213,13 @@
+         push(new_thread_shim as *const () as usize);
+     }
+ 
+-    let Ok(os_tid) = (unsafe { Sys::rlct_clone(stack, &mut new_tcb.os_specific) }) else {
++    if unsafe { Sys::rlct_clone(stack, &mut new_tcb.os_specific) }.is_err() {
+         return Err(Errno(EAGAIN));
+-    };
++    }
+     core::mem::forget(stack_raii);
+ 
+     let _ = synchronization_mutex.lock();
+ 
+-    OS_TID_TO_PTHREAD
+-        .lock()
+-        .insert(os_tid, ForceSendSync(new_tcb));
+-
+     Ok(&raw const new_tcb.pthread as *mut _)
+ }
+ 
+@@ -252,7 +251,15 @@
+ 
+     unsafe { tcb.copy_masters() }.unwrap();
+ 
+-    unsafe { tcb.pthread.os_tid.get().write(Sys::current_os_tid()) };
++    let os_tid = Sys::current_os_tid();
++    unsafe { tcb.pthread.os_tid.get().write(os_tid) };
++
++    // Done here and not by the creator: a detached thread may end, and take itself off
++    // the list, before the creator runs again. The entry that the creator then added
++    // was never removed, and `exit` read the thread's unmapped TCB.
++    OS_TID_TO_PTHREAD
++        .lock()
++        .insert(os_tid, ForceSendSync(ptr::from_mut(tcb)));
+ 
+     unsafe { (&*synchronization_mutex).manual_unlock() };
+ 
+@@ -289,9 +296,16 @@
+ }
+ 
+ pub unsafe fn detach(thread: &Pthread) -> Result<(), Errno> {
+-    thread
++    let flags = thread
+         .flags
+         .fetch_or(PthreadFlags::DETACHED.bits(), Ordering::AcqRel);
++    let flags = PthreadFlags::from_bits_retain(flags);
++
++    if flags.contains(PthreadFlags::EXITED) && !flags.contains(PthreadFlags::DETACHED) {
++        // It ended as a joinable thread, and nobody can join it any more.
++        thread.waitval.wait();
++        unsafe { dealloc_thread(thread) };
++    }
+     Ok(())
+ }
+ 
+@@ -324,10 +338,15 @@
+     let status_fd = {
+         let _guard = redox_rt::signal::tmp_disable_signals();
+         let thread_fd = RtTcb::current().thread_fd();
+-        thread_fd.dup_into_upper(b"status").unwrap()
++        let status_fd = thread_fd.dup_into_upper(b"status").unwrap();
++        crate::platform::sys::close_after_exit(&status_fd);
++        status_fd
+     };
+ 
+-    if this.flags.load(Ordering::Acquire) & PthreadFlags::DETACHED.bits() != 0 {
++    let flags = this
++        .flags
++        .fetch_or(PthreadFlags::EXITED.bits(), Ordering::AcqRel);
++    if flags & PthreadFlags::DETACHED.bits() != 0 {
+         // When detached, the thread state no longer makes any sense, and can immediately be
+         // deallocated.
+         unsafe { dealloc_thread(this) };
+@@ -343,6 +362,11 @@
+     unsafe { Sys::exit_thread(stack_base.cast(), stack_size) }
+ }
+ 
++/// Free the state of a thread: its thread-locals, its thread fd (which keeps the
++/// kernel's side of it, with its kernel stack) and its TCB, `thread` included.
++///
++/// A detached thread does this itself, just before it exits: from here on it must
++/// not use a thread-local (`errno` is one).
+ unsafe fn dealloc_thread(thread: &Pthread) {
+     // TODO: How should this be handled on Linux?
+     unsafe {
+@@ -352,8 +376,11 @@
+     unsafe {
+         let tcb = thread.tcb_selfref.get().read();
+         if !tcb.is_null() {
++            (*tcb).free_dynamic_tls();
++            drop((*(*tcb).generic.os_specific.thr_fd.get()).take());
++            let (start, size) = (*tcb).mapping();
+             loop {
+-                match syscall::funmap(tcb as usize, syscall::PAGE_SIZE) {
++                match syscall::funmap(start, size) {
+                     Ok(_) => break,
+                     // might be not guarded by tmp_disable_signals()
+                     Err(syscall::Error { errno: EINTR }) => continue,

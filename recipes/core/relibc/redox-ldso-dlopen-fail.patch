@@ -1,0 +1,43 @@
+diff -ru a/src/ld_so/linker.rs b/src/ld_so/linker.rs
+--- a/src/ld_so/linker.rs	2026-12-23 16:04:29.894965934 -0800
++++ b/src/ld_so/linker.rs	2026-12-23 16:04:29.995729961 -0800
+@@ -663,7 +663,8 @@
+         let mut new_objects = Vec::new();
+         let mut objects_data = Vec::new();
+         let mut tcb_masters = Vec::new();
+-        let loaded_dso = self.load_objects_recursive(
++        let next_tls_module_id = self.next_tls_module_id;
++        let loaded = self.load_objects_recursive(
+             path,
+             runpath,
+             base_addr,
+@@ -673,7 +674,28 @@
+             &mut tcb_masters,
+             None,
+             scope,
+-        )?;
++        );
++        let loaded_dso = match loaded {
++            Ok(loaded_dso) => loaded_dso,
++            Err(err) => {
++                // A dependency is missing or broken: forget the objects loaded
++                // before it.
++                drop(new_objects);
++                if dlopened {
++                    // Their masters are dropped too, and a module ID is an index
++                    // in the list of masters: with the IDs used up, the next
++                    // object with TLS would get the wrong image or none.
++                    self.next_tls_module_id = next_tls_module_id;
++                }
++                if let Scope::Global { ref mut objs } = *GLOBAL_SCOPE.write() {
++                    // Symbol lookups expect every object in the scope to exist.
++                    objs.retain(|obj| obj.strong_count() != 0);
++                }
++                _r_debug.lock().state = RTLDState::RtConsistent;
++                _dl_debug_state();
++                return Err(err);
++            }
++        };
+ 
+         unsafe {
+             if !dlopened {

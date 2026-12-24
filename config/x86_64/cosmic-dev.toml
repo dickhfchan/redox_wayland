@@ -343,6 +343,12 @@ pre)
     run proc-limits 60 proc-limits-test
     run fd-race 60 fd-race-test 10
     run sched-wake 90 sched-wake-test
+    # The thread-locals of a dlopen'ed library work in every thread (libEGL in Chrominos)
+    run dlopen-tls 30 dlopen-tls-test
+    # ... also after a dlopen that failed
+    run dlopen-fail 30 dlopen-fail-test
+    # Threads that ended leave no memory behind
+    run thread-leak 60 thread-leak-test
     run rusage 10 rusage-test
     run spawn-flags 10 spawn-flags-test
     run gnu-unique 10 gnu-unique-test

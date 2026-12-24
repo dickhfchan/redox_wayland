@@ -86,6 +86,18 @@ patches = [
     # A thread in dup2 and one opening a file each held the lock the other wanted and
     # both spun for good (Firefox, on closing a connection)
     "redox-fdcntl-lock-order.patch",
+    # ld.so: one list of the loaded objects' TLS images for the process instead of one per
+    # thread. A library loaded with dlopen by one thread was unknown to the others, and
+    # __tls_get_addr gave them NULL (a Chrominos page after another page had loaded libEGL)
+    "redox-ldso-process-tls.patch",
+    # dlopen: a load that fails (a missing dependency) gives back its TLS module IDs and
+    # leaves the global scope. The next library with thread-locals got NULL or another
+    # one's, and symbol lookups panicked on the unloaded object
+    "redox-ldso-dlopen-fail.patch",
+    # A thread that ended frees its thread-locals, its DTV and its fds, also when it is
+    # detached after it ended; only the TCB was freed. Threads enter the thread list
+    # themselves: a detached one could end before its creator listed it, and exit crashed
+    "redox-thread-exit-free.patch",
     # getrusage: all zero (the kernel does not tell) instead of success with the caller's
     # struct left uninitialised, and EINVAL for an unknown `who`
     "redox-getrusage.patch",

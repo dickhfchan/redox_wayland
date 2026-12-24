@@ -1,0 +1,93 @@
+diff -ru a/src/ld_so/tcb.rs b/src/ld_so/tcb.rs
+--- a/src/ld_so/tcb.rs	2026-12-23 11:36:49.737057972 -0800
++++ b/src/ld_so/tcb.rs	2026-12-23 11:36:49.795245769 -0800
+@@ -1,10 +1,10 @@
+-use alloc::vec::Vec;
++use alloc::{boxed::Box, vec::Vec};
+ use core::{
+     cell::UnsafeCell,
+     mem,
+     ops::{Deref, DerefMut},
+     ptr, slice,
+-    sync::atomic::AtomicBool,
++    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+ };
+ use generic_rt::GenericTcb;
+ 
+@@ -48,6 +48,14 @@
+     }
+ }
+ 
++/// The masters of every object with TLS in the process, indexed by TLS module
++/// ID - 1; null until the dynamic linker has loaded the program.
++///
++/// Module IDs are process-wide, so the list is too. A list is never changed or
++/// freed once published, so that `__tls_get_addr` can read it without a lock;
++/// adding to it publishes a longer copy.
++static PROCESS_MASTERS: AtomicPtr<Vec<Master>> = AtomicPtr::new(ptr::null_mut());
++
+ #[cfg(target_os = "linux")]
+ pub type OsSpecific = ();
+ 
+@@ -148,13 +156,19 @@
+         }
+     }
+ 
+-    /// The initial images for TLS
+-    pub fn masters(&self) -> Option<&'static mut [Master]> {
++    /// The initial images for TLS: those of the process or, in a program without
++    /// a dynamic linker, the one this TCB was set up with
++    pub fn masters(&self) -> Option<&'static [Master]> {
++        let process_masters = PROCESS_MASTERS.load(Ordering::Acquire);
++        if !process_masters.is_null() {
++            return Some(unsafe { &*process_masters }.as_slice());
++        }
++
+         if self.masters_ptr.is_null() || self.masters_len == 0 {
+             None
+         } else {
+             Some(unsafe {
+-                slice::from_raw_parts_mut(
++                slice::from_raw_parts(
+                     self.masters_ptr,
+                     self.masters_len / mem::size_of::<Master>(),
+                 )
+@@ -205,22 +219,23 @@
+         Ok(())
+     }
+ 
+-    /// The initial images for TLS
+-    pub unsafe fn append_masters(&mut self, mut new_masters: Vec<Master>) {
+-        if self.masters_ptr.is_null() {
+-            self.masters_ptr = new_masters.as_mut_ptr();
+-            self.masters_len = new_masters.len() * mem::size_of::<Master>();
+-            mem::forget(new_masters);
+-        } else {
+-            // XXX: [`Vec::from_raw_parts`] cannot be used here as the masters were originally
+-            // allocated by the ld.so allocator and that would violate that function's invariants.
+-            let mut masters = self.masters().unwrap().to_vec();
+-            masters.extend(new_masters);
+-
+-            self.masters_ptr = masters.as_mut_ptr();
+-            self.masters_len = masters.len() * mem::size_of::<Master>();
+-            mem::forget(masters);
++    /// Add the initial TLS images of newly loaded objects, for all threads: also
++    /// for those that are already running, and those that they start.
++    ///
++    /// # Safety
++    ///
++    /// The caller must hold the linker lock (or be the only thread), and add the
++    /// masters in the order of their TLS module IDs.
++    pub unsafe fn append_masters(&mut self, new_masters: Vec<Master>) {
++        if new_masters.is_empty() {
++            return;
+         }
++
++        let mut masters = self.masters().unwrap_or_default().to_vec();
++        masters.extend(new_masters);
++
++        // The old list is leaked: another thread may be reading it.
++        PROCESS_MASTERS.store(Box::into_raw(Box::new(masters)), Ordering::Release);
+     }
+ 
+     /// Activate TLS

@@ -29,7 +29,22 @@ ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/sched-wake-test" "${COOKBOOK_SOURC
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/park-test" "${COOKBOOK_SOURCE}/park-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/futex-fork-test" "${COOKBOOK_SOURCE}/futex-fork-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/exit-race-test" "${COOKBOOK_SOURCE}/exit-race-test.c" -lpthread
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/dlopen-tls-test" "${COOKBOOK_SOURCE}/dlopen-tls-test.c" -lpthread
 mkdir -p "${COOKBOOK_STAGE}/usr/lib/dlopen-tls-test"
+for i in 1 2; do
+    ${CC} -O2 -Wall -fPIC -shared -DLIB_ID=$((1000 + i)) "${COOKBOOK_SOURCE}/dlopen-tls-lib.c" \
+        -o "${COOKBOOK_STAGE}/usr/lib/dlopen-tls-test/libdlopen-tls-$i.so"
+done
+${CC} -O2 -Wall -fPIC -shared -DLIB_ID=1003 -DPAD=65536 "${COOKBOOK_SOURCE}/dlopen-tls-lib.c" \
+    -o "${COOKBOOK_STAGE}/usr/lib/dlopen-tls-test/libdlopen-tls-3.so"
+# A library that cannot be loaded: what it needs is not installed
+echo 'int dlopen_tls_missing(void) { return 0; }' > dlopen-tls-missing.c
+${CC} -shared -fPIC -Wl,-soname,libdlopen-tls-missing.so dlopen-tls-missing.c -o libdlopen-tls-missing.so
+${CC} -O2 -Wall -fPIC -shared -DLIB_ID=1004 "${COOKBOOK_SOURCE}/dlopen-tls-lib.c" \
+    -Wl,--no-as-needed ./libdlopen-tls-missing.so \
+    -o "${COOKBOOK_STAGE}/usr/lib/dlopen-tls-test/libdlopen-tls-broken.so"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/dlopen-fail-test" "${COOKBOOK_SOURCE}/dlopen-fail-test.c"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/thread-leak-test" "${COOKBOOK_SOURCE}/thread-leak-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/rusage-test" "${COOKBOOK_SOURCE}/rusage-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-flags-test" "${COOKBOOK_SOURCE}/spawn-flags-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/wcsftime-test" "${COOKBOOK_SOURCE}/wcsftime-test.c"
