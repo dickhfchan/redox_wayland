@@ -1,0 +1,21 @@
+# Programming tests of Python, Node.js and Rust, each with its standard library and three
+# common libraries: `lang-test` in the guest, or `lang-test python|node|rust` for one.
+# After a change in files/, `make c.lang-test` first: the cookbook does not look there.
+# npm and Cargo fetch and build their libraries in the guest (this needs the network).
+[package]
+description = "Python, Node.js and Rust programs with common libraries, as a test"
+dependencies = [
+    "python312",
+    "python3-numpy",
+    "python3-pandas",
+    "python3-requests",
+]
+
+[build]
+template = "custom"
+script = """
+mkdir -p "${COOKBOOK_STAGE}/usr/bin" "${COOKBOOK_STAGE}/usr/share/lang-test"
+cp -r "${COOKBOOK_RECIPE}/files/python" "${COOKBOOK_RECIPE}/files/node" "${COOKBOOK_RECIPE}/files/rust" \
+    "${COOKBOOK_STAGE}/usr/share/lang-test/"
+install -m 0755 "${COOKBOOK_RECIPE}/files/lang-test.sh" "${COOKBOOK_STAGE}/usr/bin/lang-test"
+"""
