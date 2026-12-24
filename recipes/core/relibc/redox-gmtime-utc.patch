@@ -1,0 +1,45 @@
+diff -ruN a/src/header/time/mod.rs b/src/header/time/mod.rs
+--- a/src/header/time/mod.rs	2026-12-24 14:36:10.752644785 -0800
++++ b/src/header/time/mod.rs	2026-12-24 14:36:10.709198380 -0800
+@@ -345,6 +345,9 @@
+ /// The caller is required to ensure that:
+ /// * `timer` is a valid pointer
+ /// * `result` is convertible to an [`Out<tm>`].
++///
++/// # Errors
++/// Returns a null pointer and sets `errno` to `EOVERFLOW` when the year is out of range.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn gmtime_r(timer: *const time_t, result: *mut tm) -> *mut tm {
+     // SAFETY: the caller is required to ensure that `timer` is a valid pointer.
+@@ -354,7 +357,10 @@
+     // to an `Out<tm>`.
+     let result_out = unsafe { Out::nonnull(result) };
+ 
+-    let _ = get_localtime(timer_val, result_out);
++    if get_time_in(Tz::UTC, timer_val, result_out).0.is_none() {
++        platform::ERRNO.set(EOVERFLOW);
++        return ptr::null_mut();
++    }
+     result
+ }
+ 
+@@ -813,11 +819,17 @@
+ #[inline(always)]
+ fn get_localtime(
+     timer: time_t,
+-    mut result: Out<tm>,
++    result: Out<tm>,
+ ) -> (Option<DateTime<Tz>>, Option<DateTime<Tz>>) {
+     // POSIX TODO
+-    let tz = time_zone().unwrap_or(Tz::UTC);
++    get_time_in(time_zone().unwrap_or(Tz::UTC), timer, result)
++}
+ 
++fn get_time_in(
++    tz: Tz,
++    timer: time_t,
++    mut result: Out<tm>,
++) -> (Option<DateTime<Tz>>, Option<DateTime<Tz>>) {
+     // Convert UTC time to local time
+     let (std_time, dst_time) = match tz.timestamp_opt(timer, 0) {
+         MappedLocalTime::Single(t) => (Some(t), None),

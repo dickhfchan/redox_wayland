@@ -118,6 +118,9 @@ patches = [
     # F_GETFL called the write end of a pipe read-only: Node.js wrote nothing to its standard
     # output when that was a pipe
     "redox-pipe-write-mode.patch",
+    # gmtime gave local time, hours off with TZ set, and without TZ each call resolved
+    # /etc/localtime. A year out of range is EOVERFLOW, not success with nothing written
+    "redox-gmtime-utc.patch",
 ]
 
 [build]
