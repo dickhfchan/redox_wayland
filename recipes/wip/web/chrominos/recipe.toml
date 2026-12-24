@@ -38,7 +38,9 @@ COOKBOOK_SOURCE="${PWD}/src"
 bin_name=chrominos bin_final_name=chrominos bin_flags="--package chrominos-shell --features quickjs" cookbook_cargo_build
 
 install -Dvm644 "${COOKBOOK_RECIPE}/res/chrominos.desktop" "${COOKBOOK_STAGE}/usr/share/applications/chrominos.desktop"
-install -Dvm644 "${COOKBOOK_RECIPE}/res/chrominos.svg" "${COOKBOOK_STAGE}/usr/share/icons/hicolor/scalable/apps/chrominos.svg"
+for size in 16 24 32 48 64 128 256; do
+    install -Dvm644 "${COOKBOOK_RECIPE}/res/icons/chrominos-${size}.png" "${COOKBOOK_STAGE}/usr/share/icons/hicolor/${size}x${size}/apps/chrominos.png"
+done
 """
 
 [package]

@@ -179,11 +179,12 @@ StartupNotify=false
 StartupWMClass=firefox-default
 """
 
-# Dock favorites: cosmic-dev's and Firefox
+# Dock favorites: cosmic-dev's and the web browsers
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicAppList/v1/favorites"
 data = """[
     "firefox",
+    "chrominos",
     "com.system76.CosmicFiles",
     "com.system76.CosmicEdit",
     "com.system76.CosmicTerm",
