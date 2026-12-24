@@ -1,0 +1,657 @@
+diff --git a/netstack/src/port_set.rs b/netstack/src/port_set.rs
+index 88011ec..2fcc306 100644
+--- a/netstack/src/port_set.rs
++++ b/netstack/src/port_set.rs
+@@ -21,21 +21,16 @@ impl PortSet {
+     }
+ 
+     pub fn get_port(&mut self) -> Option<u16> {
+-        if self.ports.len() >= self.range as usize {
+-            return None;
+-        }
+-
+-        let port = loop {
+-            if let Entry::Vacant(entry) = self.ports.entry(self.next) {
++        // Ports outside the range can be claimed too, so there may be none free in it
++        for _ in 0..self.range {
++            let port = self.from + self.next;
++            self.next = (self.next + 1) % self.range;
++            if let Entry::Vacant(entry) = self.ports.entry(port) {
+                 entry.insert(1);
+-                let port = self.from + self.next;
+-                self.next = self.next.wrapping_add(1);
+-                break port;
++                return Some(port);
+             }
+-            self.next = self.next.wrapping_add(1);
+-        };
+-
+-        Some(port)
++        }
++        None
+     }
+ 
+     pub fn claim_port(&mut self, port: u16) -> bool {
+@@ -60,3 +55,31 @@ impl PortSet {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::PortSet;
++
++    #[test]
++    fn a_released_port_can_be_had_again() {
++        let mut ports = PortSet::new(100, 102).unwrap();
++        for _ in 0..10 {
++            let port = ports.get_port().unwrap();
++            assert!((100..=102).contains(&port));
++            ports.release_port(port);
++        }
++    }
++
++    #[test]
++    fn every_port_is_given_once() {
++        let mut ports = PortSet::new(100, 102).unwrap();
++        assert!(ports.claim_port(101));
++        assert!(ports.claim_port(7));
++        assert_eq!(ports.get_port(), Some(100));
++        assert_eq!(ports.get_port(), Some(102));
++        assert_eq!(ports.get_port(), None);
++        assert!(!ports.claim_port(100));
++        ports.release_port(101);
++        assert_eq!(ports.get_port(), Some(101));
++    }
++}
+diff --git a/netstack/src/router/mod.rs b/netstack/src/router/mod.rs
+index 3cfd0a2..1a5f897 100644
+--- a/netstack/src/router/mod.rs
++++ b/netstack/src/router/mod.rs
+@@ -4,7 +4,7 @@ use std::rc::Rc;
+ use smoltcp::phy::{Device, DeviceCapabilities, Medium};
+ use smoltcp::storage::PacketMetadata;
+ use smoltcp::time::Instant;
+-use smoltcp::wire::IpAddress;
++use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
+ 
+ use self::route_table::RouteTable;
+ use crate::link::DeviceList;
+@@ -19,6 +19,8 @@ pub struct Router {
+     tx_buffer: PacketBuffer,
+     devices: Rc<RefCell<DeviceList>>,
+     route_table: Rc<RefCell<RouteTable>>,
++    /// TCP ports that programs listen on, and how many more connections each can hold
++    listeners: Vec<(u16, usize)>,
+ }
+ 
+ impl Router {
+@@ -36,6 +38,40 @@ impl Router {
+             tx_buffer,
+             devices,
+             route_table,
++            listeners: Vec::new(),
++        }
++    }
++
++    pub fn set_listeners(&mut self, listeners: Vec<(u16, usize)>) {
++        self.listeners = listeners;
++    }
++
++    /// Whether this asks for a connection to a program that listens, but has as many waiting
++    /// already as it can hold. Such a packet is ignored: the client tries again a little
++    /// later, while an answer that no socket is there would tell it to give up.
++    fn has_no_room(listeners: &mut [(u16, usize)], packet: &[u8]) -> bool {
++        let Ok(packet) = Ipv4Packet::new_checked(packet) else {
++            return false;
++        };
++        if packet.next_header() != IpProtocol::Tcp {
++            return false;
++        }
++        let Ok(tcp) = TcpPacket::new_checked(packet.payload()) else {
++            return false;
++        };
++        if !tcp.syn() || tcp.ack() {
++            return false;
++        }
++        match listeners
++            .iter_mut()
++            .find(|(port, _)| *port == tcp.dst_port())
++        {
++            Some((_, 0)) => true,
++            Some((_, room)) => {
++                *room -= 1;
++                false
++            }
++            None => false,
+         }
+     }
+ 
+@@ -63,6 +99,9 @@ impl Router {
+                 let Some(buf) = dev.recv(now) else {
+                     break;
+                 };
++                if Self::has_no_room(&mut self.listeners, buf) {
++                    continue;
++                }
+ 
+                 self.rx_buffer
+                     .enqueue(buf.len(), ())
+diff --git a/netstack/src/scheme/mod.rs b/netstack/src/scheme/mod.rs
+index 9aec7d4..30ab93e 100644
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -244,6 +244,7 @@ impl Smolnetd {
+     fn poll(&mut self) -> Result<Duration> {
+         let timeout = {
+             let mut iter_limit = 10usize;
++            let listening = self.tcp_scheme.scheme.listening_ports();
+             let mut iface = self.iface.borrow_mut();
+             let mut socket_set = self.socket_set.borrow_mut();
+ 
+@@ -254,6 +255,15 @@ impl Smolnetd {
+                 }
+                 iter_limit -= 1;
+ 
++                let listeners = listening.iter().map(|&port| {
++                    let room = socket_set.iter().filter(|(_, socket)| {
++                        matches!(socket, smoltcp::socket::Socket::Tcp(tcp)
++                            if tcp.is_listening() && tcp.listen_endpoint().port == port)
++                    });
++                    (port, room.count())
++                });
++                let listeners = listeners.collect();
++                self.router_device.get_mut().set_listeners(listeners);
+                 self.router_device.get_mut().poll(timestamp);
+ 
+                 // TODO: Check what if the bool returned by poll can be useful
+@@ -485,6 +495,8 @@ where
+         let cur_time = libredox::call::clock_gettime(flag::CLOCK_MONOTONIC)
+             .map_err(|e| Error::from_syscall_error(e.into(), "Can't get time"))?;
+ 
++        self.scheme.remove_closed_sockets();
++
+         // Notify non-blocking sockets
+         let scheme = &mut self.scheme;
+         let state = &mut self.state;
+@@ -495,6 +507,7 @@ where
+             };
+             let events = {
+                 let mut socket_set = scheme.socket_set.borrow_mut();
++                file.take_from_backlog(&socket_set, &mut scheme.ref_counts);
+                 file.events(&mut socket_set)
+             };
+             if events > 0 {
+diff --git a/netstack/src/scheme/socket.rs b/netstack/src/scheme/socket.rs
+index 8b153f6..f643448 100644
+--- a/netstack/src/scheme/socket.rs
++++ b/netstack/src/scheme/socket.rs
+@@ -6,6 +6,7 @@ use std::marker::PhantomData;
+ use std::ops::{Deref, DerefMut};
+ use std::rc::Rc;
+ use std::str;
++use std::time::{Duration, Instant};
+ 
+ use libredox::flag::CLOCK_MONOTONIC;
+ use libredox::protocol::SocketCall;
+@@ -55,6 +56,11 @@ pub struct SocketFile<DataT> {
+     write_timeout: Option<TimeSpec>,
+     pub read_enabled: bool,
+     pub write_enabled: bool,
++    /// There was a connection, so if there is none now it was lost
++    pub was_connected: bool,
++    /// More sockets listening on the same port: each can take one connection until it is
++    /// accepted, and a client that finds none is refused
++    backlog: Vec<SocketHandle>,
+ }
+ 
+ impl<DataT> SocketFile<DataT> {
+@@ -69,6 +75,8 @@ impl<DataT> SocketFile<DataT> {
+             socket_handle: self.socket_handle,
+             read_enabled: self.read_enabled,
+             write_enabled: self.write_enabled,
++            was_connected: self.was_connected,
++            backlog: Vec::new(),
+             data,
+         }
+     }
+@@ -83,6 +91,8 @@ impl<DataT> SocketFile<DataT> {
+             write_timeout: None,
+             read_enabled: true,
+             write_enabled: true,
++            was_connected: false,
++            backlog: Vec::new(),
+             socket_handle,
+             data,
+         }
+@@ -123,6 +133,36 @@ where
+         }
+     }
+ 
++    /// Has a listening file whose socket got no connection use one of its backlog that did
++    pub fn take_from_backlog(
++        &mut self,
++        socket_set: &SocketSet,
++        ref_counts: &mut BTreeMap<SocketHandle, usize>,
++    ) where
++        SocketT: AnySocket<'static>,
++    {
++        let SchemeFile::Socket(file) = self else {
++            return;
++        };
++        let got_connection =
++            |handle: SocketHandle| socket_set.get::<SocketT>(handle).got_connection();
++        if file.backlog.is_empty()
++            || got_connection(file.socket_handle)
++            || ref_counts.get(&file.socket_handle) != Some(&1)
++        {
++            return;
++        }
++        if let Some(other) = file
++            .backlog
++            .iter_mut()
++            .find(|other| got_connection(**other))
++        {
++            ref_counts.remove(&file.socket_handle);
++            ref_counts.insert(*other, 1);
++            ::std::mem::swap(&mut file.socket_handle, other);
++        }
++    }
++
+     pub fn events(&mut self, socket_set: &mut SocketSet) -> usize
+     where
+         SocketT: AnySocket<'static>,
+@@ -133,14 +173,16 @@ where
+             events,
+             ref mut read_notified,
+             ref mut write_notified,
++            ref mut was_connected,
+             ref data,
+             ..
+         }) = self
+         {
+             let socket = socket_set.get_mut::<SocketT>(socket_handle);
++            *was_connected |= socket.is_connected();
+ 
+             if events & syscall::EVENT_READ.bits() == syscall::EVENT_READ.bits()
+-                && (socket.can_recv(data) || !socket.may_recv())
++                && socket.read_ready(data)
+             {
+                 if !*read_notified {
+                     *read_notified = true;
+@@ -151,7 +193,7 @@ where
+             }
+ 
+             if events & syscall::EVENT_WRITE.bits() == syscall::EVENT_WRITE.bits()
+-                && socket.can_send()
++                && socket.write_ready(data)
+             {
+                 if !*write_notified {
+                     *write_notified = true;
+@@ -170,6 +212,31 @@ pub type DupResult<T> = Option<(
+     Option<(SocketHandle, <T as SchemeSocket>::DataT)>,
+ )>;
+ 
++/// Connections a listening socket holds until they are accepted, besides the first
++const BACKLOG: usize = 15;
++
++/// How far a socket is that no program has open any more
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum Closing {
++    /// Still has something to send, or waits for the other side
++    Busy,
++    /// Both sides are done, but the last acknowledgement may still have to go out
++    Finishing,
++    Done,
++}
++
++struct ClosingSocket {
++    socket_handle: SocketHandle,
++    finishing: bool,
++    /// Removed then, whatever its state
++    deadline: Instant,
++}
++
++/// How long the other side has to finish a connection that was closed here
++const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
++/// How long a finished connection stays for its last acknowledgement
++const FINISH_TIMEOUT: Duration = Duration::from_millis(100);
++
+ pub trait SchemeSocket
+ where
+     Self: ::std::marker::Sized,
+@@ -186,6 +253,37 @@ where
+     fn can_recv(&mut self, data: &Self::DataT) -> bool;
+     fn may_recv(&self) -> bool;
+ 
++    fn is_connected(&self) -> bool {
++        false
++    }
++
++    /// For a listening socket: there is a connection to accept
++    fn got_connection(&self) -> bool {
++        false
++    }
++
++    /// Whether a read (on a listening socket, an accept) would not block: there is data,
++    /// or there never will be.
++    fn read_ready(&mut self, data: &Self::DataT) -> bool {
++        self.can_recv(data) || !self.may_recv()
++    }
++
++    /// Called when the last file of the socket is closed, and then after every poll until it
++    /// says `Done`: closes the connection the way the protocol wants it.
++    fn close_gracefully(&mut self) -> Closing {
++        Closing::Done
++    }
++
++    /// Whether a write would not block: there is room, or it would fail
++    fn write_ready(&self, _data: &Self::DataT) -> bool {
++        self.can_send()
++    }
++
++    /// For a file that listens: one more socket that does
++    fn listen_again(_sockets: &mut SocketSet, _data: &Self::DataT) -> Option<SocketHandle> {
++        None
++    }
++
+     fn hop_limit(&self) -> u8;
+     fn set_hop_limit(&mut self, hop_limit: u8);
+ 
+@@ -280,7 +378,8 @@ where
+     SocketT: SchemeSocket + AnySocket<'static>,
+ {
+     pub handles: HandleMap<Handle<SocketT>>,
+-    ref_counts: BTreeMap<SocketHandle, usize>,
++    pub ref_counts: BTreeMap<SocketHandle, usize>,
++    closing: Vec<ClosingSocket>,
+     context: Context,
+     pub socket_set: Rc<RefCell<SocketSet>>,
+     pub scheme_file: Socket,
+@@ -302,6 +401,7 @@ where
+         let mut scheme = SocketScheme {
+             handles: HandleMap::new(),
+             ref_counts: BTreeMap::new(),
++            closing: Vec::new(),
+             socket_set,
+             scheme_data: SocketT::new_scheme_data(),
+             scheme_file,
+@@ -313,6 +413,43 @@ where
+         Ok(scheme)
+     }
+ 
++    /// What was written still has to reach the other side, and that the connection ended: the
++    /// socket goes when that is done
++    fn close_socket(
++        socket_set: &mut SocketSet,
++        closing: &mut Vec<ClosingSocket>,
++        socket_handle: SocketHandle,
++    ) {
++        let socket = socket_set.get_mut::<SocketT>(socket_handle);
++        if socket.close_gracefully() == Closing::Done {
++            socket_set.remove(socket_handle);
++        } else {
++            closing.push(ClosingSocket {
++                socket_handle,
++                finishing: false,
++                deadline: Instant::now() + CLOSE_TIMEOUT,
++            });
++        }
++    }
++
++    /// Removes the closed sockets whose connection has ended
++    pub fn remove_closed_sockets(&mut self) {
++        let mut socket_set = self.socket_set.borrow_mut();
++        self.closing.retain_mut(|closing| {
++            let socket = socket_set.get_mut::<SocketT>(closing.socket_handle);
++            let state = socket.close_gracefully();
++            if state == Closing::Finishing && !closing.finishing {
++                closing.finishing = true;
++                closing.deadline = Instant::now() + FINISH_TIMEOUT;
++            }
++            let keep = state != Closing::Done && Instant::now() < closing.deadline;
++            if !keep {
++                socket_set.remove(closing.socket_handle);
++            }
++            keep
++        });
++    }
++
+     pub fn handle_block(&mut self, op: &Op) -> SyscallResult<Option<TimeSpec>> {
+         let fd = op.file_id().expect("op is not fd based request");
+         let (read_timeout, write_timeout) = {
+@@ -590,6 +727,14 @@ where
+                 &self.context,
+             )?;
+ 
++            let mut backlog = Vec::new();
++            while backlog.len() < BACKLOG {
++                match SocketT::listen_again(&mut self.socket_set.borrow_mut(), &data) {
++                    Some(socket_handle) => backlog.push(socket_handle),
++                    None => break,
++                }
++            }
++
+             let file = SchemeFile::Socket(SocketFile {
+                 flags,
+                 events: 0,
+@@ -600,6 +745,8 @@ where
+                 read_timeout: None,
+                 read_enabled,
+                 write_enabled,
++                was_connected: false,
++                backlog,
+                 data,
+             });
+ 
+@@ -668,6 +815,11 @@ where
+ 
+                 let socket = socket_set.get::<SocketT>(socket_handle);
+                 let _ = socket.close_file(&scheme_file, &mut self.scheme_data);
++                if let SchemeFile::Socket(ref file) = scheme_file {
++                    for &socket_handle in &file.backlog {
++                        Self::close_socket(&mut socket_set, &mut self.closing, socket_handle);
++                    }
++                }
+ 
+                 let remove = match self.ref_counts.entry(socket_handle) {
+                     Entry::Vacant(_) => {
+@@ -692,7 +844,7 @@ where
+                 };
+ 
+                 if remove {
+-                    socket_set.remove(socket_handle);
++                    Self::close_socket(&mut socket_set, &mut self.closing, socket_handle);
+                 }
+             }
+         }
+@@ -791,6 +943,7 @@ where
+                 Handle::File(ref mut file) => file,
+             };
+ 
++            file.take_from_backlog(&self.socket_set.borrow(), &mut self.ref_counts);
+             let socket_handle = file.socket_handle();
+ 
+             let (new_handle, update_with) = match path {
+@@ -838,13 +991,11 @@ where
+                         .and_modify(|e| *e = e.saturating_sub(1))
+                         .or_insert(0);
+ 
+-                    *self
+-                        .ref_counts
+-                        .entry(new_handle.socket_handle())
+-                        .or_insert(0) += 1;
++                    *self.ref_counts.entry(socket_handle).or_insert(0) += 1;
+ 
+                     file.socket_handle = socket_handle;
+                     file.data = data;
++                    file.read_notified = false; // there may be another one to accept
+                 }
+             }
+             *self
+@@ -883,6 +1034,7 @@ where
+                 file.write_notified = false;
+             }
+         }
++        file.take_from_backlog(&self.socket_set.borrow(), &mut self.ref_counts);
+         let mut socket_set = self.socket_set.borrow_mut();
+         let revents = SyscallEventFlags::from_bits_truncate(file.events(&mut socket_set));
+         Ok(revents)
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+index 8949b6d..168d81b 100644
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -3,19 +3,48 @@ use std::str;
+ use libredox::flag;
+ use scheme_utils::FpathWriter;
+ use smoltcp::iface::SocketHandle;
+-use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer};
++use smoltcp::socket::tcp::{
++    RecvError, Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State,
++};
+ use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
+ use syscall::{self, Error as SyscallError, Result as SyscallResult};
+ 
+-use super::socket::{Context, DupResult, SchemeFile, SchemeSocket, SocketFile};
++use super::socket::{
++    Closing, Context, DupResult, Handle, SchemeFile, SchemeSocket, SocketFile, SocketScheme,
++};
+ use super::{parse_endpoint, SchemeWrapper, SocketSet};
+ use crate::port_set::PortSet;
+ 
+ const SO_SNDBUF: usize = 7;
+ const SO_RCVBUF: usize = 8;
+ 
++/// Not connected yet: nothing to read so far, which is not the end of the stream
++fn is_connecting(socket: &TcpSocket) -> bool {
++    matches!(socket.state(), State::SynSent | State::SynReceived)
++}
++
++fn add_listening_socket(socket_set: &mut SocketSet, endpoint: IpListenEndpoint) -> SocketHandle {
++    let rx_buffer = TcpSocketBuffer::new(vec![0; 0xffff]);
++    let tx_buffer = TcpSocketBuffer::new(vec![0; 0xffff]);
++    let mut socket = TcpSocket::new(rx_buffer, tx_buffer);
++    socket
++        .listen(endpoint)
++        .expect("Can't listen on local endpoint");
++    socket_set.add(socket)
++}
++
+ pub type TcpScheme = SchemeWrapper<TcpSocket<'static>>;
+ 
++impl SocketScheme<TcpSocket<'static>> {
++    pub fn listening_ports(&self) -> Vec<u16> {
++        let files = self.handles.iter().filter_map(|(_, handle)| match handle {
++            Handle::File(SchemeFile::Socket(file)) => file.data.map(|endpoint| endpoint.port),
++            _ => None,
++        });
++        files.collect()
++    }
++}
++
+ impl<'a> SchemeSocket for TcpSocket<'a> {
+     type SchemeDataT = PortSet;
+     type DataT = Option<IpListenEndpoint>;
+@@ -39,6 +68,46 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         self.may_recv()
+     }
+ 
++    fn is_connected(&self) -> bool {
++        self.may_send()
++    }
++
++    fn got_connection(&self) -> bool {
++        self.is_active()
++    }
++
++    fn write_ready(&self, data: &Self::DataT) -> bool {
++        data.is_none() && (self.can_send() || !(self.may_send() || is_connecting(self)))
++    }
++
++    fn listen_again(sockets: &mut SocketSet, data: &Self::DataT) -> Option<SocketHandle> {
++        data.map(|endpoint| add_listening_socket(sockets, endpoint))
++    }
++
++    fn close_gracefully(&mut self) -> Closing {
++        self.close();
++        // Nobody will read this, and a full buffer would stop the other side
++        while self.recv_queue() > 0 {
++            if self.recv(|data| (data.len(), ())).is_err() {
++                break;
++            }
++        }
++        match self.state() {
++            State::Closed => Closing::Done,
++            State::TimeWait => Closing::Finishing,
++            _ => Closing::Busy,
++        }
++    }
++
++    fn read_ready(&mut self, data: &Self::DataT) -> bool {
++        if data.is_some() {
++            // Listening: ready when there is a connection to accept, as `dup` has it
++            self.is_active()
++        } else {
++            !is_connecting(self) && (self.can_recv(data) || !self.may_recv())
++        }
++    }
++
+     fn hop_limit(&self) -> u8 {
+         self.hop_limit().unwrap_or(64)
+     }
+@@ -162,7 +231,11 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+         if !file.write_enabled {
+             Err(SyscallError::new(syscall::EPIPE))
+         } else if !self.is_active() {
+-            Err(SyscallError::new(syscall::ENOTCONN))
++            Err(SyscallError::new(if file.was_connected {
++                syscall::EPIPE
++            } else {
++                syscall::ENOTCONN
++            }))
+         } else if self.can_send() {
+             Ok(self.send_slice(buf).expect("Can't send slice"))
+         } else if file.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK {
+@@ -179,12 +252,19 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+     ) -> SyscallResult<usize> {
+         if !file.read_enabled {
+             Ok(0)
+-        } else if !self.is_active() {
+-            Err(SyscallError::new(syscall::ENOTCONN))
+         } else if self.can_recv(&file.data) {
+             let length = self.recv_slice(buf).expect("Can't receive slice");
+             Ok(length)
+-        } else if !self.may_recv() {
++        } else if self.recv(|_| (0, ())) == Err(RecvError::Finished) {
++            // The other side closed the connection properly: end of the stream
++            Ok(0)
++        } else if !self.is_active() {
++            Err(SyscallError::new(if file.was_connected {
++                syscall::ECONNRESET
++            } else {
++                syscall::ENOTCONN
++            }))
++        } else if !self.may_recv() && !is_connecting(self) {
+             Ok(0)
+         } else if file.flags & syscall::O_NONBLOCK == syscall::O_NONBLOCK {
+             Err(SyscallError::new(syscall::EAGAIN))
+@@ -228,18 +308,7 @@ impl<'a> SchemeSocket for TcpSocket<'a> {
+                     let new_handle = SchemeFile::Socket(tcp_handle.clone_with_data(None));
+ 
+                     // Creating a socket to continue listening
+-                    let rx_packets = vec![0; 0xffff];
+-                    let tx_packets = vec![0; 0xffff];
+-                    let rx_buffer = TcpSocketBuffer::new(rx_packets);
+-                    let tx_buffer = TcpSocketBuffer::new(tx_packets);
+-                    let socket = TcpSocket::new(rx_buffer, tx_buffer);
+-                    let new_socket_handle = socket_set.add(socket);
+-                    {
+-                        let tcp_socket = socket_set.get_mut::<TcpSocket>(new_socket_handle);
+-                        tcp_socket
+-                            .listen(listen_enpoint)
+-                            .expect("Can't listen on local endpoint");
+-                    }
++                    let new_socket_handle = add_listening_socket(socket_set, listen_enpoint);
+                     // We got a new connection to the socket so acquire the port
+                     port_set.acquire_port(
+                         local_endpoint

@@ -1,0 +1,141 @@
+diff --git a/netstack/src/scheme/mod.rs b/netstack/src/scheme/mod.rs
+index ce7e3db..9aec7d4 100644
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -60,7 +60,8 @@ pub struct Smolnetd {
+     time_file: File,
+ 
+     socket_set: Rc<RefCell<SocketSet>>,
+-    timer: ::std::time::Instant,
++    /// When the next time event is due, in milliseconds of the time file's clock
++    next_time_event: Option<i64>,
+ 
+     ip_scheme: IpScheme,
+     udp_scheme: UdpScheme,
+@@ -102,7 +103,7 @@ impl Smolnetd {
+         );
+ 
+         let config = Config::new(HardwareAddress::Ip);
+-        let mut iface = SmoltcpInterface::new(config, &mut network_device, Instant::now());
++        let mut iface = SmoltcpInterface::new(config, &mut network_device, now());
+         iface.update_ip_addrs(|ip_addrs| ip_addrs.extend(protocol_addrs));
+         iface
+             .routes_mut()
+@@ -132,7 +133,7 @@ impl Smolnetd {
+             iface: Rc::clone(&iface),
+             router_device: network_device,
+             socket_set: Rc::clone(&socket_set),
+-            timer: ::std::time::Instant::now(),
++            next_time_event: None,
+             time_file: unsafe { File::from_raw_fd(time_file.into_raw() as RawFd) },
+             ip_scheme: IpScheme::new(
+                 "ip",
+@@ -172,37 +173,35 @@ impl Smolnetd {
+     }
+ 
+     pub fn on_network_scheme_event(&mut self) -> Result<()> {
+-        self.poll()?;
+-        Ok(())
++        self.poll_and_schedule()
+     }
+ 
+     pub fn on_ip_scheme_event(&mut self) -> Result<()> {
+         self.ip_scheme.on_scheme_event()?;
+-        let _ = self.poll()?;
+-        Ok(())
++        self.poll_and_schedule()
+     }
+ 
+     pub fn on_udp_scheme_event(&mut self) -> Result<()> {
+         self.udp_scheme.on_scheme_event()?;
+-        let _ = self.poll()?;
+-        Ok(())
++        self.poll_and_schedule()
+     }
+ 
+     pub fn on_tcp_scheme_event(&mut self) -> Result<()> {
+         self.tcp_scheme.on_scheme_event()?;
+-        let _ = self.poll()?;
+-        Ok(())
++        self.poll_and_schedule()
+     }
+ 
+     pub fn on_icmp_scheme_event(&mut self) -> Result<()> {
+         self.icmp_scheme.on_scheme_event()?;
+-        let _ = self.poll()?;
+-        Ok(())
++        self.poll_and_schedule()
+     }
+ 
+     pub fn on_time_event(&mut self) -> Result<()> {
+-        let timeout = self.poll()?;
+-        self.schedule_time_event(timeout)?;
++        let now = self.time_ms()?;
++        if self.next_time_event.is_some_and(|next| next <= now) {
++            self.next_time_event = None;
++        }
++        self.poll_and_schedule()?;
+         //TODO: Fix network scheme to ensure events are not missed
+         self.on_network_scheme_event()
+     }
+@@ -212,7 +211,7 @@ impl Smolnetd {
+         Ok(())
+     }
+ 
+-    fn schedule_time_event(&mut self, timeout: Duration) -> Result<()> {
++    fn time_ms(&mut self) -> Result<i64> {
+         let mut time = TimeSpec::default();
+         if self.time_file.read(&mut time)? < size_of::<TimeSpec>() {
+             return Err(Error::from_syscall_error(
+@@ -220,13 +219,25 @@ impl Smolnetd {
+                 "Can't read current time",
+             ));
+         }
+-        let mut time_ms = time.tv_sec * 1000i64 + i64::from(time.tv_nsec) / 1_000_000i64;
+-        time_ms += timeout.total_millis() as i64;
+-        time.tv_sec = time_ms / 1000;
+-        time.tv_nsec = ((time_ms % 1000) * 1_000_000) as i32;
++        Ok(time.tv_sec * 1000i64 + i64::from(time.tv_nsec) / 1_000_000i64)
++    }
++
++    /// Polls, and has a time event come when smoltcp next has something to do (an
++    /// acknowledgement held back, a retransmission), unless one comes sooner anyway.
++    fn poll_and_schedule(&mut self) -> Result<()> {
++        let timeout = self.poll()?;
++        let due = self.time_ms()? + timeout.total_millis() as i64;
++        if self.next_time_event.is_some_and(|next| next <= due) {
++            return Ok(());
++        }
++        let time = TimeSpec {
++            tv_sec: due / 1000,
++            tv_nsec: ((due % 1000) * 1_000_000) as i32,
++        };
+         self.time_file
+             .write_all(&time)
+             .map_err(|e| Error::from_io_error(e, "Failed to write to time file"))?;
++        self.next_time_event = Some(due);
+         Ok(())
+     }
+ 
+@@ -237,7 +248,7 @@ impl Smolnetd {
+             let mut socket_set = self.socket_set.borrow_mut();
+ 
+             loop {
+-                let timestamp = Instant::from(self.timer);
++                let timestamp = now();
+                 if iter_limit == 0 {
+                     break MIN_DURATION;
+                 }
+@@ -276,6 +287,12 @@ impl Smolnetd {
+     }
+ }
+ 
++/// The current time for smoltcp. (Converting one stored `std` instant again and again
++/// gives the same time again and again, and no timer of smoltcp's ever expires.)
++fn now() -> Instant {
++    Instant::from(::std::time::Instant::now())
++}
++
+ fn post_fevent(socket: &Socket, id: usize, flags: usize) -> syscall::error::Result<()> {
+     let fevent_response = Response::post_fevent(id, flags);
+     match socket.write_response(fevent_response, SignalBehavior::Restart) {

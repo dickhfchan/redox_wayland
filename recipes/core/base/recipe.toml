@@ -45,6 +45,16 @@ patches = [
     # Debugging: usbhidd logs every mouse button change (clicks that need a
     # second try on the real machine; compare with cosmic-comp's button lines)
     "redox-usbhidd-button-log.patch",
+    # smolnetd: its clock stood still, so no TCP timer ever expired: a lost packet was never
+    # sent again, and two small writes in a row waited for good for an acknowledgement
+    "redox-netstack-clock.patch",
+    # smolnetd: a listening or connecting socket was always reported readable (servers hung
+    # in accept or spun); closing dropped unsent data and never told the other side; accepted
+    # connections were never closed; ports used for outgoing connections were never freed;
+    # ENOTCONN from ended or reset connections, now the end of the stream or ECONNRESET;
+    # only one client at a time could wait to be accepted (now 16) and others were refused
+    # (now they try again), and a program that connected without blocking was not told
+    "redox-netstack-readiness.patch",
 ]
 
 [build]
