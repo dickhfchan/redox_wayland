@@ -1,0 +1,1017 @@
+diff --git a/src/bin/mount.rs b/src/bin/mount.rs
+index f03fce9..5b248f2 100644
+--- a/src/bin/mount.rs
++++ b/src/bin/mount.rs
+@@ -135,6 +135,22 @@ enum DiskId {
+     Uuid(Uuid),
+ }
+ 
++/// Keep up to 1/32 of the memory in blocks: 256 MB of 8 GB
++#[cfg(target_os = "redox")]
++fn cache_size() -> Option<usize> {
++    const MB: u64 = 1024 * 1024;
++    let memory = libredox::Fd::open("/scheme/memory", libredox::flag::O_PATH, 0).ok()?;
++    let stat = memory.statvfs().ok()?;
++    let total = stat.f_blocks as u64 * stat.f_bsize as u64;
++    Some((total / 32).clamp(16 * MB, 512 * MB) as usize)
++}
++
++/// The kernel has a cache of its own above FUSE
++#[cfg(not(target_os = "redox"))]
++fn cache_size() -> Option<usize> {
++    None
++}
++
+ fn filesystem_by_path(
+     path: &str,
+     block_opt: Option<u64>,
+@@ -210,7 +226,11 @@ fn filesystem_by_path(
+             block_opt,
+             true,
+         )) {
+-            Ok(filesystem) => {
++            Ok(mut filesystem) => {
++                if let Some(size) = cache_size() {
++                    filesystem.set_cache_size(size);
++                }
++
+                 log::debug!(
+                     "opened filesystem on {} with uuid {}",
+                     path,
+diff --git a/src/block.rs b/src/block.rs
+index 2410692..a9dc6b7 100644
+--- a/src/block.rs
++++ b/src/block.rs
+@@ -282,6 +282,22 @@ impl<T> BlockPtr<T> {
+         self.addr().is_null()
+     }
+ 
++    /// The pointer at `index` in the bytes of a block that starts with a list
++    /// of pointers, which a [`BlockList`] and a [`crate::TreeList`] do.
++    pub(crate) fn from_list_bytes(list: &[u8], index: usize) -> Self {
++        let start = index * mem::size_of::<Self>();
++        let word = |at: usize| {
++            let mut bytes = [0; 8];
++            bytes.copy_from_slice(&list[at..at + 8]);
++            u64::from_le_bytes(bytes)
++        };
++        Self {
++            addr: word(start).into(),
++            hash: word(start + 8).into(),
++            phantom: PhantomData,
++        }
++    }
++
+     pub fn marker(level: u8) -> Self {
+         assert!(level <= 0xF);
+         Self {
+diff --git a/src/block_cache.rs b/src/block_cache.rs
+new file mode 100644
+index 0000000..12cd47e
+--- /dev/null
++++ b/src/block_cache.rs
+@@ -0,0 +1,136 @@
++use alloc::{
++    collections::{BTreeMap, VecDeque},
++    sync::Arc,
++    vec::Vec,
++};
++
++use crate::BlockAddr;
++
++/// What an entry holds. A block pointer has the address and the checksum of
++/// its block, so an address that was used again for a new block has another
++/// key, and an entry never needs to be invalidated.
++#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
++pub(crate) struct BlockKey {
++    pub addr: BlockAddr,
++    pub hash: u64,
++    /// The data of a compressed record after decompression, not the block
++    pub decompressed: bool,
++}
++
++struct Entry {
++    data: Arc<Vec<u8>>,
++    used: bool,
++}
++
++/// Blocks in memory whose checksum has been verified, after decryption.
++///
++/// The oldest entry goes first, unless it was used since it was last looked
++/// at, so reading a large file once does not push out the blocks of the tree.
++pub(crate) struct BlockCache {
++    entries: BTreeMap<BlockKey, Entry>,
++    order: VecDeque<BlockKey>,
++    bytes: usize,
++    limit: usize,
++}
++
++impl BlockCache {
++    pub fn new(limit: usize) -> Self {
++        Self {
++            entries: BTreeMap::new(),
++            order: VecDeque::new(),
++            bytes: 0,
++            limit,
++        }
++    }
++
++    pub fn set_limit(&mut self, limit: usize) {
++        self.limit = limit;
++        self.make_room(0);
++    }
++
++    pub fn get(&mut self, key: &BlockKey) -> Option<Arc<Vec<u8>>> {
++        let entry = self.entries.get_mut(key)?;
++        entry.used = true;
++        Some(entry.data.clone())
++    }
++
++    pub fn insert(&mut self, key: BlockKey, data: Arc<Vec<u8>>) {
++        let len = data.len();
++        if len > self.limit || self.entries.contains_key(&key) {
++            return;
++        }
++        self.make_room(len);
++        self.bytes += len;
++        self.entries.insert(key, Entry { data, used: false });
++        self.order.push_back(key);
++    }
++
++    fn make_room(&mut self, len: usize) {
++        while self.bytes + len > self.limit {
++            let Some(key) = self.order.pop_front() else {
++                return;
++            };
++            match self.entries.get_mut(&key) {
++                Some(entry) if entry.used => {
++                    entry.used = false;
++                    self.order.push_back(key);
++                }
++                _ => {
++                    if let Some(entry) = self.entries.remove(&key) {
++                        self.bytes -= entry.data.len();
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::BlockMeta;
++
++    fn key(index: u64, hash: u64) -> BlockKey {
++        BlockKey {
++            addr: unsafe { BlockAddr::new(index, BlockMeta::default()) },
++            hash,
++            decompressed: false,
++        }
++    }
++
++    fn block(byte: u8) -> Arc<Vec<u8>> {
++        Arc::new(vec![byte; 100])
++    }
++
++    #[test]
++    fn address_used_again_is_another_entry() {
++        let mut cache = BlockCache::new(1000);
++        cache.insert(key(1, 10), block(1));
++        assert!(cache.get(&key(1, 11)).is_none());
++        cache.insert(key(1, 11), block(2));
++        assert_eq!(cache.get(&key(1, 10)), Some(block(1)));
++        assert_eq!(cache.get(&key(1, 11)), Some(block(2)));
++    }
++
++    #[test]
++    fn stays_within_its_limit_and_keeps_what_is_used() {
++        let mut cache = BlockCache::new(1000);
++        for i in 0..100 {
++            cache.insert(key(i, i), block(i as u8));
++            assert!(cache.get(&key(0, 0)).is_some(), "at {i}");
++            assert!(cache.bytes <= 1000);
++            assert_eq!(cache.bytes, cache.entries.len() * 100);
++            assert_eq!(cache.order.len(), cache.entries.len());
++        }
++        assert!(cache.get(&key(50, 50)).is_none());
++        cache.set_limit(200);
++        assert_eq!(cache.entries.len(), 2);
++    }
++
++    #[test]
++    fn without_room_keeps_nothing() {
++        let mut cache = BlockCache::new(0);
++        cache.insert(key(1, 1), block(1));
++        assert!(cache.get(&key(1, 1)).is_none());
++    }
++}
+diff --git a/src/block_cache_tests.rs b/src/block_cache_tests.rs
+new file mode 100644
+index 0000000..5440248
+--- /dev/null
++++ b/src/block_cache_tests.rs
+@@ -0,0 +1,285 @@
++//! What the block cache must not change: the data that comes back.
++use std::collections::BTreeMap;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
++
++use syscall::error::{EIO, Result};
++
++use crate::{Disk, DiskMemory, FileSystem, Node, TreePtr};
++
++#[derive(Default)]
++struct Probe {
++    reads: AtomicUsize,
++    corrupt: AtomicBool,
++}
++
++struct ProbeDisk {
++    inner: DiskMemory,
++    probe: Arc<Probe>,
++}
++
++impl Disk for ProbeDisk {
++    async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
++        self.probe.reads.fetch_add(1, Relaxed);
++        let count = unsafe { self.inner.read_at(block, buffer).await? };
++        if self.probe.corrupt.load(Relaxed) {
++            buffer[count / 2] ^= 1;
++        }
++        Ok(count)
++    }
++
++    async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
++        unsafe { self.inner.write_at(block, buffer).await }
++    }
++
++    fn size(&mut self) -> Result<u64> {
++        self.inner.size()
++    }
++}
++
++struct Rng(u64);
++
++impl Rng {
++    fn next(&mut self, below: u64) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        (self.0 >> 11) % below
++    }
++
++    /// Half of the data compresses, the other half does not
++    fn bytes(&mut self, len: usize) -> Vec<u8> {
++        let fill = self.next(256) as u8;
++        let compresses = self.next(2) == 0;
++        (0..len)
++            .map(|i| match compresses {
++                true => fill.wrapping_add((i / 1000) as u8),
++                false => self.next(256) as u8,
++            })
++            .collect()
++    }
++}
++
++async fn new_fs(mb: u64, password: Option<&[u8]>) -> (FileSystem<ProbeDisk>, Arc<Probe>) {
++    let probe = Arc::new(Probe::default());
++    let disk = ProbeDisk {
++        inner: DiskMemory::new(mb * 1024 * 1024),
++        probe: probe.clone(),
++    };
++    let fs = FileSystem::create(disk, password, 1, 0).await.unwrap();
++    (fs, probe)
++}
++
++async fn create(fs: &mut FileSystem<ProbeDisk>, name: &str) -> TreePtr<Node> {
++    fs.tx(async |tx| {
++        let mode = Node::MODE_FILE | 0o644;
++        Ok(tx
++            .create_node(TreePtr::root(), name, mode, 1, 0)
++            .await?
++            .ptr())
++    })
++    .await
++    .unwrap()
++}
++
++async fn write(fs: &mut FileSystem<ProbeDisk>, ptr: TreePtr<Node>, offset: u64, data: &[u8]) {
++    let count = fs
++        .tx(async |tx| tx.write_node(ptr, offset, data, 1, 0).await)
++        .await
++        .unwrap();
++    assert_eq!(count, data.len());
++}
++
++async fn read(
++    fs: &mut FileSystem<ProbeDisk>,
++    ptr: TreePtr<Node>,
++    offset: u64,
++    len: usize,
++) -> Result<Vec<u8>> {
++    // What the buffer held before must not show through
++    let mut buf = vec![0xA5; len];
++    let count = fs
++        .tx(async |tx| tx.read_node(ptr, offset, &mut buf, 1, 0).await)
++        .await?;
++    buf.truncate(count);
++    Ok(buf)
++}
++
++#[pollster::test]
++async fn repeated_reads_do_not_reach_the_disk() {
++    let (mut fs, probe) = new_fs(16, None).await;
++    let data = Rng(7).bytes(600_000);
++    let ptr = create(&mut fs, "file").await;
++    write(&mut fs, ptr, 0, &data).await;
++
++    let mut reads = Vec::new();
++    for _ in 0..2 {
++        let before = probe.reads.load(Relaxed);
++        assert_eq!(read(&mut fs, ptr, 0, data.len()).await.unwrap(), data);
++        for name in ["file", "missing"] {
++            let found = fs
++                .tx(async |tx| tx.find_node(TreePtr::root(), name).await)
++                .await;
++            assert_eq!(found.is_ok(), name == "file");
++        }
++        reads.push(probe.reads.load(Relaxed) - before);
++    }
++    assert!(reads[0] > 0);
++    assert_eq!(reads[1], 0);
++}
++
++#[pollster::test]
++async fn corrupt_block_is_an_error_and_not_kept() {
++    let (mut fs, probe) = new_fs(16, None).await;
++    let data = Rng(9).bytes(300_000);
++    let ptr = create(&mut fs, "file").await;
++    write(&mut fs, ptr, 0, &data).await;
++
++    probe.corrupt.store(true, Relaxed);
++    assert_eq!(read(&mut fs, ptr, 0, 5000).await.unwrap_err().errno, EIO);
++    probe.corrupt.store(false, Relaxed);
++    assert_eq!(read(&mut fs, ptr, 0, data.len()).await.unwrap(), data);
++}
++
++#[pollster::test]
++async fn failed_transaction_leaves_nothing_behind() {
++    let (mut fs, _) = new_fs(16, None).await;
++    let data = Rng(11).bytes(200_000);
++    let ptr = create(&mut fs, "file").await;
++    write(&mut fs, ptr, 0, &data).await;
++    let free = fs.allocator().free();
++
++    let other = Rng(12).bytes(200_000);
++    let failed: Result<()> = fs
++        .tx(async |tx| {
++            tx.write_node(ptr, 0, &other, 1, 0).await?;
++            let mut buf = vec![0; other.len()];
++            tx.read_node(ptr, 0, &mut buf, 1, 0).await?;
++            assert!(buf == other);
++            Err(syscall::error::Error::new(EIO))
++        })
++        .await;
++    assert!(failed.is_err());
++    assert_eq!(fs.allocator().free(), free);
++    assert_eq!(read(&mut fs, ptr, 0, data.len()).await.unwrap(), data);
++}
++
++/// Random operations, compared with files kept in memory. The disk is small,
++/// so that the addresses of old blocks are soon used for new ones.
++///
++/// A file that was made shorter is not given a hole or a larger size: the old
++/// contents would show there, which has nothing to do with the cache.
++async fn compare_with_model(seed: u64, password: Option<&[u8]>, cache: Option<usize>) {
++    const MAX: u64 = 400_000;
++    let (mut fs, _) = new_fs(12, password).await;
++    if let Some(cache) = cache {
++        fs.set_cache_size(cache);
++    }
++    let mut rng = Rng(seed);
++    let mut files: BTreeMap<String, (TreePtr<Node>, Vec<u8>, bool)> = BTreeMap::new();
++    for step in 0..1500 {
++        let name = format!("f{}", rng.next(8));
++        let Some((ptr, model, shortened)) = files.get_mut(&name) else {
++            let ptr = create(&mut fs, &name).await;
++            files.insert(name, (ptr, Vec::new(), false));
++            continue;
++        };
++        let ptr = *ptr;
++        let op = rng.next(10);
++        match op {
++            0..=3 => {
++                let end = if *shortened {
++                    model.len() as u64 + 1
++                } else {
++                    MAX
++                };
++                let offset = rng.next(end) as usize;
++                let len = 1 + rng.next(if step % 5 == 0 { 150_000 } else { 6000 }) as usize;
++                let data = rng.bytes(len);
++                write(&mut fs, ptr, offset as u64, &data).await;
++                model.resize(model.len().max(offset + len), 0);
++                model[offset..offset + len].copy_from_slice(&data);
++            }
++            4 => {
++                let end = if *shortened {
++                    model.len() as u64 + 1
++                } else {
++                    MAX
++                };
++                let size = rng.next(end);
++                *shortened |= size < model.len() as u64;
++                fs.tx(async |tx| tx.truncate_node(ptr, size, 1, 0).await)
++                    .await
++                    .unwrap();
++                model.resize(size as usize, 0);
++            }
++            5 if rng.next(3) == 0 => {
++                fs.tx(async |tx| {
++                    tx.remove_node(TreePtr::root(), &name, Node::MODE_FILE)
++                        .await
++                })
++                .await
++                .unwrap();
++                files.remove(&name);
++            }
++            _ => {
++                let offset = rng.next(MAX) as usize;
++                let len = rng.next(140_000) as usize;
++                let end = model.len().min(offset + len);
++                let expected = &model[offset.min(end)..end];
++                let got = read(&mut fs, ptr, offset as u64, len).await.unwrap();
++                if got != expected {
++                    let at = got.iter().zip(expected).position(|(a, b)| a != b);
++                    panic!(
++                        "seed {seed} step {step} {name}: read {offset}+{len}, got {} bytes, expected {}, first difference at {at:?} of the read",
++                        got.len(),
++                        expected.len()
++                    );
++                }
++            }
++        }
++    }
++    for (name, (_, model, _)) in files.iter() {
++        let node = fs
++            .tx(async |tx| tx.find_node(TreePtr::root(), name).await)
++            .await
++            .unwrap();
++        assert!(read(&mut fs, node.ptr(), 0, model.len() + 1).await.unwrap() == *model);
++    }
++    // The same from the disk alone
++    let mut fs = FileSystem::open(fs.disk, password, None, true)
++        .await
++        .unwrap();
++    for (name, (_, model, _)) in files.iter() {
++        let node = fs
++            .tx(async |tx| tx.find_node(TreePtr::root(), name).await)
++            .await
++            .unwrap();
++        assert!(read(&mut fs, node.ptr(), 0, model.len() + 1).await.unwrap() == *model);
++    }
++}
++
++#[pollster::test]
++async fn model_default_cache() {
++    for seed in 1..=4 {
++        compare_with_model(seed, None, None).await;
++    }
++}
++
++#[pollster::test]
++async fn model_tiny_cache() {
++    for seed in 5..=8 {
++        compare_with_model(seed, None, Some(300_000)).await;
++    }
++}
++
++#[pollster::test]
++async fn model_no_cache() {
++    compare_with_model(9, None, Some(0)).await;
++}
++
++#[pollster::test]
++async fn model_encrypted() {
++    compare_with_model(10, Some(b"password"), None).await;
++    compare_with_model(11, Some(b"password"), Some(300_000)).await;
++}
+diff --git a/src/filesystem.rs b/src/filesystem.rs
+index 5638661..35aeaa8 100644
+--- a/src/filesystem.rs
++++ b/src/filesystem.rs
+@@ -1,6 +1,7 @@
+ use aes::Aes128;
+ use alloc::{
+     collections::{BTreeMap, VecDeque},
++    sync::Arc,
+     vec,
+ };
+ use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
+@@ -10,7 +11,15 @@ use xts_mode::{Xts128, get_tweak_default};
+ use crate::{AllocEntry, AllocList, BlockData, BlockTrait, Key, KeySlot, Node, Salt, TreeList};
+ use crate::{
+     Allocator, BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, Disk, HEADER_RING, Header,
+-    RECORD_SIZE, Transaction,
++    RECORD_SIZE, Transaction, block_cache::BlockCache,
++};
++
++/// Without std this is the bootloader, which reads each file once and has
++/// little memory
++const DEFAULT_CACHE_SIZE: usize = if cfg!(feature = "std") {
++    64 * 1024 * 1024
++} else {
++    0
+ };
+ 
+ fn compress_cache() -> Vec<u8> {
+@@ -25,7 +34,9 @@ pub struct FileSystem<D: Disk> {
+     pub block: u64,
+     //TODO: make private
+     pub header: Header,
+-    pub(crate) allocator: Allocator,
++    /// Shared with a [`Transaction`] until that changes it
++    pub(crate) allocator: Arc<Allocator>,
++    pub(crate) block_cache: BlockCache,
+     pub(crate) cipher_opt: Option<Xts128<Aes128>>,
+     pub(crate) compress_cache: Vec<u8>,
+     pub node_usages: BTreeMap<u32, u64>,
+@@ -97,7 +108,8 @@ impl<D: Disk> FileSystem<D> {
+                 disk,
+                 block,
+                 header,
+-                allocator: Allocator::default(),
++                allocator: Arc::default(),
++                block_cache: BlockCache::new(DEFAULT_CACHE_SIZE),
+                 cipher_opt,
+                 compress_cache: compress_cache(),
+                 node_usages: BTreeMap::new(),
+@@ -181,7 +193,8 @@ impl<D: Disk> FileSystem<D> {
+             disk,
+             block: block_offset,
+             header,
+-            allocator: Allocator::default(),
++            allocator: Arc::default(),
++            block_cache: BlockCache::new(DEFAULT_CACHE_SIZE),
+             cipher_opt,
+             compress_cache: compress_cache(),
+             node_usages: BTreeMap::new(),
+@@ -248,6 +261,11 @@ impl<D: Disk> FileSystem<D> {
+         tx.commit(true).await
+     }
+ 
++    /// Set how many bytes of blocks are kept in memory, 0 for none
++    pub fn set_cache_size(&mut self, bytes: usize) {
++        self.block_cache.set_limit(bytes);
++    }
++
+     /// start a filesystem transaction, required for making any changes
+     pub async fn tx<F: AsyncFnOnce(&mut Transaction<D>) -> Result<T>, T>(
+         &mut self,
+@@ -265,7 +283,7 @@ impl<D: Disk> FileSystem<D> {
+ 
+     /// Unsafe as it can corrupt the filesystem
+     pub unsafe fn allocator_mut(&mut self) -> &mut Allocator {
+-        &mut self.allocator
++        Arc::make_mut(&mut self.allocator)
+     }
+ 
+     /// Reset allocator to state stored on disk
+@@ -273,7 +291,7 @@ impl<D: Disk> FileSystem<D> {
+     /// # Safety
+     /// Unsafe, it must only be called when opening the filesystem
+     async unsafe fn reset_allocator(&mut self) -> Result<()> {
+-        self.allocator = Allocator::default();
++        self.allocator = Arc::default();
+ 
+         // To avoid having to update all prior alloc blocks, there is only a previous pointer
+         // This means we need to roll back all allocations. Currently we do this by reading the
+@@ -290,6 +308,7 @@ impl<D: Disk> FileSystem<D> {
+         })
+         .await?;
+ 
++        let allocator = Arc::make_mut(&mut self.allocator);
+         for alloc in allocs {
+             for entry in alloc.data().entries.iter() {
+                 let index = entry.index();
+@@ -299,13 +318,13 @@ impl<D: Disk> FileSystem<D> {
+                         //TODO: replace assert with error?
+                         let addr =
+                             unsafe { BlockAddr::new(index + i as u64, BlockMeta::default()) };
+-                        assert_eq!(self.allocator.allocate_exact(addr), Some(addr));
++                        assert_eq!(allocator.allocate_exact(addr), Some(addr));
+                     }
+                 } else {
+                     for i in 0..count {
+                         let addr =
+                             unsafe { BlockAddr::new(index + i as u64, BlockMeta::default()) };
+-                        self.allocator.deallocate(addr);
++                        allocator.deallocate(addr);
+                     }
+                 }
+             }
+diff --git a/src/lib.rs b/src/lib.rs
+index cc5522c..b5a14e0 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -47,6 +47,7 @@ mod allocator;
+ #[cfg(feature = "std")]
+ mod archive;
+ mod block;
++mod block_cache;
+ #[cfg(feature = "std")]
+ mod clone;
+ mod dir;
+@@ -68,3 +69,5 @@ mod unmount;
+ 
+ #[cfg(all(feature = "std", test))]
+ mod tests;
++#[cfg(all(test, feature = "std"))]
++mod block_cache_tests;
+diff --git a/src/transaction.rs b/src/transaction.rs
+index 76c579b..ace8d94 100644
+--- a/src/transaction.rs
++++ b/src/transaction.rs
+@@ -1,5 +1,7 @@
+ use alloc::{
+     collections::{BTreeMap, VecDeque},
++    sync::Arc,
++    vec,
+     vec::Vec,
+ };
+ use core::{
+@@ -13,9 +15,10 @@ use syscall::error::{
+ 
+ use crate::{
+     ALLOC_GC_THRESHOLD, ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, BlockAddr, BlockData,
+-    BlockLevel, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH, DirEntry, DirList, Disk,
+-    FileSystem, HEADER_RING, Header, Node, NodeFlags, NodeLevel, NodeLevelData, RecordRaw,
+-    ReleaseList, TreeData, TreePtr,
++    BlockLevel, BlockList, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH, DirEntry,
++    DirList, Disk, FileSystem, HEADER_RING, Header, Node, NodeFlags, NodeLevel, NodeLevelData,
++    RecordRaw, ReleaseList, TreeData, TreeList, TreePtr,
++    block_cache::BlockKey,
+     htree::{self, HTreeHash, HTreeNode, HTreePtr},
+ };
+ 
+@@ -35,6 +38,27 @@ pub(crate) fn level_data_mut(node: &mut TreeData<Node>) -> Result<&mut NodeLevel
+     })
+ }
+ 
++fn decompress_record(record: &[u8], decomp_level: BlockLevel) -> Result<RecordRaw> {
++    let mut decomp = match RecordRaw::empty(decomp_level) {
++        Some(empty) => empty,
++        None => {
++            #[cfg(feature = "log")]
++            log::error!("READ_RECORD: INVALID DECOMPRESSED BLOCK LEVEL FOR TYPE");
++            return Err(Error::new(ENOENT));
++        }
++    };
++    // First 2 bytes store compressed data length
++    // This means only compressed record sizes up to 64 KiB are supported
++    let comp_len = record[0] as usize | ((record[1] as usize) << 8);
++    let comp = record.get(2..comp_len + 2).ok_or(Error::new(EIO))?;
++    if let Err(_err) = lz4_flex::decompress_into(comp, &mut decomp) {
++        #[cfg(feature = "log")]
++        log::error!("READ_RECORD: FAILED TO DECOMPRESS: {:?}", _err);
++        return Err(Error::new(EIO));
++    }
++    Ok(decomp)
++}
++
+ pub trait AllocCtx {
+     fn allocate(&mut self, _addr: BlockAddr) {}
+     fn deallocate(&mut self, _addr: BlockAddr) {}
+@@ -69,7 +93,7 @@ pub struct Transaction<'a, D: Disk> {
+     pub header: Header,
+     //TODO: make private
+     pub header_changed: bool,
+-    pub(crate) allocator: Allocator,
++    pub(crate) allocator: Arc<Allocator>,
+     allocator_log: VecDeque<AllocEntry>,
+     deallocate: Vec<BlockAddr>,
+     pub(crate) write_cache: BTreeMap<BlockAddr, Vec<u8>>,
+@@ -109,7 +133,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         ctx: &mut dyn AllocCtx,
+         meta: BlockMeta,
+     ) -> Result<BlockAddr> {
+-        match self.allocator.allocate(meta) {
++        match Arc::make_mut(&mut self.allocator).allocate(meta) {
+             Some(addr) => {
+                 self.allocator_log.push_back(AllocEntry::allocate(addr));
+                 ctx.allocate(addr);
+@@ -142,7 +166,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+ 
+         if found {
+             // Deallocate immediately since it is an allocation that was not needed
+-            self.allocator.deallocate(addr);
++            Arc::make_mut(&mut self.allocator).deallocate(addr);
+         } else {
+             // Deallocate later when syncing filesystem, to avoid re-use
+             self.deallocate.push(addr);
+@@ -241,7 +265,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         // De-allocate old blocks (after allocation to prevent re-use)
+         //TODO: optimize allocator log in memory
+         while let Some(addr) = self.deallocate.pop() {
+-            self.allocator.deallocate(addr);
++            Arc::make_mut(&mut self.allocator).deallocate(addr);
+             self.allocator_log.push_back(AllocEntry::deallocate(addr));
+         }
+ 
+@@ -342,9 +366,32 @@ impl<'a, D: Disk> Transaction<'a, D> {
+                 return Err(Error::new(ENOENT));
+             }
+         };
+-        if let Some(raw) = self.write_cache.get(&ptr.addr()) {
+-            data.copy_from_slice(raw);
++        data.copy_from_slice(&self.read_shared(ptr, true).await?);
++        Ok(BlockData::new(ptr.addr(), data))
++    }
++
++    /// Read the bytes of a block without copying them if they are in memory,
++    /// and keep them there if `keep` is set.
++    async fn read_shared<T>(&mut self, ptr: BlockPtr<T>, keep: bool) -> Result<Arc<Vec<u8>>> {
++        let key = BlockKey {
++            addr: ptr.addr(),
++            hash: ptr.hash(),
++            decompressed: false,
++        };
++        // A block that is not written yet is not in the cache: nothing may
++        // depend on it if this transaction fails
++        let written = self.write_cache.get(&ptr.addr());
++        if written.is_none() {
++            if let Some(data) = self.fs.block_cache.get(&key) {
++                return Ok(data);
++            }
++        }
++
++        let from_disk = written.is_none();
++        let data = if let Some(raw) = written {
++            raw.clone()
+         } else {
++            let mut data = vec![0; ptr.addr().level().bytes() as usize];
+             let count = unsafe {
+                 self.fs
+                     .disk
+@@ -358,22 +405,85 @@ impl<'a, D: Disk> Transaction<'a, D> {
+                 return Err(Error::new(EIO));
+             }
+             self.fs.decrypt(&mut data, ptr.addr());
+-        }
++            data
++        };
+ 
+-        let block = BlockData::new(ptr.addr(), data);
+-        let block_ptr = block.create_ptr();
+-        if block_ptr.hash() != ptr.hash() {
++        let hash = seahash::hash(&data);
++        if hash != ptr.hash() {
+             // Incorrect hash
+             #[cfg(feature = "log")]
+             log::error!(
+                 "READ_BLOCK: INCORRECT HASH 0x{:X} != 0x{:X} for block 0x{:X}",
+-                block_ptr.hash(),
++                hash,
+                 ptr.hash(),
+                 ptr.addr().index()
+             );
+             return Err(Error::new(EIO));
+         }
+-        Ok(block)
++
++        let data = Arc::new(data);
++        if from_disk && keep {
++            self.fs.block_cache.insert(key, data.clone());
++        }
++        Ok(data)
++    }
++
++    /// Read a record as it was before compression. It may be shorter than the
++    /// records of its node, what is missing is zero.
++    async fn read_record_shared(&mut self, ptr: BlockPtr<RecordRaw>) -> Result<Arc<Vec<u8>>> {
++        let Some(decomp_level) = ptr.addr().decomp_level() else {
++            return self.read_shared(ptr, true).await;
++        };
++
++        let key = BlockKey {
++            addr: ptr.addr(),
++            hash: ptr.hash(),
++            decompressed: true,
++        };
++        let from_disk = !self.write_cache.contains_key(&ptr.addr());
++        if from_disk {
++            if let Some(data) = self.fs.block_cache.get(&key) {
++                return Ok(data);
++            }
++        }
++
++        // Only what comes out is kept
++        let comp = self.read_shared(ptr, false).await?;
++        let data = Arc::new(decompress_record(&comp, decomp_level)?.0);
++        if from_disk {
++            self.fs.block_cache.insert(key, data.clone());
++        }
++        Ok(data)
++    }
++
++    /// Read one pointer of a list
++    async fn read_list_ptr<T>(
++        &mut self,
++        ptr: BlockPtr<BlockList<T>>,
++        index: usize,
++    ) -> Result<BlockPtr<T>> {
++        if ptr.is_null() {
++            return Ok(BlockPtr::default());
++        }
++        let list = self.read_shared(ptr, true).await?;
++        Ok(BlockPtr::from_list_bytes(&list, index))
++    }
++
++    /// Read one pointer of a level of the tree
++    async fn read_tree_list_ptr<T>(
++        &mut self,
++        ptr: BlockPtr<TreeList<T>>,
++        index: usize,
++    ) -> Result<BlockPtr<T>> {
++        let ptr = self
++            .read_list_ptr::<T>(unsafe { ptr.cast() }, index)
++            .await?;
++        if ptr.is_null() {
++            #[cfg(feature = "log")]
++            log::error!("READ_BLOCK: POINTER IS NULL");
++            return Err(Error::new(ENOENT));
++        }
++        Ok(ptr)
+     }
+ 
+     /// Read block data or, if pointer is null, return default block data
+@@ -399,14 +509,14 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         }
+     }
+ 
+-    async unsafe fn read_record<T: BlockTrait + DerefMut<Target = [u8]>>(
++    async unsafe fn read_record(
+         &mut self,
+-        mut ptr: BlockPtr<T>,
++        mut ptr: BlockPtr<RecordRaw>,
+         level: BlockLevel,
+-    ) -> Result<BlockData<T>> {
++    ) -> Result<BlockData<RecordRaw>> {
+         // Set null pointers to correct size (reduces number of copies below)
+         if ptr.is_null() {
+-            ptr = BlockPtr::<T>::null(BlockMeta::new(level));
++            ptr = BlockPtr::null(BlockMeta::new(level));
+         }
+ 
+         // Read record from disk, or construct empty one for null pointers
+@@ -414,23 +524,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+ 
+         // Attempt to decompress if address metadata indicates compression
+         if let Some(decomp_level) = record.addr().decomp_level() {
+-            // First 2 bytes store compressed data length
+-            // This means only compressed record sizes up to 64 KiB are supported
+-            let mut decomp = match T::empty(decomp_level) {
+-                Some(empty) => empty,
+-                None => {
+-                    #[cfg(feature = "log")]
+-                    log::error!("READ_RECORD: INVALID DECOMPRESSED BLOCK LEVEL FOR TYPE");
+-                    return Err(Error::new(ENOENT));
+-                }
+-            };
+-            let comp_len = record.data()[0] as usize | ((record.data()[1] as usize) << 8);
+-            let total_len = comp_len + 2;
+-            if let Err(err) = lz4_flex::decompress_into(&record.data()[2..total_len], &mut decomp) {
+-                #[cfg(feature = "log")]
+-                log::error!("READ_RECORD: FAILED TO DECOMPRESS: {:?}", err);
+-                return Err(Error::new(EIO));
+-            }
++            let decomp = decompress_record(record.data(), decomp_level)?;
+             record = BlockData::new(BlockAddr::null(BlockMeta::new(decomp_level)), decomp);
+         }
+ 
+@@ -443,7 +537,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         // create a fake record with the requested level
+         // and fill it with the data in the original record.
+         let (_old_addr, old_raw) = unsafe { record.into_parts() };
+-        let mut raw = match T::empty(level) {
++        let mut raw = match RecordRaw::empty(level) {
+             Some(empty) => empty,
+             None => {
+                 #[cfg(feature = "log")]
+@@ -516,11 +610,11 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         }
+ 
+         let (i3, i2, i1, i0) = ptr.indexes();
+-        let l3 = self.read_block(self.header.tree).await?;
+-        let l2 = self.read_block(l3.data().ptrs[i3]).await?;
+-        let l1 = self.read_block(l2.data().ptrs[i2]).await?;
+-        let l0 = self.read_block(l1.data().ptrs[i1]).await?;
+-        let raw = self.read_block(l0.data().ptrs[i0]).await?;
++        let l2_ptr = self.read_tree_list_ptr(self.header.tree, i3).await?;
++        let l1_ptr = self.read_tree_list_ptr(l2_ptr, i2).await?;
++        let l0_ptr = self.read_tree_list_ptr(l1_ptr, i1).await?;
++        let raw_ptr = self.read_tree_list_ptr(l0_ptr, i0).await?;
++        let raw = self.read_shared(raw_ptr, true).await?;
+ 
+         //TODO: transmute instead of copy?
+         let mut data = match T::empty(BlockLevel::default()) {
+@@ -531,9 +625,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
+                 return Err(Error::new(ENOENT));
+             }
+         };
+-        data.copy_from_slice(raw.data());
++        data.copy_from_slice(&raw);
+ 
+-        Ok((TreeData::new(ptr.id(), data), raw.addr()))
++        Ok((TreeData::new(ptr.id(), data), raw_ptr.addr()))
+     }
+ 
+     /// Walk the tree and return the contents of the data block that `ptr` points too.
+@@ -1569,39 +1663,29 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         node: &TreeData<Node>,
+         record_offset: u64,
+     ) -> Result<BlockPtr<RecordRaw>> {
+-        unsafe {
+-            match NodeLevel::new(record_offset).ok_or(Error::new(ERANGE))? {
+-                NodeLevel::L0(i0) => Ok(level_data(node)?.level0[i0]),
+-                NodeLevel::L1(i1, i0) => {
+-                    let l0 = self
+-                        .read_block_or_empty(level_data(node)?.level1[i1])
+-                        .await?;
+-                    Ok(l0.data().ptrs[i0])
+-                }
+-                NodeLevel::L2(i2, i1, i0) => {
+-                    let l1 = self
+-                        .read_block_or_empty(level_data(node)?.level2[i2])
+-                        .await?;
+-                    let l0 = self.read_block_or_empty(l1.data().ptrs[i1]).await?;
+-                    Ok(l0.data().ptrs[i0])
+-                }
+-                NodeLevel::L3(i3, i2, i1, i0) => {
+-                    let l2 = self
+-                        .read_block_or_empty(level_data(node)?.level3[i3])
+-                        .await?;
+-                    let l1 = self.read_block_or_empty(l2.data().ptrs[i2]).await?;
+-                    let l0 = self.read_block_or_empty(l1.data().ptrs[i1]).await?;
+-                    Ok(l0.data().ptrs[i0])
+-                }
+-                NodeLevel::L4(i4, i3, i2, i1, i0) => {
+-                    let l3 = self
+-                        .read_block_or_empty(level_data(node)?.level4[i4])
+-                        .await?;
+-                    let l2 = self.read_block_or_empty(l3.data().ptrs[i3]).await?;
+-                    let l1 = self.read_block_or_empty(l2.data().ptrs[i2]).await?;
+-                    let l0 = self.read_block_or_empty(l1.data().ptrs[i1]).await?;
+-                    Ok(l0.data().ptrs[i0])
+-                }
++        match NodeLevel::new(record_offset).ok_or(Error::new(ERANGE))? {
++            NodeLevel::L0(i0) => Ok(level_data(node)?.level0[i0]),
++            NodeLevel::L1(i1, i0) => {
++                let l0 = level_data(node)?.level1[i1];
++                self.read_list_ptr(l0, i0).await
++            }
++            NodeLevel::L2(i2, i1, i0) => {
++                let l1 = level_data(node)?.level2[i2];
++                let l0 = self.read_list_ptr(l1, i1).await?;
++                self.read_list_ptr(l0, i0).await
++            }
++            NodeLevel::L3(i3, i2, i1, i0) => {
++                let l2 = level_data(node)?.level3[i3];
++                let l1 = self.read_list_ptr(l2, i2).await?;
++                let l0 = self.read_list_ptr(l1, i1).await?;
++                self.read_list_ptr(l0, i0).await
++            }
++            NodeLevel::L4(i4, i3, i2, i1, i0) => {
++                let l3 = level_data(node)?.level4[i4];
++                let l2 = self.read_list_ptr(l3, i3).await?;
++                let l1 = self.read_list_ptr(l2, i2).await?;
++                let l0 = self.read_list_ptr(l1, i1).await?;
++                self.read_list_ptr(l0, i0).await
+             }
+         }
+     }
+@@ -1825,12 +1909,16 @@ impl<'a, D: Disk> Transaction<'a, D> {
+             let record_idx = offset / record_level.bytes();
+             let record_ptr = self.node_record_ptr(node, record_idx).await?;
+ 
+-            // The level of the record to read.
+-            // This is at most `record_level` due to the way `len` is computed.
+-            let level = BlockLevel::for_bytes((j + len) as u64);
+-
+-            let record = unsafe { self.read_record(record_ptr, level).await? };
+-            buf[bytes_read..bytes_read + len].copy_from_slice(&record.data()[j..j + len]);
++            // Copy what the record has, the rest is zero
++            let part = &mut buf[bytes_read..bytes_read + len];
++            let mut copied = 0;
++            if !record_ptr.is_null() {
++                let record = self.read_record_shared(record_ptr).await?;
++                let data = record.get(j..).unwrap_or_default();
++                copied = min(len, data.len());
++                part[..copied].copy_from_slice(&data[..copied]);
++            }
++            part[copied..].fill(0);
+ 
+             bytes_read += len;
+             offset += len as u64;
