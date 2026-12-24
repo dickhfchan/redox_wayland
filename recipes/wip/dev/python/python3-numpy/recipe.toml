@@ -1,0 +1,40 @@
+# numpy without a BLAS library: linear algebra uses its own, slower code
+[package]
+description = "Array computing for Python"
+dependencies = ["python312"]
+
+[source]
+tar = "https://files.pythonhosted.org/packages/4e/3a/8770c288c47f0b5c2a786d3c20e79f66fd245f2d42cd232d7cd5e00e83e5/numpy-2.5.5.tar.gz"
+blake3 = "b5398d51e70f5e95072682d6fe277657e06cb72c460f37a39dfbc4f9091ce092"
+
+[build]
+template = "custom"
+dev-dependencies = [
+    "host:python312",
+    "host:meson",
+    "host:python3-cython",
+    "host:python3-meson-python",
+    "host:python3-packaging",
+    "host:python3-pyproject-metadata",
+    "python312",
+]
+script = '''
+DYNAMIC_INIT
+# The cookbook's Meson and Cython, run by its Python: the build host's has another version
+mkdir -p tools
+printf "%s\\n" "#!/bin/sh" "exec ${COOKBOOK_PYTHON} -m mesonbuild.mesonmain \"\$@\"" > tools/meson
+printf "%s\\n" "#!/bin/sh" "exec ${COOKBOOK_PYTHON} -m cython \"\$@\"" > tools/cython
+chmod 755 tools/*
+export PATH="${PWD}/tools:${PATH}"
+
+# Only the cross file of cookbook_meson: pip runs Meson, through meson-python
+COOKBOOK_MESON=: COOKBOOK_NINJA=: cookbook_meson
+sed -i "s|^\\[binaries\\]|&\\npython = '${COOKBOOK_PYTHON}'|" cross_file.txt
+# Found out by running a program otherwise
+sed -i "s|^\[properties\]|&\nlongdouble_format = 'INTEL_EXTENDED_16_BYTES_LE'|" cross_file.txt
+
+COOKBOOK_PYTHON_PIP_FLAGS+=(--no-deps)
+cookbook_python -Csetup-args="--cross-file=${PWD}/cross_file.txt" -Csetup-args=-Dallow-noblas=true \
+    -Cbuild-dir="${PWD}/meson-build" -Ccompile-args="-j${COOKBOOK_MAKE_JOBS}"
+sed -i "1s|^#!.*|#!/usr/bin/env python3|" "${COOKBOOK_STAGE}"/usr/bin/{f2py,numpy-config}
+'''

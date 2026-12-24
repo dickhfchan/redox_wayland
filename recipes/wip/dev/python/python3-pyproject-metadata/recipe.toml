@@ -1,0 +1,16 @@
+[package]
+description = "Python project metadata (PEP 621) parsing, for meson-python"
+dependencies = ["python312"]
+
+[source]
+tar = "https://files.pythonhosted.org/packages/4f/76/1cae539918a7b1746d624c2f01560b793c22cd8c081157505bb9bbf0e34d/pyproject_metadata-0.12.1.tar.gz"
+blake3 = "46d03c416e3700d7717ffae9b23385ff8002b4785f34281a578e3ee076cf4aee"
+
+[build]
+template = "python"
+pipflags = ["--no-deps"]
+dev-dependencies = [
+    "host:python312",
+    "host:python3-flit_core",
+    "python312",
+]

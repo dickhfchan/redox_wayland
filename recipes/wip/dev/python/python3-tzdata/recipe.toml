@@ -1,0 +1,15 @@
+[package]
+description = "IANA time zone data for Python"
+dependencies = ["python312"]
+
+[source]
+tar = "https://files.pythonhosted.org/packages/7a/29/6a1391d31cd00ff9e927215a224a880e1e84e826b64ba80a499e51c074d8/tzdata-2026.6.tar.gz"
+blake3 = "20d35deb081e35b57f52272c776f77afbdbcd10347cfa2c7933b077d204dfe6f"
+
+[build]
+template = "python"
+dev-dependencies = [
+    "host:python312",
+    "host:python3-setuptools",
+    "python312",
+]

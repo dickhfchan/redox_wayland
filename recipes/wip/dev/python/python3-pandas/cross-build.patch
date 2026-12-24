@@ -1,0 +1,38 @@
+diff -urN a/generate_version.py b/generate_version.py
+--- a/generate_version.py	2026-11-30 08:43:57.000000000 -0800
++++ b/generate_version.py	2026-12-24 04:24:36.163747005 -0800
+@@ -5,7 +5,10 @@
+ import os
+ import sys
+ 
+-import versioneer
++try:
++    import versioneer
++except ImportError:  # not needed for a release: _version_meson.py has its version
++    versioneer = None
+ 
+ sys.path.insert(0, "")
+ 
+diff -urN a/pandas/meson.build b/pandas/meson.build
+--- a/pandas/meson.build	2026-11-30 08:43:57.000000000 -0800
++++ b/pandas/meson.build	2026-12-24 04:05:07.646676239 -0800
+@@ -3,16 +3,9 @@
+     [
+         '-c',
+         '''
+-import os
+-import numpy as np
+-try:
+-    # Check if include directory is inside the pandas dir
+-    # e.g. a venv created inside the pandas dir
+-    # If so, convert it to a relative path
+-    incdir = os.path.relpath(np.get_include())
+-except Exception:
+-    incdir = np.get_include()
+-print(incdir)
++import importlib.util, os
++spec = importlib.util.find_spec("numpy")
++print(os.path.join(os.path.dirname(spec.origin), "_core", "include"))
+      ''',
+     ],
+     check: true,

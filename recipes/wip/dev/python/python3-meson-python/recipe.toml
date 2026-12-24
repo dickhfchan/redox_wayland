@@ -1,0 +1,27 @@
+[package]
+description = "Build backend for Python packages that are built with Meson (numpy, pandas)"
+dependencies = ["python312"]
+
+[source]
+tar = "https://files.pythonhosted.org/packages/b4/40/343ae23722d5d66a7b94b752d1b194202640995296379333b274b1860871/meson_python-0.22.1.tar.gz"
+blake3 = "a012053991c0a21adaa5a89ec36d502f1a28f4c8c7a7cc21f9c1d460a01c21a6"
+
+[build]
+template = "custom"
+dev-dependencies = [
+    "host:python312",
+    "host:meson",
+    "host:python3-packaging",
+    "host:python3-pyproject-metadata",
+    "python312",
+]
+script = '''
+DYNAMIC_INIT
+# The cookbook's Meson, run by the cookbook's Python: the build host's has another version
+mkdir -p tools
+printf "%s\\n" "#!/bin/sh" "exec ${COOKBOOK_PYTHON} -m mesonbuild.mesonmain \"\$@\"" > tools/meson
+chmod 755 tools/meson
+export PATH="${PWD}/tools:${PATH}"
+COOKBOOK_PYTHON_PIP_FLAGS+=(--no-deps)
+cookbook_python
+'''
