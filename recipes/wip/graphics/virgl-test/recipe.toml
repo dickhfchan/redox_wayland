@@ -29,6 +29,12 @@ ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/sched-wake-test" "${COOKBOOK_SOURC
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/park-test" "${COOKBOOK_SOURCE}/park-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/futex-fork-test" "${COOKBOOK_SOURCE}/futex-fork-test.c" -lpthread
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/exit-race-test" "${COOKBOOK_SOURCE}/exit-race-test.c" -lpthread
+mkdir -p "${COOKBOOK_STAGE}/usr/lib/dlopen-tls-test"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/rusage-test" "${COOKBOOK_SOURCE}/rusage-test.c"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-flags-test" "${COOKBOOK_SOURCE}/spawn-flags-test.c"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/wcsftime-test" "${COOKBOOK_SOURCE}/wcsftime-test.c"
+${CC} -O2 -Wall -shared -fPIC -DLIB -o "${COOKBOOK_STAGE}/usr/lib/dlopen-tls-test/libgnu-unique.so" "${COOKBOOK_SOURCE}/gnu-unique-test.c"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/gnu-unique-test" "${COOKBOOK_SOURCE}/gnu-unique-test.c"
 # Desktop notification test client (libdbus)
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/notify-send" "${COOKBOOK_SOURCE}/notify-send.c" \\
     ${CPPFLAGS} -I"${COOKBOOK_SYSROOT}/include/dbus-1.0" -I"${COOKBOOK_SYSROOT}/lib/dbus-1.0/include" ${LDFLAGS} -ldbus-1

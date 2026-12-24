@@ -86,6 +86,26 @@ patches = [
     # A thread in dup2 and one opening a file each held the lock the other wanted and
     # both spun for good (Firefox, on closing a connection)
     "redox-fdcntl-lock-order.patch",
+    # getrusage: all zero (the kernel does not tell) instead of success with the caller's
+    # struct left uninitialised, and EINVAL for an unknown `who`
+    "redox-getrusage.patch",
+    # posix_spawn attribute flags get a bit each: SETPGROUP combined with SETSIGMASK read as
+    # SETSCHEDULER, which aborted the caller (ninja). SETSCHEDULER now fails with ENOSYS
+    "redox-spawn-flags.patch",
+    # ld.so aborted on STB_GNU_UNIQUE symbols, which g++ makes for statics of templates and
+    # inline functions (numpy); they count as global now
+    "redox-ldso-gnu-unique.patch",
+    # wcsftime was a stub: every date Python formatted came out empty. strftime, which it
+    # uses, gets %c, %G and %g, the right century (%C) and ISO week (%V), %U and %W with two
+    # digits, and no panic when there is no time zone name (%Z)
+    "redox-wcsftime.patch",
+    # log lines went out in a dozen or more small writes, about 0.4 s a line into a file: npm
+    # missed its TLS timeouts. One write a line now, and nothing by default for madvise and
+    # the TCP options that HTTP clients set on every connection
+    "redox-log-lines.patch",
+    # F_GETFL called the write end of a pipe read-only: Node.js wrote nothing to its standard
+    # output when that was a pipe
+    "redox-pipe-write-mode.patch",
 ]
 
 [build]

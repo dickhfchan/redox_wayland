@@ -1,0 +1,25 @@
+diff --git a/src/platform/redox/extra.rs b/src/platform/redox/extra.rs
+index ec32a20..fcdcad9 100644
+--- a/src/platform/redox/extra.rs
++++ b/src/platform/redox/extra.rs
+@@ -5,7 +5,7 @@ use crate::{
+     platform::types::*,
+ };
+ use redox_protocols::protocol::F_SETFD;
+-use syscall::{F_SETFL, O_RDONLY, O_WRONLY, error::*};
++use syscall::{O_RDONLY, O_WRONLY, error::*};
+ 
+ pub use redox_rt::proc::FdGuard;
+ 
+@@ -23,8 +23,9 @@ pub fn pipe2(flags: usize) -> syscall::error::Result<[c_int; 2]> {
+     let read_flags = flags | O_RDONLY;
+     let write_flags = flags | O_WRONLY;
+     let read_fd = FdGuard::open("/scheme/pipe", read_flags)?;
+-    let write_fd = read_fd.dup(b"write")?;
+-    write_fd.fcntl(F_SETFL, write_flags)?;
++    // Not dup and F_SETFL: that leaves the access mode as it is, and F_GETFL then calls this end
++    // read-only (libuv goes by that, and Node.js wrote nothing to its standard output)
++    let write_fd = read_fd.openat("write", write_flags, 0)?;
+     write_fd.fcntl(F_SETFD, write_flags)?;
+ 
+     let fds = [

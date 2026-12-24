@@ -1,0 +1,46 @@
+--- a/src/header/spawn/spawn_attr.rs
++++ b/src/header/spawn/spawn_attr.rs
+@@ -19,21 +19,24 @@
+     {
+         const POSIX_SPAWN_RESETIDS = 1;
+         const POSIX_SPAWN_SETPGROUP = 2;
+-        const POSIX_SPAWN_SETSIGDEF = 3;
++        const POSIX_SPAWN_SETSIGDEF = 8;
+         const POSIX_SPAWN_SETSIGMASK = 4;
+-        const POSIX_SPAWN_SETSCHEDPARAM = 5;
+-        const POSIX_SPAWN_SETSCHEDULER = 6;
+-        const POSIX_SPAWN_SETSID = 7;
++        const POSIX_SPAWN_SETSCHEDPARAM = 16;
++        const POSIX_SPAWN_SETSCHEDULER = 32;
++        const POSIX_SPAWN_SETSID = 64;
+     }
+ }
+ 
++// Flags are combined with `|`, so each is a bit of its own. RESETIDS, SETPGROUP and
++// SETSIGMASK keep the values they had when all were numbered 1 to 7.
++
+ pub const POSIX_SPAWN_RESETIDS: c_short = 1;
+ pub const POSIX_SPAWN_SETPGROUP: c_short = 2;
+-pub const POSIX_SPAWN_SETSIGDEF: c_short = 3;
++pub const POSIX_SPAWN_SETSIGDEF: c_short = 8;
+ pub const POSIX_SPAWN_SETSIGMASK: c_short = 4;
+-pub const POSIX_SPAWN_SETSCHEDPARAM: c_short = 5;
+-pub const POSIX_SPAWN_SETSCHEDULER: c_short = 6;
+-pub const POSIX_SPAWN_SETSID: c_short = 7;
++pub const POSIX_SPAWN_SETSCHEDPARAM: c_short = 16;
++pub const POSIX_SPAWN_SETSCHEDULER: c_short = 32;
++pub const POSIX_SPAWN_SETSID: c_short = 64;
+ 
+ /// A spawn attributes object.
+ #[repr(C)]
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1600,7 +1600,7 @@
+                     Ok(())
+                 }
+             };
+-            let set_scheduler = || -> Result<()> { todo!() };
++            let set_scheduler = || -> Result<()> { Err(Errno(ENOSYS)) };
+ 
+             // scheduling paramters must be set regardless of whether the flag POSIX_SPAWN_SETSCHEDPARAM is set
+             if flags.contains(Flags::POSIX_SPAWN_SETSCHEDULER) {

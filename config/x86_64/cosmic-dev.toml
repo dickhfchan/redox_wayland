@@ -343,6 +343,10 @@ pre)
     run proc-limits 60 proc-limits-test
     run fd-race 60 fd-race-test 10
     run sched-wake 90 sched-wake-test
+    run rusage 10 rusage-test
+    run spawn-flags 10 spawn-flags-test
+    run gnu-unique 10 gnu-unique-test
+    run wcsftime 10 wcsftime-test
     # A process finishes exiting while its other threads are going to sleep
     run exit-race 120 exit-race-test
     run coreutils-smoke 180 coreutils-smoke

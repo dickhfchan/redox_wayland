@@ -1,0 +1,118 @@
+diff --git a/src/platform/logger.rs b/src/platform/logger.rs
+index f42a8e5..4601642 100644
+--- a/src/platform/logger.rs
++++ b/src/platform/logger.rs
+@@ -288,11 +288,9 @@ impl log::Log for RedoxLogger {
+         if record.metadata().level() <= output.filter {
+             let mut endpoint_guard = output.endpoint.lock();
+ 
+-            let _ = Self::write_record(
+-                record,
+-                self.process_name.as_deref(),
+-                endpoint_guard.as_mut(),
+-            );
++            let mut line = LineWriter::new(endpoint_guard.as_mut());
++            let _ = Self::write_record(record, self.process_name.as_deref(), &mut line);
++            let _ = line.flush();
+         }
+     }
+     fn flush(&self) {
+@@ -300,6 +298,49 @@ impl log::Log for RedoxLogger {
+     }
+ }
+ 
++/// Collects a line, so that it goes out in one write: formatting makes a dozen or more small
++/// pieces, and a write to a file can take tens of milliseconds. It does not allocate, as the
++/// allocator can log too.
++struct LineWriter<'a> {
++    endpoint: &'a mut dyn fmt::Write,
++    buf: [u8; 512],
++    len: usize,
++}
++
++impl<'a> LineWriter<'a> {
++    fn new(endpoint: &'a mut dyn fmt::Write) -> Self {
++        Self {
++            endpoint,
++            buf: [0; 512],
++            len: 0,
++        }
++    }
++
++    fn flush(&mut self) -> fmt::Result {
++        let len = core::mem::take(&mut self.len);
++        if len == 0 {
++            return Ok(());
++        }
++        // Only whole strs are put in
++        let text = core::str::from_utf8(&self.buf[..len]).map_err(|_| fmt::Error)?;
++        self.endpoint.write_str(text)
++    }
++}
++
++impl fmt::Write for LineWriter<'_> {
++    fn write_str(&mut self, s: &str) -> fmt::Result {
++        if s.len() > self.buf.len() - self.len {
++            self.flush()?;
++        }
++        if s.len() > self.buf.len() {
++            return self.endpoint.write_str(s);
++        }
++        self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
++        self.len += s.len();
++        Ok(())
++    }
++}
++
+ struct LineFmt(Option<u32>);
+ impl fmt::Display for LineFmt {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+diff --git a/src/platform/redox/mod.rs b/src/platform/redox/mod.rs
+index b635753..692d828 100644
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1069,9 +1069,9 @@ impl Pal for Sys {
+     }
+ 
+     unsafe fn madvise(addr: *mut c_void, len: usize, flags: c_int) -> Result<()> {
+-        todo_skip!(
+-            0,
+-            "madvise({:p}, 0x{:x}, 0x{:x}): not implemented",
++        // Only advice, and allocators give it all the time: not worth a message by default
++        log::debug!(
++            "TODO: madvise({:p}, 0x{:x}, 0x{:x}): not implemented",
+             addr,
+             len,
+             flags
+diff --git a/src/platform/redox/socket.rs b/src/platform/redox/socket.rs
+index 89d3651..e89692e 100644
+--- a/src/platform/redox/socket.rs
++++ b/src/platform/redox/socket.rs
+@@ -22,7 +22,8 @@ use crate::{
+             EPIPE, EPROTONOSUPPORT,
+         },
+         fcntl,
+-        netinet_in::{in_addr, in_port_t, sockaddr_in},
++        netinet_in::{IPPROTO_TCP, in_addr, in_port_t, sockaddr_in},
++        netinet_tcp::{TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY},
+         signal::SIGPIPE,
+         sys_select::timeval,
+         sys_socket::{
+@@ -1072,6 +1073,17 @@ impl PalSocket for Sys {
+             }
+         }
+ 
++        if level == c_int::from(IPPROTO_TCP)
++            && matches!(
++                option_name,
++                TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT
++            )
++        {
++            // Nothing goes wrong without them, and HTTP clients set them on every connection
++            log::debug!("TODO: setsockopt({socket}, IPPROTO_TCP, {option_name}): ignored");
++            return Ok(());
++        }
++
+         todo_skip!(
+             0,
+             "setsockopt({}, {}, {}, {:?}) - unknown option",

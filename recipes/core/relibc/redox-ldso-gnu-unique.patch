@@ -1,0 +1,13 @@
+--- a/src/ld_so/dso.rs
++++ b/src/ld_so/dso.rs
+@@ -598,7 +598,9 @@
+             },
+             // TODO(andypython): move this into [`Symbol`]
+             match sym.st_bind() {
+-                elf::STB_GLOBAL => SymbolBinding::Global,
++                // g++ marks statics of templates and inline functions as unique in the
++                // process. TODO: a library loaded with RTLD_LOCAL still gets its own copy
++                elf::STB_GLOBAL | elf::STB_GNU_UNIQUE => SymbolBinding::Global,
+                 elf::STB_WEAK => SymbolBinding::Weak,
+                 bind => unreachable!("get_sym bind {bind}"),
+             },

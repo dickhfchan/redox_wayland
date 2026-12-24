@@ -1,0 +1,375 @@
+diff -urN a/src/header/time/mod.rs b/src/header/time/mod.rs
+--- a/src/header/time/mod.rs	2026-12-24 03:51:28.429553252 -0800
++++ b/src/header/time/mod.rs	2026-12-24 03:51:28.538916618 -0800
+@@ -37,7 +37,7 @@
+ pub mod constants;
+ 
+ mod posix_tz;
+-mod strftime;
++pub(crate) mod strftime;
+ mod strptime;
+ pub use strptime::strptime;
+ 
+@@ -517,8 +517,10 @@
+     timeptr: *const tm,
+ ) -> size_t {
+     let mut w = platform::StringWriter(s, maxsize);
+-    let ret = unsafe { strftime::strftime(&mut w, format, timeptr) };
+-    if ret < maxsize { ret } else { 0 }
++    match unsafe { strftime::strftime(&mut w, format, timeptr) } {
++        Some(written) if written < maxsize => written,
++        _ => 0,
++    }
+ }
+ 
+ // See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/strftime.html>.
+diff -urN a/src/header/time/strftime.rs b/src/header/time/strftime.rs
+--- a/src/header/time/strftime.rs	2026-12-24 03:51:28.429783633 -0800
++++ b/src/header/time/strftime.rs	2026-12-24 03:51:28.536870550 -0800
+@@ -46,7 +46,14 @@
+ /// Use `langinfo` for locale-based day/month names,
+ /// but still hard-codes other aspects of the "C" locale (like numeric/date
+ /// formats) and ignores `%E` / `%O` variations.
+-pub unsafe fn strftime<W: WriteByte>(w: &mut W, format: *const c_char, t: *const tm) -> size_t {
++///
++/// Returns the number of bytes, or `None` for a conversion it does not know
++/// (an empty result is valid: `%Z` without a time zone).
++pub unsafe fn strftime<W: WriteByte>(
++    w: &mut W,
++    format: *const c_char,
++    t: *const tm,
++) -> Option<size_t> {
+     /// Helper that actually parses the format string and writes output.
+     pub unsafe fn inner_strftime<W: WriteByte>(
+         w: &mut W,
+@@ -141,13 +148,13 @@
+ 
+                 // Century: %C
+                 b'C' => {
+-                    let mut year = unsafe { (*t).tm_year } / 100;
+-                    if unsafe { (*t).tm_year } % 100 != 0 {
+-                        year += 1;
+-                    }
+-                    w!("{:02}", year + 19);
++                    let year = i64::from(unsafe { (*t).tm_year }) + 1900;
++                    w!("{:02}", year.div_euclid(100));
+                 }
+ 
++                // Date and time: %c, as nl_langinfo(D_T_FMT)
++                b'c' => w!(recurse "%a %b %e %H:%M:%S %Y"),
++
+                 // Day of month: %d
+                 b'd' => w!("{:02}", unsafe { (*t).tm_mday }),
+ 
+@@ -160,6 +167,10 @@
+                 // ISO 8601 date: %F => %Y-%m-%d
+                 b'F' => w!(recurse "%Y-%m-%d"),
+ 
++                // Year of the ISO 8601 week: %G, and its last two digits: %g
++                b'G' => w!("{}", iso_week(unsafe { &*t }).0),
++                b'g' => w!("{:02}", iso_week(unsafe { &*t }).0.rem_euclid(100)),
++
+                 // Hour (00-23): %H
+                 b'H' => w!("{:02}", unsafe { (*t).tm_hour }),
+ 
+@@ -217,19 +228,19 @@
+ 
+                 // Sunday-based week of year: %U
+                 b'U' => w!(
+-                    "{}",
++                    "{:02}",
+                     (unsafe { (*t).tm_yday } + 7 - unsafe { (*t).tm_wday }) / 7
+                 ),
+ 
+                 // ISO-8601 week of year
+-                b'V' => w!("{}", week_of_year(unsafe { &*t })),
++                b'V' => w!("{:02}", iso_week(unsafe { &*t }).1),
+ 
+                 // Weekday (0-6, Sunday=0): %w
+                 b'w' => w!("{}", unsafe { (*t).tm_wday }),
+ 
+                 // Monday-based week of year: %W
+                 b'W' => w!(
+-                    "{}",
++                    "{:02}",
+                     (unsafe { (*t).tm_yday } + 7 - (unsafe { (*t).tm_wday } + 6) % 7) / 7
+                 ),
+ 
+@@ -240,10 +251,10 @@
+                 b'X' => w!(recurse "%T"),
+ 
+                 // Last two digits of year: %y
+-                b'y' => w!("{:02}", unsafe { (*t).tm_year } % 100),
++                b'y' => w!("{:02}", unsafe { (*t).tm_year }.rem_euclid(100)),
+ 
+                 // Full year: %Y
+-                b'Y' => w!("{}", unsafe { (*t).tm_year } + 1900),
++                b'Y' => w!("{}", i64::from(unsafe { (*t).tm_year }) + 1900),
+ 
+                 // Timezone offset: %z
+                 b'z' => {
+@@ -259,11 +270,13 @@
+                     w!("{}{:02}{:02}", sign, hour, min)
+                 }
+ 
+-                // Timezone name: %Z
+-                b'Z' => w!(
+-                    "{}",
+-                    unsafe { CStr::from_ptr((*t).tm_zone) }.to_str().unwrap()
+-                ),
++                // Timezone name: %Z (nothing if there is none)
++                b'Z' => {
++                    let zone = unsafe { (*t).tm_zone };
++                    if !zone.is_null() {
++                        w!(unsafe { CStr::from_ptr(zone) }.to_str().unwrap_or_default());
++                    }
++                }
+ 
+                 // Date+time+TZ: %+
+                 b'+' => w!(recurse "%a %b %d %T %Z %Y"),
+@@ -281,34 +294,33 @@
+     // Wrap the writer in a CountingWriter to return how many bytes were written.
+     let mut cw = platform::CountingWriter::new(w);
+     if unsafe { !inner_strftime(&mut cw, format, t) } {
+-        return 0;
++        return None;
+     }
+-    cw.written
++    Some(cw.written)
+ }
+ 
+-/// Calculate number of weeks in a year as defined by ISO 8601
++/// The ISO 8601 week a date is in: the year the week counts to and its number.
+ ///
+-/// ## Source
+-/// https://en.wikipedia.org/wiki/ISO_week_date
+-fn weeks_per_year(year: c_int) -> c_int {
+-    let year = f64::from(year);
+-    #[expect(clippy::cast_possible_truncation, reason = "cannot use TryFrom")]
+-    let p_y = (year + (year / 4.) - (year / 100.) + (year / 400.)) as c_int % 7;
+-    if p_y == 4 { 53 } else { 52 }
+-}
+-
+-/// Calculate the week of the year accounting for leap weeks (ISO 8601)
++/// Weeks start on Monday and count to the year their Thursday is in.
+ ///
+-/// ## Source
+-/// https://en.wikipedia.org/wiki/ISO_week_date
+-fn week_of_year(time: &tm) -> c_int {
+-    let week = (10 + time.tm_yday - time.tm_wday) / 7;
+-
+-    if week <= 1 {
+-        weeks_per_year(time.tm_year - 1)
+-    } else if week > weeks_per_year(time.tm_year) {
+-        1
++/// See <https://en.wikipedia.org/wiki/ISO_week_date>.
++fn iso_week(time: &tm) -> (i64, c_int) {
++    fn days_in_year(year: i64) -> c_int {
++        if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
++            366
++        } else {
++            365
++        }
++    }
++
++    let year = i64::from(time.tm_year) + 1900;
++    // Day of the year (from 0) of this week's Thursday
++    let thursday = time.tm_yday - (time.tm_wday + 6) % 7 + 3;
++    if thursday < 0 {
++        (year - 1, (thursday + days_in_year(year - 1)) / 7 + 1)
++    } else if thursday >= days_in_year(year) {
++        (year + 1, (thursday - days_in_year(year)) / 7 + 1)
+     } else {
+-        week
++        (year, thursday / 7 + 1)
+     }
+ }
+diff -urN a/src/header/wchar/mod.rs b/src/header/wchar/mod.rs
+--- a/src/header/wchar/mod.rs	2026-12-24 03:51:28.431606291 -0800
++++ b/src/header/wchar/mod.rs	2026-12-24 03:51:28.541134487 -0800
+@@ -28,6 +28,7 @@
+ };
+ 
+ mod utf8;
++mod wcsftime;
+ mod wprintf;
+ mod wscanf;
+ 
+@@ -569,15 +570,17 @@
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcsftime.html>.
+ #[unsafe(no_mangle)]
+-#[expect(unused_variables, reason = "function not yet implemented")]
+-pub extern "C" fn wcsftime(
++pub unsafe extern "C" fn wcsftime(
+     wcs: *mut wchar_t,
+     maxsize: size_t,
+     format: *const wchar_t,
+     timptr: *const tm,
+ ) -> size_t {
+-    todo_skip!(0, "wcsftime is not implemented");
+-    0
++    if maxsize == 0 {
++        return 0;
++    }
++    let out = unsafe { slice::from_raw_parts_mut(wcs.cast::<mem::MaybeUninit<wchar_t>>(), maxsize) };
++    unsafe { wcsftime::wcsftime(out, format, timptr) }.unwrap_or(0)
+ }
+ 
+ /// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcslen.html>.
+diff -urN a/src/header/wchar/wcsftime.rs b/src/header/wchar/wcsftime.rs
+--- a/src/header/wchar/wcsftime.rs	1969-12-31 16:00:00.000000000 -0800
++++ b/src/header/wchar/wcsftime.rs	2026-12-24 03:51:28.543297794 -0800
+@@ -0,0 +1,92 @@
++// `wcsftime` implementation.
++//
++// See <https://pubs.opengroup.org/onlinepubs/9799919799/functions/wcsftime.html>.
++
++use alloc::string::String;
++use core::{fmt, mem::MaybeUninit};
++
++use crate::{
++    header::time::{strftime::strftime, tm},
++    platform::{
++        WriteByte,
++        types::{c_char, wchar_t},
++    },
++};
++
++/// Collects what `strftime` gives for one conversion.
++struct Conversion(String);
++
++impl fmt::Write for Conversion {
++    fn write_str(&mut self, s: &str) -> fmt::Result {
++        self.0.push_str(s);
++        Ok(())
++    }
++}
++
++impl WriteByte for Conversion {
++    // `strftime` writes text byte by byte, which here is only the ASCII between
++    // the conversions that some conversions stand for (the '/' in %D)
++    fn write_u8(&mut self, byte: u8) -> fmt::Result {
++        if !byte.is_ascii() {
++            return Err(fmt::Error);
++        }
++        self.0.push(char::from(byte));
++        Ok(())
++    }
++}
++
++/// Formats `t` into `out`, with a terminating null, and returns the length without it.
++///
++/// Returns `None` if the result does not fit or a conversion is unknown.
++///
++/// The text between conversions is copied as it is, valid characters or not:
++/// Python passes undecodable bytes on as lone surrogates.
++pub unsafe fn wcsftime(
++    out: &mut [MaybeUninit<wchar_t>],
++    mut format: *const wchar_t,
++    t: *const tm,
++) -> Option<usize> {
++    let mut len = 0;
++    let mut put = |c: wchar_t| {
++        out.get_mut(len)?.write(c);
++        len += 1;
++        Some(())
++    };
++    let mut next = || {
++        let c = unsafe { *format };
++        if c != 0 {
++            format = unsafe { format.add(1) };
++        }
++        c
++    };
++
++    loop {
++        let c = next();
++        if c == 0 {
++            break;
++        }
++        if c != wchar_t::from(b'%') {
++            put(c)?;
++            continue;
++        }
++
++        // Locales' own forms (%E, %O) are the plain ones here, as in strftime
++        let mut specifier = next();
++        if specifier == wchar_t::from(b'E') || specifier == wchar_t::from(b'O') {
++            specifier = next();
++        }
++        let specifier = u8::try_from(specifier)
++            .ok()
++            .filter(|c| c.is_ascii_graphic())?;
++
++        let conversion = [b'%', specifier, 0];
++        let mut text = Conversion(String::new());
++        unsafe { strftime(&mut text, conversion.as_ptr().cast::<c_char>(), t) }?;
++        for c in text.0.chars() {
++            put(wchar_t::try_from(u32::from(c)).ok()?)?;
++        }
++    }
++
++    put(0)?;
++    Some(len - 1)
++}
+diff -urN a/tests/expected/time/strftime.stdout b/tests/expected/time/strftime.stdout
+--- a/tests/expected/time/strftime.stdout	2026-12-24 03:51:28.449189343 -0800
++++ b/tests/expected/time/strftime.stdout	2026-12-24 03:51:28.547135183 -0800
+@@ -1,5 +1,5 @@
+ 20: Tue Tuesday Jul July
+-16: The 21st century
++16: The 20st century
+ 11: 06:25:42 AM
+ 11: 03:00:00 PM
+ 5: 15:00
+@@ -10,5 +10,5 @@
+ 53
+ 52
+ 52
+-1
++52
+ 53
+diff -urN a/tests/time/strftime.c b/tests/time/strftime.c
+--- a/tests/time/strftime.c	2026-12-24 03:51:28.464162631 -0800
++++ b/tests/time/strftime.c	2026-12-24 03:51:28.545254222 -0800
+@@ -121,12 +121,12 @@
+     // Saturday 2005-01-01
+     time.tm_yday = 0;
+     time.tm_wday = 6;
+-    time.tm_year = 2005;
++    time.tm_year = 2005 - 1900;
+     strftime(buf, V_BUFSZ, "%V", &time);
+     puts(buf);
+ 
+     // Saturday 2005-12-31
+-    time.tm_yday = 365;
++    time.tm_yday = 364;
+     time.tm_wday = 6;
+     strftime(buf, V_BUFSZ, "%V", &time);
+     puts(buf);
+@@ -134,21 +134,21 @@
+     // Sunday 2006-01-01
+     time.tm_yday = 0;
+     time.tm_wday = 0;
+-    time.tm_year = 2006;
++    time.tm_year = 2006 - 1900;
+     strftime(buf, V_BUFSZ, "%V", &time);
+     puts(buf);
+ 
+     // Sunday 2008-12-28
+     time.tm_yday = 362;
+     time.tm_wday = 0;
+-    time.tm_year = 2008;
++    time.tm_year = 2008 - 1900;
+     strftime(buf, V_BUFSZ, "%V", &time);
+     puts(buf);
+ 
+     // Friday 2010-01-01
+     time.tm_yday = 0;
+     time.tm_wday = 5;
+-    time.tm_year = 2010;
++    time.tm_year = 2010 - 1900;
+     strftime(buf, V_BUFSZ, "%V", &time);
+     puts(buf);
+ }
