@@ -1,0 +1,319 @@
+diff -ruN a/src/allocator/linked_list.rs b/src/allocator/linked_list.rs
+--- a/src/allocator/linked_list.rs	2026-12-24 14:36:10.963279020 -0800
++++ b/src/allocator/linked_list.rs	2026-12-24 14:36:10.930671002 -0800
+@@ -1,50 +1,72 @@
++use super::size_classes::{Class, SizeClasses, PAGE};
+ use crate::memory::KernelMapper;
+ use core::{
+     alloc::{GlobalAlloc, Layout},
+-    ptr::NonNull,
++    ptr::{self, NonNull},
+ };
+ use linked_list_allocator::Heap;
+ use spin::Mutex;
+ 
+-static HEAP: Mutex<Option<Heap>> = Mutex::new(None);
++struct State {
++    /// Small blocks
++    classes: SizeClasses,
++    /// Everything else, and the pages that the small blocks are cut from
++    heap: Heap,
++}
++
++static STATE: Mutex<Option<State>> = Mutex::new(None);
+ 
+ pub struct Allocator;
+ 
+ impl Allocator {
+     pub unsafe fn init(offset: usize, size: usize) {
++        *STATE.lock() = Some(State {
++            classes: SizeClasses::new(),
++            heap: unsafe { Heap::new(offset, size) },
++        });
++    }
++}
++
++/// Allocates from the heap, which grows until `layout` fits
++unsafe fn heap_alloc(heap: &mut Heap, layout: Layout) -> NonNull<u8> {
++    loop {
++        if let Ok(ptr) = heap.allocate_first_fit(layout) {
++            return ptr;
++        }
+         unsafe {
+-            *HEAP.lock() = Some(Heap::new(offset, size));
++            super::map_heap(
++                &mut KernelMapper::lock_rw(),
++                crate::kernel_heap_offset() + heap.size(),
++                super::KERNEL_HEAP_SIZE,
++            );
++            heap.extend(super::KERNEL_HEAP_SIZE);
+         }
+     }
+ }
+ 
+ unsafe impl GlobalAlloc for Allocator {
+     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+-        unsafe {
+-            while let Some(ref mut heap) = *HEAP.lock() {
+-                match heap.allocate_first_fit(layout) {
+-                    Ok(ptr) => return ptr.as_ptr(),
+-                    Err(()) => {
+-                        let size = heap.size();
+-                        super::map_heap(
+-                            &mut KernelMapper::lock_rw(),
+-                            crate::kernel_heap_offset() + size,
+-                            super::KERNEL_HEAP_SIZE,
+-                        );
+-                        heap.extend(super::KERNEL_HEAP_SIZE);
+-                    }
+-                }
+-            }
+-            panic!("__rust_allocate: heap not initialized");
++        let mut guard = STATE.lock();
++        let State { classes, heap } = guard.as_mut().expect("heap not initialized");
++        let Some(class) = Class::of(layout) else {
++            return unsafe { heap_alloc(heap, layout) }.as_ptr();
++        };
++        if let Some(block) = classes.pop(class) {
++            return block.as_ptr();
+         }
++        unsafe { classes.refill(class, heap_alloc(heap, PAGE)) };
++        classes.pop(class).map_or(ptr::null_mut(), NonNull::as_ptr)
+     }
+ 
+     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++        let mut guard = STATE.lock();
++        let State { classes, heap } = guard.as_mut().expect("heap not initialized");
+         unsafe {
+-            HEAP.lock()
+-                .as_mut()
+-                .expect("heap not initialized")
+-                .deallocate(NonNull::new_unchecked(ptr), layout)
++            let ptr = NonNull::new_unchecked(ptr);
++            match Class::of(layout) {
++                Some(class) => classes.push(class, ptr),
++                None => heap.deallocate(ptr, layout),
++            }
+         }
+     }
+ }
+diff -ruN a/src/allocator/mod.rs b/src/allocator/mod.rs
+--- a/src/allocator/mod.rs	2026-12-24 14:36:10.963377636 -0800
++++ b/src/allocator/mod.rs	2026-12-24 14:36:10.930972457 -0800
+@@ -3,6 +3,7 @@
+ 
+ pub use self::linked_list::Allocator;
+ mod linked_list;
++mod size_classes;
+ 
+ /// Size of kernel heap
+ const KERNEL_HEAP_SIZE: usize = ::rmm::MEGABYTE;
+diff -ruN a/src/allocator/size_classes.rs b/src/allocator/size_classes.rs
+--- a/src/allocator/size_classes.rs	1969-12-31 16:00:00.000000000 -0800
++++ b/src/allocator/size_classes.rs	2026-12-24 14:36:10.930849178 -0800
+@@ -0,0 +1,205 @@
++//! Free lists of small blocks, one for each size, in front of the kernel heap.
++//!
++//! The heap keeps its free memory in one list sorted by address, which it walks on
++//! every allocation and every release. Here both take the first block of a list.
++//!
++//! Blocks are cut from whole pages and stay with their size: they are used again for
++//! that size, but do not go back to the heap (which never shrinks either).
++
++use core::{
++    alloc::Layout,
++    ptr::{self, NonNull},
++};
++
++/// Blocks are cut from pages of this size, aligned to it
++pub const PAGE: Layout = match Layout::from_size_align(4096, 4096) {
++    Ok(layout) => layout,
++    Err(_) => unreachable!(),
++};
++
++const MIN_SHIFT: u32 = 4;
++const MAX_SHIFT: u32 = 11;
++const CLASSES: usize = (MAX_SHIFT - MIN_SHIFT + 1) as usize;
++
++/// A power of two from 16 to 2048 bytes
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct Class(usize);
++
++impl Class {
++    /// The smallest class that fits `layout`; `None` when it is too large for all of them
++    pub fn of(layout: Layout) -> Option<Self> {
++        // A block is aligned to its size
++        let size = layout.size().max(layout.align()).max(1 << MIN_SHIFT);
++        if size > 1 << MAX_SHIFT {
++            return None;
++        }
++        Some(Self(
++            (size.next_power_of_two().trailing_zeros() - MIN_SHIFT) as usize,
++        ))
++    }
++
++    fn size(self) -> usize {
++        1 << (self.0 + MIN_SHIFT as usize)
++    }
++}
++
++struct FreeBlock {
++    next: *mut FreeBlock,
++}
++
++pub struct SizeClasses {
++    free: [*mut FreeBlock; CLASSES],
++}
++
++// SAFETY: the pointers are to blocks that only the lists know of
++unsafe impl Send for SizeClasses {}
++
++impl SizeClasses {
++    pub const fn new() -> Self {
++        Self {
++            free: [ptr::null_mut(); CLASSES],
++        }
++    }
++
++    /// Takes a free block of `class`, if there is one
++    pub fn pop(&mut self, class: Class) -> Option<NonNull<u8>> {
++        let block = NonNull::new(self.free[class.0])?;
++        // SAFETY: a block in a list is free, and `push` wrote its `next`
++        self.free[class.0] = unsafe { block.as_ref().next };
++        Some(block.cast())
++    }
++
++    /// Puts a block on the list of `class`
++    ///
++    /// # Safety
++    /// `block` came from `pop` with this `class`, or is `class.size()` bytes aligned to
++    /// that size, and nothing uses it any more.
++    pub unsafe fn push(&mut self, class: Class, block: NonNull<u8>) {
++        let block = block.cast::<FreeBlock>();
++        unsafe {
++            block.write(FreeBlock {
++                next: self.free[class.0],
++            });
++        }
++        self.free[class.0] = block.as_ptr();
++    }
++
++    /// Cuts a page into blocks of `class`
++    ///
++    /// # Safety
++    /// `page` was allocated with the layout [`PAGE`] and is given up for good.
++    pub unsafe fn refill(&mut self, class: Class, page: NonNull<u8>) {
++        // From the end, so that they are handed out in ascending order
++        for offset in (0..PAGE.size()).step_by(class.size()).rev() {
++            unsafe { self.push(class, page.add(offset)) };
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{collections::BTreeMap, vec::Vec};
++
++    fn layout(size: usize, align: usize) -> Layout {
++        Layout::from_size_align(size, align).unwrap()
++    }
++
++    fn page() -> NonNull<u8> {
++        NonNull::new(unsafe { std::alloc::alloc(PAGE) }).unwrap()
++    }
++
++    #[test]
++    fn class_fits_size_and_alignment() {
++        for size in 1..=2048 {
++            for align in [1, 2, 8, 16, 64, 1024, 2048] {
++                let class = Class::of(layout(size, align)).unwrap();
++                assert!(class.size() >= size && class.size() % align == 0);
++                assert!(class.size() == 16 || class.size() / 2 < size.max(align));
++            }
++        }
++    }
++
++    #[test]
++    fn large_layouts_have_no_class() {
++        assert_eq!(Class::of(layout(2049, 1)), None);
++        assert_eq!(Class::of(layout(8, 4096)), None);
++        assert_eq!(Class::of(PAGE), None);
++        assert_eq!(Class::of(layout(isize::MAX as usize, 1)), None);
++    }
++
++    #[test]
++    fn empty_list_gives_nothing() {
++        let mut classes = SizeClasses::new();
++        assert_eq!(classes.pop(Class::of(layout(16, 8)).unwrap()), None);
++    }
++
++    #[test]
++    fn page_is_cut_into_all_its_blocks() {
++        for shift in MIN_SHIFT..=MAX_SHIFT {
++            let class = Class::of(layout(1 << shift, 1)).unwrap();
++            let mut classes = SizeClasses::new();
++            let page = page();
++            unsafe { classes.refill(class, page) };
++            for i in 0..PAGE.size() >> shift {
++                let block = classes.pop(class).unwrap();
++                assert_eq!(
++                    block.as_ptr() as usize,
++                    page.as_ptr() as usize + (i << shift)
++                );
++            }
++            assert_eq!(classes.pop(class), None);
++        }
++    }
++
++    #[test]
++    fn released_block_is_used_again_for_its_class_only() {
++        let (small, large) = (Class(1), Class(2));
++        let mut classes = SizeClasses::new();
++        unsafe { classes.refill(small, page()) };
++        let block = classes.pop(small).unwrap();
++        unsafe { classes.push(small, block) };
++        assert_eq!(classes.pop(large), None);
++        assert_eq!(classes.pop(small), Some(block));
++    }
++
++    /// Random allocations and releases: no two live blocks overlap or get overwritten
++    #[test]
++    fn live_blocks_stay_apart() {
++        let mut classes = SizeClasses::new();
++        let mut live: BTreeMap<usize, (usize, Class, u8)> = BTreeMap::new();
++        let mut seed = 1_u64;
++        let mut random = |n: u64| {
++            seed = seed
++                .wrapping_mul(6364136223846793005)
++                .wrapping_add(1442695040888963407);
++            (seed >> 33) % n
++        };
++        for step in 0..200_000_u64 {
++            if live.len() > 3000 || (!live.is_empty() && random(5) < 2) {
++                let keys: Vec<usize> = live.keys().copied().take(64).collect();
++                let at = keys[random(keys.len() as u64) as usize];
++                let (len, class, byte) = live.remove(&at).unwrap();
++                let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len) };
++                assert!(bytes.iter().all(|&b| b == byte));
++                unsafe { classes.push(class, NonNull::new(at as *mut u8).unwrap()) };
++            } else {
++                let len = 1 + random(2048) as usize;
++                let class = Class::of(layout(len, 8)).unwrap();
++                let block = classes.pop(class).unwrap_or_else(|| {
++                    unsafe { classes.refill(class, page()) };
++                    classes.pop(class).unwrap()
++                });
++                let at = block.as_ptr() as usize;
++                if let Some((&before, &(before_len, ..))) = live.range(..=at).next_back() {
++                    assert!(before + before_len <= at);
++                }
++                if let Some((&after, _)) = live.range(at..).next() {
++                    assert!(at + len <= after);
++                }
++                unsafe { block.write_bytes(step as u8, len) };
++                live.insert(at, (len, class, step as u8));
++            }
++        }
++    }
++}

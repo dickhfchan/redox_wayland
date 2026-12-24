@@ -47,6 +47,10 @@ patches = [
     # a direct switch kept its time from the old one: with every CPU busy (Firefox)
     # redoxfs waited up to 15 s for its turn, and everything that reads files with it
     "redox-sched-vtime-migrate.patch",
+    # Kernel heap: free lists by size for blocks up to 2 KB. Every allocation and every
+    # release walked one list of all free memory under a lock that all CPUs share, and the
+    # list got longer with uptime (creating a thread: 1228 us, now 427)
+    "redox-heap-size-classes.patch",
 ]
 
 [build]
