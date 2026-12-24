@@ -11,7 +11,7 @@
 # - rquickjs-sys-redox.patch: the 64-bit Unix bindings on Redox.
 [source]
 git = "https://github.com/dickhfchan/chrominos.git"
-rev = "a97b6f0749422c62593a7dee1c8aa271a5b6297c"
+rev = "0fda55a08543fac60b9e2c5a9ecbdc60c8a6346b"
 
 [build]
 template = "custom"
