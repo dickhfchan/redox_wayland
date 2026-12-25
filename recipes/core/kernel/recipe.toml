@@ -65,6 +65,10 @@ patches = [
     # A thread that ends itself exits when its system call returns, not inside it: what the call
     # held was never dropped, and with it the thread's record and kernel stack, 70 KB each time
     "redox-thread-exit-leak.patch",
+    # Two owners that let go of a file at the same moment each left closing it to the other: the
+    # reader of a pipe then waited for ever. The same for the files of a program whose last two
+    # threads end together, and for files mapped or sent to a server
+    "redox-close-last-owner.patch",
     # A program that called a daemon lends it its CPU time. If another CPU woke the program just as
     # the daemon went to sleep, the kernel went on with the sleeping daemon, which saw a wait
     # interrupted by no signal. That ended the process manager, and the desktop froze

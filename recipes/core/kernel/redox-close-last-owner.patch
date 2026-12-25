@@ -1,0 +1,64 @@
+--- a/src/context/file.rs
++++ b/src/context/file.rs
+@@ -136,7 +136,8 @@
+             }
+         }
+ 
+-        if let Ok(file) = Arc::try_unwrap(self.description).map(RwLock::into_inner) {
++        // Not try_unwrap: if the last two owners close it at the same time, that fails for both
++        if let Some(file) = Arc::into_inner(self.description).map(RwLock::into_inner) {
+             file.try_close(token)?;
+         }
+ 
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -103,7 +103,7 @@
+         let funmap_result = scheme_res
+             .and_then(|scheme| scheme.kfunmap(number, base_offset, self.size, self.flags, token));
+ 
+-        if let Ok(fd) = Arc::try_unwrap(description) {
++        if let Some(fd) = Arc::into_inner(description) {
+             fd.into_inner().try_close(token)?;
+         }
+         funmap_result?;
+--- a/src/memory/mod.rs
++++ b/src/memory/mod.rs
+@@ -1436,6 +1436,7 @@
+                     );
+                     if context::is_current(&ctx_lock) {
+                         drop(ctx_guard);
++                        drop(ctx_lock);
+                         crate::syscall::exit_this_context(None, &mut token);
+                         unreachable!();
+                     } else {
+--- a/src/scheme/user.rs
++++ b/src/scheme/user.rs
+@@ -1026,7 +1026,7 @@
+                         } else {
+                             to_close = fds
+                                 .into_iter()
+-                                .filter_map(|f| Arc::try_unwrap(f).ok())
++                                .filter_map(Arc::into_inner)
+                                 .map(RwLock::into_inner)
+                                 .collect();
+                         }
+--- a/src/syscall/process.rs
++++ b/src/syscall/process.rs
+@@ -48,12 +48,13 @@
+     let (addrspace_opt, mut close_files) = {
+         let mut context = context_lock.write(token.token());
+         let (context, token) = context.token_split();
+-        let close_files = Arc::try_unwrap(mem::take(&mut context.files))
+-            .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
++        // Not try_unwrap: if the last two threads exit at the same time, that fails for both,
++        // and the files are never closed
++        let close_files = Arc::into_inner(mem::take(&mut context.files))
++            .map_or_else(FdTbl::new, RwLock::into_inner);
+         let addrspace_opt = context
+             .set_addr_space(None, token)
+-            // Not try_unwrap: if the last two threads exit at the same time, that fails for
+-            // both, and the address space is dropped here, with this context locked
++            // Likewise, the address space would be dropped here, with this context locked
+             .and_then(Arc::into_inner);
+         drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
+         drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));

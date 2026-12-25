@@ -361,6 +361,8 @@ pre)
     run stale-table 60 stale-table-test 20
     # Finished threads give their memory back, their kernel stack too
     run thread-memory 60 thread-memory-test
+    # A pipe ends when its last two writers let go at the same time
+    run pipe-end 60 pipe-end-test
     # The process manager survives many messages over Unix sockets (the desktop froze)
     run procmgr-wait 60 procmgr-wait-test 20
     # FFmpeg and GStreamer decode an MP4
