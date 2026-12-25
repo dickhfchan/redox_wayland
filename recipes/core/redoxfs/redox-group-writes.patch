@@ -1,0 +1,1589 @@
+diff --git a/src/allocator.rs b/src/allocator.rs
+index e4a1527..234b8ec 100644
+--- a/src/allocator.rs
++++ b/src/allocator.rs
+@@ -138,29 +138,11 @@ impl Allocator {
+                 self.levels.push(BTreeSet::new());
+             }
+ 
+-            let level_size = 1 << level;
+-            let next_size = level_size << 1;
+-
+-            let mut found = false;
+-            // look at all free blocks in the current level...
+-            for &level_index in self.levels[level].iter() {
+-                // - the block we just freed aligns with the next largest block, and
+-                // - the second block we're looking at is the right sibling of this block
+-                if index % next_size == 0 && index + level_size == level_index {
+-                    // "alloc" the next highest block, repeat deallocation process.
+-                    self.levels[level].remove(&level_index);
+-                    found = true;
+-                    break;
+-                // - the index of this block doesn't align with the next largest block, and
+-                // - the block we're looking at is the left neighbor of this block
+-                } else if level_index % next_size == 0 && level_index + level_size == index {
+-                    // "alloc" the next highest block, repeat deallocation process.
+-                    self.levels[level].remove(&level_index);
+-                    index = level_index; // index moves to left block
+-                    found = true;
+-                    break;
+-                }
+-            }
++            // The other half of the block of the next level
++            let sibling = index ^ (1 << level);
++            let found = self.levels[level].remove(&sibling);
++            // The joined block starts where the left one does
++            index = index.min(if found { sibling } else { index });
+ 
+             // We couldn't find a higher block,
+             // deallocate this one and finish
+diff --git a/src/block_cache_tests.rs b/src/block_cache_tests.rs
+index aadd999..53c8949 100644
+--- a/src/block_cache_tests.rs
++++ b/src/block_cache_tests.rs
+@@ -112,6 +112,8 @@ async fn repeated_reads_do_not_reach_the_disk() {
+     let ptr = create(&mut fs, "file").await;
+     write(&mut fs, ptr, 0, &data).await;
+ 
++    // Forget what was written
++    let mut fs = FileSystem::open(fs.disk, None, None, true).await.unwrap();
+     let mut reads = Vec::new();
+     for _ in 0..2 {
+         let before = probe.reads.load(Relaxed);
+diff --git a/src/clone.rs b/src/clone.rs
+index bbdc574..dfc19a7 100644
+--- a/src/clone.rs
++++ b/src/clone.rs
+@@ -2,7 +2,7 @@ use crate::{BLOCK_SIZE, Disk, FileSystem, Node, Transaction, TreePtr};
+ 
+ fn tx_progress<D: Disk, F: FnMut(u64)>(tx: &mut Transaction<D>, progress: &mut F) {
+     let size = tx.header.size();
+-    let free = tx.allocator.free() * BLOCK_SIZE;
++    let free = tx.free_blocks() * BLOCK_SIZE;
+     progress(size - free);
+ }
+ 
+diff --git a/src/filesystem.rs b/src/filesystem.rs
+index 35aeaa8..a70ea35 100644
+--- a/src/filesystem.rs
++++ b/src/filesystem.rs
+@@ -1,17 +1,16 @@
+ use aes::Aes128;
+ use alloc::{
+     collections::{BTreeMap, VecDeque},
+-    sync::Arc,
+     vec,
+ };
+-use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
++use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, ENOSPC, Error, Result};
+ use xts_mode::{Xts128, get_tweak_default};
+ 
+ #[cfg(feature = "std")]
+ use crate::{AllocEntry, AllocList, BlockData, BlockTrait, Key, KeySlot, Node, Salt, TreeList};
+ use crate::{
+     Allocator, BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, Disk, HEADER_RING, Header,
+-    RECORD_SIZE, Transaction, block_cache::BlockCache,
++    RECORD_SIZE, Transaction, block_cache::BlockCache, pending::Pending,
+ };
+ 
+ /// Without std this is the bootloader, which reads each file once and has
+@@ -34,8 +33,12 @@ pub struct FileSystem<D: Disk> {
+     pub block: u64,
+     //TODO: make private
+     pub header: Header,
+-    /// Shared with a [`Transaction`] until that changes it
+-    pub(crate) allocator: Arc<Allocator>,
++    pub(crate) allocator: Allocator,
++    /// Changed since the last write to the disk
++    pub(crate) pending: Pending,
++    /// Bytes of changes that are kept in memory at most, 0 to write each
++    /// transaction to the disk by itself
++    pub(crate) group_size: usize,
+     pub(crate) block_cache: BlockCache,
+     pub(crate) cipher_opt: Option<Xts128<Aes128>>,
+     pub(crate) compress_cache: Vec<u8>,
+@@ -108,7 +111,9 @@ impl<D: Disk> FileSystem<D> {
+                 disk,
+                 block,
+                 header,
+-                allocator: Arc::default(),
++                allocator: Allocator::default(),
++                pending: Pending::default(),
++                group_size: 0,
+                 block_cache: BlockCache::new(DEFAULT_CACHE_SIZE),
+                 cipher_opt,
+                 compress_cache: compress_cache(),
+@@ -154,7 +159,7 @@ impl<D: Disk> FileSystem<D> {
+         let disk_blocks = disk_size / BLOCK_SIZE;
+         let block_offset = (reserved.len() as u64).div_ceil(BLOCK_SIZE);
+         if disk_blocks < (block_offset + HEADER_RING + 4) {
+-            return Err(Error::new(syscall::error::ENOSPC));
++            return Err(Error::new(ENOSPC));
+         }
+         let fs_blocks = disk_blocks - block_offset;
+ 
+@@ -193,7 +198,9 @@ impl<D: Disk> FileSystem<D> {
+             disk,
+             block: block_offset,
+             header,
+-            allocator: Arc::default(),
++            allocator: Allocator::default(),
++            pending: Pending::default(),
++            group_size: 0,
+             block_cache: BlockCache::new(DEFAULT_CACHE_SIZE),
+             cipher_opt,
+             compress_cache: compress_cache(),
+@@ -266,15 +273,53 @@ impl<D: Disk> FileSystem<D> {
+         self.block_cache.set_limit(bytes);
+     }
+ 
++    /// Keep up to so many bytes of changes in memory, and write them to the
++    /// disk together: when there are more, on [`Self::flush`], or when the
++    /// disk is nearly full. With 0 each transaction is on the disk when it
++    /// ends.
++    pub fn set_group_size(&mut self, bytes: usize) {
++        self.group_size = bytes;
++    }
++
++    /// Whether there are changes that are not on the disk
++    pub fn is_dirty(&self) -> bool {
++        !self.pending.is_empty()
++    }
++
++    /// Write all changes to the disk. If that fails they are kept, to be
++    /// tried again.
++    pub async fn flush(&mut self) -> Result<()> {
++        if self.is_dirty() {
++            Transaction::new(self).flush(false).await?;
++        }
++        Ok(())
++    }
++
++    /// Free blocks, with those that are free after the next write
++    pub fn free_blocks(&self) -> u64 {
++        self.allocator.free() + self.pending.deallocated_blocks
++    }
++
+     /// start a filesystem transaction, required for making any changes
+     pub async fn tx<F: AsyncFnOnce(&mut Transaction<D>) -> Result<T>, T>(
+         &mut self,
+         f: F,
+     ) -> Result<T> {
+         let mut tx = Transaction::new(self);
+-        let t = f(&mut tx).await?;
+-        tx.commit(false).await?;
+-        Ok(t)
++        match f(&mut tx).await {
++            Ok(t) => {
++                tx.commit(false).await?;
++                Ok(t)
++            }
++            Err(err) => {
++                drop(tx);
++                // Blocks that were freed can be used after a write
++                if err.errno == ENOSPC && self.pending.deallocated_blocks > 0 {
++                    self.flush().await?;
++                }
++                Err(err)
++            }
++        }
+     }
+ 
+     pub fn allocator(&self) -> &Allocator {
+@@ -283,7 +328,7 @@ impl<D: Disk> FileSystem<D> {
+ 
+     /// Unsafe as it can corrupt the filesystem
+     pub unsafe fn allocator_mut(&mut self) -> &mut Allocator {
+-        Arc::make_mut(&mut self.allocator)
++        &mut self.allocator
+     }
+ 
+     /// Reset allocator to state stored on disk
+@@ -291,7 +336,7 @@ impl<D: Disk> FileSystem<D> {
+     /// # Safety
+     /// Unsafe, it must only be called when opening the filesystem
+     async unsafe fn reset_allocator(&mut self) -> Result<()> {
+-        self.allocator = Arc::default();
++        self.allocator = Allocator::default();
+ 
+         // To avoid having to update all prior alloc blocks, there is only a previous pointer
+         // This means we need to roll back all allocations. Currently we do this by reading the
+@@ -308,7 +353,7 @@ impl<D: Disk> FileSystem<D> {
+         })
+         .await?;
+ 
+-        let allocator = Arc::make_mut(&mut self.allocator);
++        let allocator = &mut self.allocator;
+         for alloc in allocs {
+             for entry in alloc.data().entries.iter() {
+                 let index = entry.index();
+diff --git a/src/group_tests.rs b/src/group_tests.rs
+new file mode 100644
+index 0000000..20d1338
+--- /dev/null
++++ b/src/group_tests.rs
+@@ -0,0 +1,360 @@
++//! Several operations in one write to the disk: nothing is lost or half done
++//! wherever the power fails.
++use std::collections::BTreeMap;
++use std::sync::{Arc, Mutex};
++
++use syscall::error::{EIO, ENOSPC, Error, Result};
++
++use crate::{BLOCK_SIZE, Disk, DiskMemory, FileSystem, Node, TreePtr};
++
++type Files = BTreeMap<String, Vec<u8>>;
++
++#[derive(Default)]
++struct Log {
++    writes: Vec<(u64, Vec<u8>)>,
++    fail: bool,
++}
++
++/// A disk that remembers each write
++struct LogDisk {
++    inner: DiskMemory,
++    log: Arc<Mutex<Log>>,
++}
++
++impl Disk for LogDisk {
++    async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
++        unsafe { self.inner.read_at(block, buffer).await }
++    }
++
++    async unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
++        {
++            let mut log = self.log.lock().unwrap();
++            if log.fail {
++                return Err(Error::new(EIO));
++            }
++            log.writes.push((block, buffer.to_vec()));
++        }
++        unsafe { self.inner.write_at(block, buffer).await }
++    }
++
++    fn size(&mut self) -> Result<u64> {
++        self.inner.size()
++    }
++}
++
++struct Rng(u64);
++
++impl Rng {
++    fn next(&mut self, below: u64) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        (self.0 >> 11) % below
++    }
++
++    fn bytes(&mut self, len: usize) -> Vec<u8> {
++        let compresses = self.next(2) == 0;
++        let fill = self.next(256) as u8;
++        (0..len)
++            .map(|_| {
++                if compresses {
++                    fill
++                } else {
++                    self.next(256) as u8
++                }
++            })
++            .collect()
++    }
++}
++
++async fn new_fs(
++    blocks: u64,
++    password: Option<&[u8]>,
++    group: usize,
++) -> (FileSystem<LogDisk>, Arc<Mutex<Log>>) {
++    let log = Arc::new(Mutex::new(Log::default()));
++    let disk = LogDisk {
++        inner: DiskMemory::new(blocks * BLOCK_SIZE),
++        log: log.clone(),
++    };
++    let mut fs = FileSystem::create(disk, password, 1, 0).await.unwrap();
++    fs.set_group_size(group);
++    (fs, log)
++}
++
++/// One random operation on the file system and on the model of it
++async fn step<D: Disk>(fs: &mut FileSystem<D>, files: &mut Files, rng: &mut Rng) -> Result<()> {
++    let name = format!("f{}", rng.next(12));
++    let root = TreePtr::root();
++    if !files.contains_key(&name) {
++        let mode = Node::MODE_FILE | 0o644;
++        fs.tx(async |tx| tx.create_node(root, &name, mode, 1, 0).await)
++            .await?;
++        files.insert(name, Vec::new());
++        return Ok(());
++    }
++    let ptr = fs
++        .tx(async |tx| tx.find_node(root, &name).await)
++        .await?
++        .ptr();
++    let old = files.get(&name).unwrap().clone();
++    match rng.next(12) {
++        0 => {
++            fs.tx(async |tx| tx.remove_node(root, &name, Node::MODE_FILE).await)
++                .await?;
++            files.remove(&name);
++        }
++        1 => {
++            let to = format!("f{}", rng.next(12));
++            if to != name {
++                fs.tx(async |tx| tx.rename_node(root, &name, root, &to).await)
++                    .await?;
++                files.remove(&name);
++                files.insert(to, old);
++            }
++        }
++        2 => {
++            let size = rng.next(200_000);
++            fs.tx(async |tx| tx.truncate_node(ptr, size, 1, 0).await)
++                .await?;
++            files.get_mut(&name).unwrap().resize(size as usize, 0);
++        }
++        3 => {
++            // Fails after it has written, and leaves nothing
++            let failed: Result<()> = fs
++                .tx(async |tx| {
++                    tx.write_node(ptr, 0, &[7; 50_000], 1, 0).await?;
++                    Err(Error::new(EIO))
++                })
++                .await;
++            assert!(failed.is_err());
++        }
++        4 | 5 => {
++            let mut buf = vec![0; old.len() + 1];
++            let count = fs
++                .tx(async |tx| tx.read_node(ptr, 0, &mut buf, 1, 0).await)
++                .await?;
++            assert!(buf[..count] == old, "{name} reads wrong");
++        }
++        _ => {
++            let offset = rng.next(150_000);
++            let len = 1 + rng.next(40_000) as usize;
++            let data = rng.bytes(len);
++            fs.tx(async |tx| tx.write_node(ptr, offset, &data, 1, 0).await)
++                .await?;
++            let file = files.get_mut(&name).unwrap();
++            file.resize(file.len().max(offset as usize + data.len()), 0);
++            file[offset as usize..][..data.len()].copy_from_slice(&data);
++        }
++    }
++    Ok(())
++}
++
++async fn contents<D: Disk>(fs: &mut FileSystem<D>) -> Result<Files> {
++    let mut children = Vec::new();
++    fs.tx(async |tx| tx.child_nodes(TreePtr::root(), &mut children).await)
++        .await?;
++    let mut files = Files::new();
++    for child in children {
++        let node = fs
++            .tx(async |tx| tx.read_tree(child.node_ptr()).await)
++            .await?;
++        let mut data = vec![0; node.data().size() as usize];
++        let count = fs
++            .tx(async |tx| tx.read_node(node.ptr(), 0, &mut data, 1, 0).await)
++            .await?;
++        assert_eq!(count, data.len());
++        files.insert(child.name().unwrap().to_string(), data);
++    }
++    Ok(files)
++}
++
++fn small(files: &Files) -> Vec<(&String, usize)> {
++    files
++        .iter()
++        .map(|(name, data)| (name, data.len()))
++        .collect()
++}
++
++/// Cut the power after each write to the disk
++async fn power_cut(seed: u64, password: Option<&[u8]>, group: usize) {
++    const BLOCKS: u64 = 1500;
++    let (mut fs, log) = new_fs(BLOCKS, password, group).await;
++    let mut rng = Rng(seed);
++    let mut files = Files::new();
++    // What the disk has to hold after so many writes
++    let mut saved = vec![(log.lock().unwrap().writes.len(), Files::new())];
++    for i in 0..250 {
++        step(&mut fs, &mut files, &mut rng).await.unwrap();
++        if i % 17 == 16 {
++            fs.flush().await.unwrap();
++        }
++        let count = log.lock().unwrap().writes.len();
++        if !fs.is_dirty() && saved.last().unwrap().0 != count {
++            saved.push((count, files.clone()));
++        }
++    }
++    fs.flush().await.unwrap();
++    saved.push((log.lock().unwrap().writes.len(), files));
++    assert!(saved.len() > 10);
++
++    let writes = std::mem::take(&mut log.lock().unwrap().writes);
++    let mut image = DiskMemory::new(BLOCKS * BLOCK_SIZE);
++    let mut now = 0;
++    for (i, (block, data)) in writes.iter().enumerate() {
++        unsafe { image.write_at(*block, data).await.unwrap() };
++        let done = i + 1;
++        while now + 1 < saved.len() && saved[now + 1].0 <= done {
++            now += 1;
++        }
++        if done < saved[0].0 {
++            continue;
++        }
++        let mut fs = FileSystem::open(image, password, None, false)
++            .await
++            .unwrap();
++        let got = contents(&mut fs).await.unwrap();
++        assert!(
++            got == saved[now].1,
++            "seed {seed}: after write {done}: {:?} instead of {:?}",
++            small(&got),
++            small(&saved[now].1)
++        );
++        image = fs.disk;
++    }
++}
++
++#[pollster::test]
++async fn power_cut_with_one_operation_each() {
++    power_cut(1, None, 0).await;
++}
++
++#[pollster::test]
++async fn power_cut_with_groups() {
++    for seed in 2..=7 {
++        power_cut(seed, None, 1 << 20).await;
++    }
++}
++
++#[pollster::test]
++async fn power_cut_with_groups_encrypted() {
++    power_cut(8, Some(b"password"), 1 << 20).await;
++}
++
++#[pollster::test]
++async fn group_writes_little() {
++    let mut counts = Vec::new();
++    for group in [0, 1 << 24] {
++        let (mut fs, log) = new_fs(20_000, None, group).await;
++        let before = log.lock().unwrap().writes.len();
++        for i in 0..200 {
++            let mode = Node::MODE_FILE | 0o644;
++            let name = format!("file{i}");
++            fs.tx(async |tx| {
++                let node = tx.create_node(TreePtr::root(), &name, mode, 1, 0).await?;
++                tx.write_node(node.ptr(), 0, &[1; 1024], 1, 0).await
++            })
++            .await
++            .unwrap();
++        }
++        assert_eq!(fs.is_dirty(), group > 0);
++        fs.flush().await.unwrap();
++        assert!(!fs.is_dirty());
++        let log = log.lock().unwrap();
++        let bytes: usize = log.writes[before..]
++            .iter()
++            .map(|(_, data)| data.len())
++            .sum();
++        counts.push((log.writes.len() - before, bytes));
++    }
++    println!("writes and bytes: {counts:?}");
++    assert!(counts[1].0 * 50 < counts[0].0, "{counts:?}");
++    assert!(counts[1].1 * 4 < counts[0].1, "{counts:?}");
++}
++
++#[pollster::test]
++async fn failed_write_is_tried_again() {
++    for password in [None, Some(&b"password"[..])] {
++        let (mut fs, log) = new_fs(4000, password, 1 << 24).await;
++        let mut rng = Rng(21);
++        let mut files = Files::new();
++        for i in 0..200 {
++            if i % 20 == 10 {
++                log.lock().unwrap().fail = true;
++                for _ in 0..3 {
++                    assert!(fs.flush().await.is_err() || !fs.is_dirty());
++                }
++            }
++            step(&mut fs, &mut files, &mut rng).await.unwrap();
++            log.lock().unwrap().fail = false;
++        }
++        fs.flush().await.unwrap();
++        let mut fs = FileSystem::open(fs.disk, password, None, true)
++            .await
++            .unwrap();
++        assert!(contents(&mut fs).await.unwrap() == files);
++    }
++}
++
++#[pollster::test]
++async fn full_disk() {
++    for group in [0, 1 << 24] {
++        let (mut fs, _) = new_fs(1000, None, group).await;
++        let mut rng = Rng(31);
++        let mut files = Files::new();
++        let mut full = 0;
++        let mode = Node::MODE_FILE | 0o644;
++        for i in 0..400 {
++            // More than fits, and each file is written again and again
++            let name = format!("f{}", rng.next(40));
++            let data = Rng(i * 2 + 1).bytes(131_072);
++            if !files.contains_key(&name) {
++                match fs
++                    .tx(async |tx| tx.create_node(TreePtr::root(), &name, mode, 1, 0).await)
++                    .await
++                {
++                    Ok(_) => files.insert(name.clone(), Vec::new()),
++                    Err(err) => {
++                        assert_eq!(err.errno, ENOSPC);
++                        full += 1;
++                        continue;
++                    }
++                };
++            }
++            let ptr = fs
++                .tx(async |tx| tx.find_node(TreePtr::root(), &name).await)
++                .await
++                .unwrap()
++                .ptr();
++            match fs
++                .tx(async |tx| tx.write_node(ptr, 0, &data, 1, 0).await)
++                .await
++            {
++                Ok(_) => {
++                    files.insert(name, data);
++                }
++                Err(err) => {
++                    assert_eq!(err.errno, ENOSPC);
++                    full += 1;
++                    // Room is made as on any other file system
++                    let (name, _) = files.pop_first().unwrap();
++                    fs.tx(async |tx| {
++                        tx.remove_node(TreePtr::root(), &name, Node::MODE_FILE)
++                            .await
++                    })
++                    .await
++                    .unwrap();
++                }
++            }
++        }
++        assert!(full > 5, "group {group}: full {full} times");
++        assert!(
++            files.len() > 15,
++            "group {group}: only {} files",
++            files.len()
++        );
++        fs.flush().await.unwrap();
++        let mut fs = FileSystem::open(fs.disk, None, None, true).await.unwrap();
++        assert!(contents(&mut fs).await.unwrap() == files);
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index b5a14e0..9b1a2d9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -61,13 +61,16 @@ mod mount;
+ #[cfg(all(feature = "std", fuzzing))]
+ pub mod mount;
+ mod node;
++mod pending;
+ mod record;
+ mod transaction;
+ mod tree;
+ #[cfg(feature = "std")]
+ mod unmount;
+ 
+-#[cfg(all(feature = "std", test))]
+-mod tests;
+ #[cfg(all(test, feature = "std"))]
+ mod block_cache_tests;
++#[cfg(all(test, feature = "std"))]
++mod group_tests;
++#[cfg(all(feature = "std", test))]
++mod tests;
+diff --git a/src/mount/redox/mod.rs b/src/mount/redox/mod.rs
+index 0ed4673..2445d1f 100644
+--- a/src/mount/redox/mod.rs
++++ b/src/mount/redox/mod.rs
+@@ -4,7 +4,10 @@ use redox_scheme::{
+ };
+ use std::io;
+ use std::path::Path;
+-use std::sync::atomic::Ordering;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Mutex, MutexGuard};
++use std::thread;
++use std::time::Duration;
+ 
+ use crate::{Disk, FileSystem, IS_UMT};
+ 
+@@ -13,10 +16,66 @@ use self::scheme::FileScheme;
+ pub mod resource;
+ pub mod scheme;
+ 
++/// How long a change stays in memory at most, unless a program calls fsync or
++/// sync. All changes of that time are one write to the disk.
++const GROUP_TIME: Duration = Duration::from_secs(1);
++/// How many bytes of changes stay in memory at most
++const GROUP_SIZE: usize = 16 * 1024 * 1024;
++
++/// The scheme, for the thread that serves requests and the one that writes
++/// changes to the disk.
++struct Shared<'sock, D: Disk> {
++    scheme: Mutex<FileScheme<'sock, D>>,
++    /// There was nothing to write when the writer looked, and it has to be
++    /// woken for the next change. Only used with the scheme locked.
++    writer_waits: AtomicBool,
++    done: AtomicBool,
++}
++
++// SAFETY: What keeps the scheme from being Send are the pointers to the pages
++// of mapped files, which belong to the process and not to a thread. The mutex
++// lets one thread at a time use them.
++unsafe impl<D: Disk> Sync for Shared<'_, D> {}
++
++impl<'sock, D: Disk> Shared<'sock, D> {
++    fn lock(&self) -> MutexGuard<'_, FileScheme<'sock, D>> {
++        self.scheme.lock().unwrap()
++    }
++
++    /// Whether the writer has to be woken because of a change
++    fn wake_writer(&self, scheme: &FileScheme<'sock, D>) -> bool {
++        scheme.fs.is_dirty() && self.writer_waits.swap(false, Ordering::SeqCst)
++    }
++
++    /// Write changes to the disk some time after the first of them
++    fn write_changes(&self) {
++        while !self.done.load(Ordering::SeqCst) {
++            let dirty = {
++                let scheme = self.lock();
++                let dirty = scheme.fs.is_dirty();
++                self.writer_waits.store(!dirty, Ordering::SeqCst);
++                dirty
++            };
++            if !dirty {
++                thread::park();
++                continue;
++            }
++            thread::park_timeout(GROUP_TIME);
++            if let Err(err) = pollster::block_on(self.lock().fs.flush()) {
++                log::error!("failed to write changes to the disk, trying again: {err}");
++            }
++        }
++    }
++}
++
+ //FIXME: mut callback is not mut
+ #[allow(unused_mut)]
+ 
+-pub fn mount<D, P, T, F>(filesystem: FileSystem<D>, mountpoint: P, mut callback: F) -> io::Result<T>
++pub fn mount<D, P, T, F>(
++    mut filesystem: FileSystem<D>,
++    mountpoint: P,
++    mut callback: F,
++) -> io::Result<T>
+ where
+     D: Disk,
+     P: AsRef<Path>,
+@@ -28,6 +87,8 @@ where
+     let scheme_name = format!("{}", mountpoint.display());
+     let mounted_path = format!("/scheme/{}", mountpoint.display());
+ 
++    filesystem.set_group_size(GROUP_SIZE);
++
+     let mut state = SchemeState::new();
+     let mut scheme = FileScheme::new(scheme_name, mounted_path.clone(), filesystem, &socket)?;
+ 
+@@ -39,6 +100,33 @@ where
+ 
+     let res = callback(Path::new(&mounted_path));
+ 
++    let shared = Shared {
++        scheme: Mutex::new(scheme),
++        writer_waits: AtomicBool::new(false),
++        done: AtomicBool::new(false),
++    };
++    thread::scope(|scope| {
++        let writer = scope.spawn(|| shared.write_changes());
++        let result = serve(&socket, &shared, &mut state, || writer.thread().unpark());
++        shared.done.store(true, Ordering::SeqCst);
++        writer.thread().unpark();
++        result
++    })?;
++    let mut scheme = shared.scheme.into_inner().unwrap();
++
++    // Cleanup on unmount
++    pollster::block_on(scheme.fs.cleanup())?;
++
++    Ok(res)
++}
++
++/// Answer requests until the file system is unmounted
++fn serve<D: Disk>(
++    socket: &Socket,
++    shared: &Shared<'_, D>,
++    state: &mut SchemeState,
++    wake: impl Fn(),
++) -> io::Result<()> {
+     while IS_UMT.load(Ordering::SeqCst) == 0 {
+         let req = match socket.next_request(SignalBehavior::Restart)? {
+             None => break,
+@@ -46,7 +134,12 @@ where
+                 match req.kind() {
+                     RequestKind::Call(r) => r,
+                     RequestKind::SendFd(sendfd_request) => {
++                        let mut scheme = shared.lock();
+                         let result = scheme.on_sendfd(&sendfd_request);
++                        if shared.wake_writer(&scheme) {
++                            wake();
++                        }
++                        drop(scheme);
+                         let response = Response::new(result, sendfd_request);
+ 
+                         if !socket.write_response(response, SignalBehavior::Restart)? {
+@@ -55,12 +148,17 @@ where
+                         continue;
+                     }
+                     RequestKind::OnClose { id } => {
++                        let mut scheme = shared.lock();
+                         scheme.on_close(id);
++                        if shared.wake_writer(&scheme) {
++                            wake();
++                        }
++                        drop(scheme);
+                         state.on_close(id);
+                         continue;
+                     }
+                     RequestKind::OnDetach { id, pid } => {
+-                        let Ok(inode) = scheme.inode(id) else {
++                        let Ok(inode) = shared.lock().inode(id) else {
+                             log::warn!("RequestKind::OnDetach with invalid `id`");
+                             continue;
+                         };
+@@ -75,15 +173,16 @@ where
+                 }
+             }
+         };
+-        let response = req.handle_sync(&mut scheme, &mut state);
++        let mut scheme = shared.lock();
++        let response = req.handle_sync(&mut *scheme, state);
++        if shared.wake_writer(&scheme) {
++            wake();
++        }
++        drop(scheme);
+ 
+         if !socket.write_response(response, SignalBehavior::Restart)? {
+             break;
+         }
+     }
+-
+-    // Cleanup on unmount
+-    pollster::block_on(scheme.fs.cleanup())?;
+-
+-    Ok(res)
++    Ok(())
+ }
+diff --git a/src/mount/redox/resource.rs b/src/mount/redox/resource.rs
+index 8ae50c9..924efa4 100644
+--- a/src/mount/redox/resource.rs
++++ b/src/mount/redox/resource.rs
+@@ -264,7 +264,8 @@ impl<D: Disk> Resource<D> for DirResource {
+     }
+ 
+     fn sync(&mut self, _fmaps: &mut Fmaps, _tx: &mut Transaction<D>) -> Result<()> {
+-        Err(Error::new(EBADF))
++        // The scheme writes all changes to the disk
++        Ok(())
+     }
+ 
+     fn truncate(&mut self, _fmaps: &mut Fmaps, _len: u64, _tx: &mut Transaction<D>) -> Result<()> {
+diff --git a/src/mount/redox/scheme.rs b/src/mount/redox/scheme.rs
+index 8cddc55..a07f6ed 100644
+--- a/src/mount/redox/scheme.rs
++++ b/src/mount/redox/scheme.rs
+@@ -1120,7 +1120,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
+         let _file = Handle::get_resource(self.handles.get(&id))?;
+         stat.f_bsize = BLOCK_SIZE as u32;
+         stat.f_blocks = self.fs.header.size() / (stat.f_bsize as u64);
+-        stat.f_bfree = self.fs.allocator().free();
++        stat.f_bfree = self.fs.free_blocks();
+         stat.f_bavail = stat.f_bfree;
+ 
+         Ok(())
+@@ -1128,10 +1128,13 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
+ 
+     fn fsync(&mut self, id: usize, _ctx: &CallerCtx) -> Result<()> {
+         // println!("Fsync {}", id);
+-        let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
+-        let fmaps = &mut self.fmap;
+-
+-        block_on(self.fs.tx(async |tx| file.sync(fmaps, tx)))
++        // The root of the scheme is synced for the whole file system
++        if !matches!(self.handles.get(&id), Some(Handle::SchemeRoot)) {
++            let file = Handle::get_resource_mut(self.handles.get_mut(&id))?;
++            let fmaps = &mut self.fmap;
++            block_on(self.fs.tx(async |tx| file.sync(fmaps, tx)))?;
++        }
++        block_on(self.fs.flush())
+     }
+ 
+     fn ftruncate(&mut self, id: usize, len: u64, _ctx: &CallerCtx) -> Result<()> {
+diff --git a/src/pending.rs b/src/pending.rs
+new file mode 100644
+index 0000000..ac31968
+--- /dev/null
++++ b/src/pending.rs
+@@ -0,0 +1,119 @@
++use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
++
++use crate::{ALLOC_LIST_ENTRIES, AllocEntry, BlockAddr, BlockLevel};
++
++/// A block that is not on the disk yet
++#[derive(Clone)]
++pub(crate) struct Written {
++    pub hash: u64,
++    pub data: Arc<Vec<u8>>,
++}
++
++/// What transactions have changed since the last write to the disk. The disk
++/// has all of it or nothing: its blocks go to space that was free, and only
++/// the header that is written after them makes them part of the file system.
++#[derive(Default)]
++pub(crate) struct Pending {
++    pub header_changed: bool,
++    /// By index: blocks that are free as far as the disk knows
++    pub allocated: BTreeMap<u64, BlockAddr>,
++    /// Blocks that the disk still uses, which nobody may write to before the
++    /// next header
++    pub deallocated: Vec<BlockAddr>,
++    pub deallocated_blocks: u64,
++    pub written: BTreeMap<BlockAddr, Written>,
++    pub written_bytes: usize,
++}
++
++impl Pending {
++    pub fn is_empty(&self) -> bool {
++        !self.header_changed
++            && self.allocated.is_empty()
++            && self.deallocated.is_empty()
++            && self.written.is_empty()
++    }
++
++    /// Entries that the allocation log gets, at most
++    pub fn log_entries(&self) -> usize {
++        self.allocated.len() + self.deallocated.len()
++    }
++
++    pub fn write(&mut self, addr: BlockAddr, block: Written) {
++        self.written_bytes += block.data.len();
++        if let Some(old) = self.written.insert(addr, block) {
++            self.written_bytes -= old.data.len();
++        }
++    }
++
++    /// Returns whether the block can be used again at once, because the disk
++    /// has never had it
++    pub fn deallocate(&mut self, addr: BlockAddr) -> bool {
++        if let Some(old) = self.written.remove(&addr) {
++            self.written_bytes -= old.data.len();
++        }
++        if take_allocated(&mut self.allocated, addr) {
++            return true;
++        }
++        self.deallocated_blocks += addr.level().blocks::<u64>();
++        self.deallocated.push(addr);
++        false
++    }
++}
++
++/// Remove a block from those that were allocated, if it is one of them
++pub(crate) fn take_allocated(allocated: &mut BTreeMap<u64, BlockAddr>, addr: BlockAddr) -> bool {
++    match allocated.get(&addr.index()) {
++        Some(found) if found.level() == addr.level() => {
++            allocated.remove(&addr.index());
++            true
++        }
++        _ => false,
++    }
++}
++
++/// How many blocks the allocation log needs at most for so many new entries.
++/// One block is for the entries of the last block, which is written again.
++pub(crate) fn log_blocks(entries: usize) -> usize {
++    entries.div_ceil(ALLOC_LIST_ENTRIES - 1) + 2
++}
++
++/// Add blocks to the allocation log, neighbours as one entry
++pub(crate) fn push_entries(
++    log: &mut Vec<AllocEntry>,
++    blocks: impl Iterator<Item = (u64, BlockLevel)>,
++    free: bool,
++) {
++    let mut last: Option<(u64, i64)> = None;
++    let sign = if free { 1 } else { -1 };
++    for (index, level) in blocks {
++        let count = level.blocks::<i64>();
++        last = match last {
++            Some((start, len)) if start + len as u64 == index => Some((start, len + count)),
++            _ => {
++                if let Some((start, len)) = last {
++                    log.push(AllocEntry::new(start, sign * len));
++                }
++                Some((index, count))
++            }
++        };
++    }
++    if let Some((start, len)) = last {
++        log.push(AllocEntry::new(start, sign * len));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn neighbours_are_one_entry() {
++        let mut log = Vec::new();
++        let blocks = [(4, 0), (5, 0), (6, 1), (9, 0), (16, 2)];
++        let blocks = || blocks.into_iter().map(|(i, level)| (i, BlockLevel(level)));
++        push_entries(&mut log, blocks(), false);
++        push_entries(&mut log, blocks(), true);
++        let log: Vec<_> = log.iter().map(|e| (e.index(), e.count())).collect();
++        assert_eq!(log, [(4, -4), (9, -1), (16, -4), (4, 4), (9, 1), (16, 4)]);
++    }
++}
+diff --git a/src/transaction.rs b/src/transaction.rs
+index c29cc6a..3470a1c 100644
+--- a/src/transaction.rs
++++ b/src/transaction.rs
+@@ -14,14 +14,19 @@ use syscall::error::{
+ };
+ 
+ use crate::{
+-    ALLOC_GC_THRESHOLD, ALLOC_LIST_ENTRIES, AllocEntry, AllocList, Allocator, BlockAddr, BlockData,
+-    BlockLevel, BlockList, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH, DirEntry,
+-    DirList, Disk, FileSystem, HEADER_RING, Header, Node, NodeFlags, NodeLevel, NodeLevelData,
+-    RecordRaw, ReleaseList, TreeData, TreeList, TreePtr,
++    ALLOC_GC_THRESHOLD, ALLOC_LIST_ENTRIES, AllocEntry, AllocList, BLOCK_SIZE, BlockAddr,
++    BlockData, BlockLevel, BlockList, BlockMeta, BlockPtr, BlockTrait, DIR_ENTRY_MAX_LENGTH,
++    DirEntry, DirList, Disk, FileSystem, HEADER_RING, Header, Node, NodeFlags, NodeLevel,
++    NodeLevelData, RECORD_SIZE, RecordRaw, ReleaseList, TreeData, TreeList, TreePtr,
+     block_cache::BlockKey,
+     htree::{self, HTreeHash, HTreeNode, HTreePtr},
++    pending::{Written, log_blocks, push_entries, take_allocated},
+ };
+ 
++/// Write a group to the disk when it changes more blocks than this, which
++/// bounds the space that the allocation log needs
++const MAX_GROUP_ENTRIES: usize = 16 * 1024;
++
+ pub(crate) fn level_data(node: &TreeData<Node>) -> Result<&NodeLevelData> {
+     node.data().level_data().ok_or_else(|| {
+         #[cfg(feature = "log")]
+@@ -38,6 +43,21 @@ pub(crate) fn level_data_mut(node: &mut TreeData<Node>) -> Result<&mut NodeLevel
+     })
+ }
+ 
++fn check_hash<T>(hash: u64, ptr: &BlockPtr<T>) -> Result<()> {
++    if hash != ptr.hash() {
++        // Incorrect hash
++        #[cfg(feature = "log")]
++        log::error!(
++            "READ_BLOCK: INCORRECT HASH 0x{:X} != 0x{:X} for block 0x{:X}",
++            hash,
++            ptr.hash(),
++            ptr.addr().index()
++        );
++        return Err(Error::new(EIO));
++    }
++    Ok(())
++}
++
+ fn decompress_record(record: &[u8], decomp_level: BlockLevel) -> Result<RecordRaw> {
+     let mut decomp = match RecordRaw::empty(decomp_level) {
+         Some(empty) => empty,
+@@ -87,40 +107,78 @@ impl AllocCtx for TreeData<Node> {
+     }
+ }
+ 
++/// Changes that belong together. They are kept with those of earlier
++/// transactions by [`Transaction::commit`], and undone when it is dropped
++/// without that.
+ pub struct Transaction<'a, D: Disk> {
+     fs: &'a mut FileSystem<D>,
+     //TODO: make private
+     pub header: Header,
+     //TODO: make private
+     pub header_changed: bool,
+-    pub(crate) allocator: Arc<Allocator>,
+-    allocator_log: VecDeque<AllocEntry>,
++    /// By index: what this transaction took from the allocator
++    allocated: BTreeMap<u64, BlockAddr>,
+     deallocate: Vec<BlockAddr>,
+-    pub(crate) write_cache: BTreeMap<BlockAddr, Vec<u8>>,
++    pub(crate) write_cache: BTreeMap<BlockAddr, Written>,
++}
++
++impl<D: Disk> Drop for Transaction<'_, D> {
++    fn drop(&mut self) {
++        for addr in mem::take(&mut self.allocated).into_values() {
++            self.fs.allocator.deallocate(addr);
++        }
++    }
+ }
+ 
+ impl<'a, D: Disk> Transaction<'a, D> {
+     pub(crate) fn new(fs: &'a mut FileSystem<D>) -> Self {
+         let header = fs.header;
+-        let allocator = fs.allocator.clone();
+         Self {
+             fs,
+             header,
+             header_changed: false,
+-            allocator,
+-            allocator_log: VecDeque::new(),
++            allocated: BTreeMap::new(),
+             deallocate: Vec::new(),
+             write_cache: BTreeMap::new(),
+         }
+     }
+ 
+     pub async fn commit(mut self, squash: bool) -> Result<()> {
+-        self.sync(squash).await?;
+-        self.fs.header = self.header;
+-        self.fs.allocator = self.allocator;
++        self.keep();
++        let fs = &self.fs;
++        let pending = &fs.pending;
++        if squash
++            || pending.written_bytes >= fs.group_size
++            || pending.log_entries() > MAX_GROUP_ENTRIES
++            || pending.deallocated_blocks > fs.allocator.free() / 16
++        {
++            self.flush(squash).await?;
++        }
+         Ok(())
+     }
+ 
++    /// Free blocks, with those that are free after the next write
++    pub(crate) fn free_blocks(&self) -> u64 {
++        self.fs.free_blocks()
++    }
++
++    /// Add the changes to those of earlier transactions
++    fn keep(&mut self) {
++        let fs = &mut *self.fs;
++        for addr in self.deallocate.drain(..) {
++            if fs.pending.deallocate(addr) {
++                fs.allocator.deallocate(addr);
++            }
++        }
++        fs.pending.allocated.append(&mut self.allocated);
++        for (addr, block) in mem::take(&mut self.write_cache) {
++            fs.pending.write(addr, block);
++        }
++        fs.pending.header_changed |= self.header_changed;
++        fs.header = self.header;
++        self.header_changed = false;
++    }
++
+     //
+     // MARK: block operations
+     //
+@@ -133,14 +191,21 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         ctx: &mut dyn AllocCtx,
+         meta: BlockMeta,
+     ) -> Result<BlockAddr> {
+-        match Arc::make_mut(&mut self.allocator).allocate(meta) {
+-            Some(addr) => {
+-                self.allocator_log.push_back(AllocEntry::allocate(addr));
+-                ctx.allocate(addr);
+-                Ok(addr)
+-            }
+-            None => Err(Error::new(ENOSPC)),
+-        }
++        // Leave what the allocation log needs to write all this to the disk
++        let entries = self.fs.pending.log_entries() + self.allocated.len() + self.deallocate.len();
++        let needed = log_blocks(entries + 1) as u64 + meta.level.blocks::<u64>();
++        if self.fs.allocator.free() < needed {
++            return Err(Error::new(ENOSPC));
++        }
++        let addr = self.allocate_any(meta)?;
++        ctx.allocate(addr);
++        Ok(addr)
++    }
++
++    fn allocate_any(&mut self, meta: BlockMeta) -> Result<BlockAddr> {
++        let addr = self.fs.allocator.allocate(meta).ok_or(Error::new(ENOSPC))?;
++        self.allocated.insert(addr.index(), addr);
++        Ok(addr)
+     }
+ 
+     /// Deallocate the given block.
+@@ -153,20 +218,9 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         //TODO: for larger blocks do we need to check for sub-blocks in here?
+         self.write_cache.remove(&addr);
+ 
+-        // Search and remove the last matching entry in allocator_log
+-        let mut found = false;
+-        for i in (0..self.allocator_log.len()).rev() {
+-            let entry = self.allocator_log[i];
+-            if entry.index() == addr.index() && entry.count() == -addr.level().blocks::<i64>() {
+-                found = true;
+-                self.allocator_log.remove(i);
+-                break;
+-            }
+-        }
+-
+-        if found {
++        if take_allocated(&mut self.allocated, addr) {
+             // Deallocate immediately since it is an allocation that was not needed
+-            Arc::make_mut(&mut self.allocator).deallocate(addr);
++            self.fs.allocator.deallocate(addr);
+         } else {
+             // Deallocate later when syncing filesystem, to avoid re-use
+             self.deallocate.push(addr);
+@@ -187,144 +241,130 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         }
+     }
+ 
+-    /// Drain `self.allocator_log` and `self.deallocate`,
+-    /// updating the [`AllocList`] with the resulting state.
++    /// Write the allocation log with all changes, as blocks of this
++    /// transaction. Returns the blocks of the old log that are not needed any
++    /// more.
+     ///
+-    /// This method does not write anything to disk,
+-    /// all writes are cached.
+-    ///
+-    /// To keep the allocator log from growing excessively, it will
+-    /// periodically be fully rebuilt using the state of `self.allocator`.
+-    /// This rebuild can be forced by setting `force_squash` to `true`.
+-    async fn sync_allocator(&mut self, force_squash: bool) -> Result<bool> {
++    /// To keep the log from growing excessively, it is rebuilt from the state
++    /// of the allocator now and then, or when `squash` is set.
++    async fn write_allocator_log(&mut self, squash: bool) -> Result<Vec<BlockAddr>> {
++        let mut old_blocks = Vec::new();
++        let mut log = Vec::new();
+         let mut prev_ptr = BlockPtr::default();
+-        let should_gc = self.header.generation() % ALLOC_GC_THRESHOLD == 0
+-            && self.header.generation() >= ALLOC_GC_THRESHOLD
+-            && self.allocator.free() > 0;
+-        if force_squash || should_gc {
+-            // Clear and rebuild alloc log
+-            self.allocator_log.clear();
+-            let levels = self.allocator.levels();
+-            for level in (0..levels.len()).rev() {
+-                let count = (1 << level) as i64;
+-                'indexs: for &index in levels[level].iter() {
+-                    for entry in self.allocator_log.iter_mut() {
+-                        if index + count as u64 == entry.index() {
+-                            // New entry is at start of existing entry
+-                            *entry = AllocEntry::new(index, count + entry.count());
+-                            continue 'indexs;
+-                        } else if entry.index() + entry.count() as u64 == index {
+-                            // New entry is at end of existing entry
+-                            *entry = AllocEntry::new(entry.index(), entry.count() + count);
+-                            continue 'indexs;
+-                        }
+-                    }
+-
+-                    self.allocator_log.push_back(AllocEntry::new(index, count));
+-                }
++        if squash {
++            let mut free: Vec<(u64, BlockLevel)> = Vec::new();
++            for (level, indexes) in self.fs.allocator.levels().iter().enumerate() {
++                free.extend(indexes.iter().map(|&index| (index, BlockLevel(level))));
+             }
++            free.sort_unstable();
++            push_entries(&mut log, free.into_iter(), true);
+ 
+             // Prepare to deallocate old alloc blocks
+             let mut alloc_ptr = self.header.alloc;
+             while !alloc_ptr.is_null() {
+                 let alloc = self.read_block(alloc_ptr).await?;
+-                self.deallocate.push(alloc.addr());
++                old_blocks.push(alloc.addr());
+                 alloc_ptr = alloc.data().prev;
+             }
+         } else {
+-            // Return if there are no log changes
+-            if self.allocator_log.is_empty() && self.deallocate.is_empty() {
+-                return Ok(false);
+-            }
+-
+-            // Push old alloc block to front of allocator log
++            // The last block of the log is written again with more entries
+             //TODO: just skip this if it is already full?
+             let alloc = self.read_block(self.header.alloc).await?;
+-            for i in (0..alloc.data().entries.len()).rev() {
+-                let entry = alloc.data().entries[i];
+-                if !entry.is_null() {
+-                    self.allocator_log.push_front(entry);
+-                }
+-            }
+-
+-            // Prepare to deallocate old alloc block
+-            self.deallocate.push(alloc.addr());
+-
+-            // Link to previous alloc block
++            let entries = alloc.data().entries;
++            log.extend(entries.into_iter().filter(|entry| !entry.is_null()));
++            old_blocks.push(alloc.addr());
+             prev_ptr = alloc.data().prev;
+-        }
+ 
+-        // Allocate required blocks, including CoW of current alloc tail
+-        let mut new_blocks = Vec::new();
+-        while new_blocks.len() * ALLOC_LIST_ENTRIES
+-            <= self.allocator_log.len() + self.deallocate.len()
+-        {
+-            new_blocks.push(unsafe { self.allocate(&mut FsCtx, BlockMeta::default())? });
++            let allocated = self.fs.pending.allocated.values();
++            push_entries(
++                &mut log,
++                allocated.map(|addr| (addr.index(), addr.level())),
++                false,
++            );
+         }
+ 
+-        // De-allocate old blocks (after allocation to prevent re-use)
+-        //TODO: optimize allocator log in memory
+-        while let Some(addr) = self.deallocate.pop() {
+-            Arc::make_mut(&mut self.allocator).deallocate(addr);
+-            self.allocator_log.push_back(AllocEntry::deallocate(addr));
++        let mut free: Vec<(u64, BlockLevel)> = self
++            .fs
++            .pending
++            .deallocated
++            .iter()
++            .chain(old_blocks.iter())
++            .map(|addr| (addr.index(), addr.level()))
++            .collect();
++        free.sort_unstable();
++        let mut free_log = Vec::new();
++        push_entries(&mut free_log, free.into_iter(), true);
++
++        // Allocate before anything is freed, so that nothing is used again
++        // that the disk still needs. Each of these blocks is an entry too.
++        let mut blocks = Vec::new();
++        while blocks.is_empty()
++            || blocks.len() * ALLOC_LIST_ENTRIES < log.len() + blocks.len() + free_log.len()
++        {
++            let addr = self.allocate_any(BlockMeta::default())?;
++            blocks.push(addr);
+         }
++        log.extend(blocks.iter().map(|&addr| AllocEntry::allocate(addr)));
++        log.extend(free_log);
+ 
+-        for new_block in new_blocks {
+-            let mut alloc = BlockData::<AllocList>::empty(new_block).unwrap();
++        let mut log = log.into_iter();
++        for addr in blocks {
++            let mut alloc = BlockData::<AllocList>::empty(addr).unwrap();
+             alloc.data_mut().prev = prev_ptr;
+             for entry in alloc.data_mut().entries.iter_mut() {
+-                if let Some(log_entry) = self.allocator_log.pop_front() {
+-                    *entry = log_entry;
+-                } else {
+-                    break;
++                match log.next() {
++                    Some(log_entry) => *entry = log_entry,
++                    None => break,
+                 }
+             }
+             prev_ptr = unsafe { self.write_block(alloc)? };
+         }
++        assert!(log.next().is_none());
+ 
+         self.header.alloc = prev_ptr;
+         self.header_changed = true;
+-
+-        Ok(true)
++        Ok(old_blocks)
+     }
+ 
+-    /// Write all changes cached in this [`Transaction`] to disk.
++    /// Write all changes to disk, those of this [`Transaction`] and those that
++    /// earlier ones have left.
+     pub async fn sync(&mut self, force_squash: bool) -> Result<bool> {
+-        // Make sure alloc is synced
+-        self.sync_allocator(force_squash).await?;
+-
+-        // Write all items in write cache
+-        let mut batch = Vec::with_capacity(self.write_cache.len());
+-        let mut expected_written = 0;
+-        for (addr, raw) in self.write_cache.iter_mut() {
+-            self.fs.encrypt(raw, *addr);
+-            batch.push((self.fs.block + addr.index(), raw.as_slice()));
+-            expected_written += raw.len();
+-        }
+-
+-        if !batch.is_empty() {
+-            // sync_alloc must have changed alloc block pointer
+-            // if we have any blocks to write
+-            assert!(self.header_changed);
++        self.keep();
++        self.flush(force_squash).await
++    }
+ 
+-            let written = unsafe { self.fs.disk.write_at_batched(&batch).await? };
+-            if written != expected_written {
+-                // Wrote wrong number of bytes
+-                #[cfg(feature = "log")]
+-                log::error!("SYNC WRITE_CACHE: WRONG NUMBER OF BYTES");
+-                return Err(Error::new(EIO));
++    /// Write what is pending to the disk. This transaction has no changes of
++    /// its own, it gets those that writing needs. If it fails they are
++    /// dropped with it, and everything stays pending.
++    pub(crate) async fn flush(&mut self, force_squash: bool) -> Result<bool> {
++        let result = self.flush_inner(force_squash).await;
++        if result.is_err() {
++            for addr in mem::take(&mut self.allocated).into_values() {
++                self.fs.allocator.deallocate(addr);
+             }
++            self.write_cache.clear();
++            self.header = self.fs.header;
++            self.header_changed = false;
+         }
+-        self.write_cache.clear();
++        result
++    }
+ 
+-        // Do nothing if there are no changes to write.
+-        //
+-        // This only happens if `self.write_cache` was empty,
+-        // and the fs header wasn't changed by another operation.
+-        if !self.header_changed {
++    async fn flush_inner(&mut self, force_squash: bool) -> Result<bool> {
++        let pending = &self.fs.pending;
++        let should_gc = self.header.generation() % ALLOC_GC_THRESHOLD == 0
++            && self.header.generation() >= ALLOC_GC_THRESHOLD
++            && self.fs.allocator.free() > 0
++            && !pending.is_empty();
++        let mut old_blocks = Vec::new();
++        if force_squash || should_gc || pending.log_entries() > 0 {
++            old_blocks = self.write_allocator_log(force_squash || should_gc).await?;
++        } else if !pending.header_changed {
++            assert!(pending.written.is_empty());
+             return Ok(false);
+         }
+ 
++        self.write_pending().await?;
++
+         // Update header to next generation
+         let generation = self.header.update(self.fs.cipher_opt.as_ref());
+         let gen_block = generation % HEADER_RING;
+@@ -337,16 +377,83 @@ impl<'a, D: Disk> Transaction<'a, D> {
+                 .await?
+         };
+         if count != mem::size_of_val(&self.header) {
+-            // Read wrong number of bytes
++            // Wrote wrong number of bytes
+             #[cfg(feature = "log")]
+             log::error!("SYNC: WRONG NUMBER OF BYTES");
+             return Err(Error::new(EIO));
+         }
+ 
++        // Now the disk has it all, and does not need what was freed
++        let pending = mem::take(&mut self.fs.pending);
++        for addr in pending.deallocated.into_iter().chain(old_blocks) {
++            self.fs.allocator.deallocate(addr);
++        }
++        self.allocated.clear();
++        let own = mem::take(&mut self.write_cache);
++        for (addr, block) in pending.written.into_iter().chain(own) {
++            // Of a compressed record only the decompressed data is of use
++            if addr.decomp_level().is_none() {
++                let key = BlockKey {
++                    addr,
++                    hash: block.hash,
++                    decompressed: false,
++                };
++                self.fs.block_cache.insert(key, block.data);
++            }
++        }
++        self.fs.header = self.header;
+         self.header_changed = false;
+         Ok(true)
+     }
+ 
++    /// Write the blocks to the disk, neighbours together
++    async fn write_pending(&mut self) -> Result<()> {
++        let mut batch: Vec<(u64, Vec<u8>)> = Vec::new();
++        let mut blocks: Vec<(BlockAddr, Arc<Vec<u8>>)> = self
++            .fs
++            .pending
++            .written
++            .iter()
++            .chain(self.write_cache.iter())
++            .map(|(addr, block)| (*addr, block.data.clone()))
++            .collect();
++        blocks.sort_unstable_by_key(|(addr, _)| addr.index());
++
++        let mut expected_written = 0;
++        for (addr, data) in blocks {
++            expected_written += data.len();
++            let block = self.fs.block + addr.index();
++            let raw = match batch.last_mut() {
++                Some((start, raw))
++                    if *start + raw.len() as u64 / BLOCK_SIZE == block
++                        && raw.len() + data.len() <= RECORD_SIZE as usize =>
++                {
++                    raw
++                }
++                _ => {
++                    batch.push((block, Vec::with_capacity(data.len())));
++                    &mut batch.last_mut().unwrap().1
++                }
++            };
++            let start = raw.len();
++            raw.extend_from_slice(&data);
++            self.fs.encrypt(&mut raw[start..], addr);
++        }
++        if batch.is_empty() {
++            return Ok(());
++        }
++
++        let batch: Vec<(u64, &[u8])> = batch.iter().map(|(i, raw)| (*i, raw.as_slice())).collect();
++        let written = unsafe { self.fs.disk.write_at_batched(&batch).await? };
++        if written != expected_written {
++            // Wrote wrong number of bytes
++            #[cfg(feature = "log")]
++            log::error!("SYNC WRITE_CACHE: WRONG NUMBER OF BYTES");
++            return Err(Error::new(EIO));
++        }
++        Ok(())
++    }
++
+     pub async fn read_block<T: BlockTrait + DerefMut<Target = [u8]>>(
+         &mut self,
+         ptr: BlockPtr<T>,
+@@ -378,51 +485,34 @@ impl<'a, D: Disk> Transaction<'a, D> {
+             hash: ptr.hash(),
+             decompressed: false,
+         };
+-        // A block that is not written yet is not in the cache: nothing may
+-        // depend on it if this transaction fails
+-        let written = self.write_cache.get(&ptr.addr());
+-        if written.is_none() {
+-            if let Some(data) = self.fs.block_cache.get(&key) {
+-                return Ok(data);
+-            }
++        // Not on the disk yet
++        let written = self.write_cache.get(&key.addr);
++        if let Some(block) = written.or_else(|| self.fs.pending.written.get(&key.addr)) {
++            check_hash(block.hash, &ptr)?;
++            return Ok(block.data.clone());
++        }
++        if let Some(data) = self.fs.block_cache.get(&key) {
++            return Ok(data);
+         }
+ 
+-        let from_disk = written.is_none();
+-        let data = if let Some(raw) = written {
+-            raw.clone()
+-        } else {
+-            let mut data = vec![0; ptr.addr().level().bytes() as usize];
+-            let count = unsafe {
+-                self.fs
+-                    .disk
+-                    .read_at(self.fs.block + ptr.addr().index(), &mut data)
+-                    .await?
+-            };
+-            if count != data.len() {
+-                // Read wrong number of bytes
+-                #[cfg(feature = "log")]
+-                log::error!("READ_BLOCK: WRONG NUMBER OF BYTES");
+-                return Err(Error::new(EIO));
+-            }
+-            self.fs.decrypt(&mut data, ptr.addr());
+-            data
++        let mut data = vec![0; ptr.addr().level().bytes() as usize];
++        let count = unsafe {
++            self.fs
++                .disk
++                .read_at(self.fs.block + ptr.addr().index(), &mut data)
++                .await?
+         };
+-
+-        let hash = seahash::hash(&data);
+-        if hash != ptr.hash() {
+-            // Incorrect hash
++        if count != data.len() {
++            // Read wrong number of bytes
+             #[cfg(feature = "log")]
+-            log::error!(
+-                "READ_BLOCK: INCORRECT HASH 0x{:X} != 0x{:X} for block 0x{:X}",
+-                hash,
+-                ptr.hash(),
+-                ptr.addr().index()
+-            );
++            log::error!("READ_BLOCK: WRONG NUMBER OF BYTES");
+             return Err(Error::new(EIO));
+         }
++        self.fs.decrypt(&mut data, ptr.addr());
++        check_hash(seahash::hash(&data), &ptr)?;
+ 
+         let data = Arc::new(data);
+-        if from_disk && keep {
++        if keep {
+             self.fs.block_cache.insert(key, data.clone());
+         }
+         Ok(data)
+@@ -440,19 +530,14 @@ impl<'a, D: Disk> Transaction<'a, D> {
+             hash: ptr.hash(),
+             decompressed: true,
+         };
+-        let from_disk = !self.write_cache.contains_key(&ptr.addr());
+-        if from_disk {
+-            if let Some(data) = self.fs.block_cache.get(&key) {
+-                return Ok(data);
+-            }
++        if let Some(data) = self.fs.block_cache.get(&key) {
++            return Ok(data);
+         }
+ 
+         // Only what comes out is kept
+         let comp = self.read_shared(ptr, false).await?;
+         let data = Arc::new(decompress_record(&comp, decomp_level)?.0);
+-        if from_disk {
+-            self.fs.block_cache.insert(key, data.clone());
+-        }
++        self.fs.block_cache.insert(key, data.clone());
+         Ok(data)
+     }
+ 
+@@ -560,7 +645,7 @@ impl<'a, D: Disk> Transaction<'a, D> {
+         // Swap block to new address
+         let meta = block.addr().meta();
+         let old_addr = block.swap_addr(unsafe { self.allocate(ctx, meta)? });
+-        // Deallocate old address (will only take effect after sync_allocator, which helps to
++        // Deallocate old address (will only take effect after the next write to the disk, which helps to
+         // prevent re-use before a new header is written
+         if !old_addr.is_null() {
+             unsafe {
+@@ -586,10 +671,13 @@ impl<'a, D: Disk> Transaction<'a, D> {
+             return Err(Error::new(ENOENT));
+         }
+ 
+-        self.write_cache
+-            .insert(block.addr(), block.data().deref().to_vec());
+-
+-        Ok(block.create_ptr())
++        let ptr = block.create_ptr();
++        let written = Written {
++            hash: ptr.hash(),
++            data: Arc::new(block.data().deref().to_vec()),
++        };
++        self.write_cache.insert(block.addr(), written);
++        Ok(ptr)
+     }
+ 
+     //

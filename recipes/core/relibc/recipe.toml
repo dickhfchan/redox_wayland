@@ -121,6 +121,8 @@ patches = [
     # gmtime gave local time, hours off with TZ set, and without TZ each call resolved
     # /etc/localtime. A year out of range is EOVERFLOW, not success with nothing written
     "redox-gmtime-utc.patch",
+    # sync() did nothing, but redoxfs now keeps changes in memory for up to a second
+    "redox-sync.patch",
 ]
 
 [build]

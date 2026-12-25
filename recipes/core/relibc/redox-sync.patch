@@ -1,0 +1,13 @@
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1701,6 +1701,10 @@
+     }
+ 
+     fn sync() -> Result<()> {
++        // redoxfs writes all its changes when anything on it is synced
++        let flags = fcntl::O_RDONLY | fcntl::O_DIRECTORY | fcntl::O_CLOEXEC;
++        let root = FdGuard::new(Self::open(c"/".into(), flags, 0)? as usize);
++        libredox::fsync(root.as_raw_fd())?;
+         Ok(())
+     }
+ 

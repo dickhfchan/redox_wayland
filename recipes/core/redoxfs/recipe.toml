@@ -21,6 +21,11 @@ patches = [
     "redox-freed-node-fmap.patch",
     "redox-block-cache.patch",
     "redox-truncate-mapped-end.patch",
+    # Each small write, create or unlink wrote all tree blocks above it to the disk
+    # and then a header (5 to 12 ms). Changes of up to a second or 16 MB are now one
+    # such write. After a power failure the disk has the state of the last one; fsync
+    # and sync write at once
+    "redox-group-writes.patch",
 ]
 
 [build]

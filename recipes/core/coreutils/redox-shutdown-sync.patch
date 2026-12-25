@@ -1,0 +1,15 @@
+diff --git a/src/bin/shutdown.rs b/src/bin/shutdown.rs
+index 6121241..84229f2 100644
+--- a/src/bin/shutdown.rs
++++ b/src/bin/shutdown.rs
+@@ -47,6 +47,10 @@ fn shutdown(reboot: bool) -> anyhow::Result<()> {
+     } else {
+         "shutdown"
+     };
++    // The file system keeps changes in memory for a moment
++    if let Err(err) = std::fs::File::open("/").and_then(|root| root.sync_all()) {
++        eprintln!("shutdown: failed to sync: {}", err);
++    }
+     std::fs::write("/scheme/sys/kstop", message.as_bytes())?;
+     Ok(())
+ }
