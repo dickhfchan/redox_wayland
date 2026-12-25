@@ -11,7 +11,17 @@ rev = "581378a4d6f4e2750478c1d010a65cdaca24cf03"
 # Each use of a block copied it and computed its checksum again, 5 blocks to
 # find a file by its id and a whole 128 KB record for one page: verified blocks
 # now stay in memory (redox-block-cache.patch)
-patches = ["redox-freed-node-fmap.patch", "redox-block-cache.patch"]
+#
+# A file made shorter and longer again got its old data back, and each shortened
+# or removed file kept the space of its last record. Reads, writes back and
+# copies of a mapped file went on to the end of its last page, a new mapping had
+# the data from before a write, and fsync wrote such old pages back
+# (redox-truncate-mapped-end.patch)
+patches = [
+    "redox-freed-node-fmap.patch",
+    "redox-block-cache.patch",
+    "redox-truncate-mapped-end.patch",
+]
 
 [build]
 template = "custom"

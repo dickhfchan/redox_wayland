@@ -354,6 +354,7 @@ pre)
     run gnu-unique 10 gnu-unique-test
     run wcsftime 10 wcsftime-test
     run gmtime 10 gmtime-test
+    run file-size 10 file-size-test
     # FFmpeg and GStreamer decode an MP4
     run mp4 90 mp4-test
     # A process finishes exiting while its other threads are going to sleep
