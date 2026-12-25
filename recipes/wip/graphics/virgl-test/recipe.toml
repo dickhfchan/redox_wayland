@@ -50,6 +50,7 @@ ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/spawn-flags-test" "${COOKBOOK_SOUR
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/wcsftime-test" "${COOKBOOK_SOURCE}/wcsftime-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/gmtime-test" "${COOKBOOK_SOURCE}/gmtime-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/file-size-test" "${COOKBOOK_SOURCE}/file-size-test.c"
+${CXX} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/call-once-test" "${COOKBOOK_SOURCE}/call-once-test.cpp"
 ${CC} -O2 -Wall -shared -fPIC -DLIB -o "${COOKBOOK_STAGE}/usr/lib/dlopen-tls-test/libgnu-unique.so" "${COOKBOOK_SOURCE}/gnu-unique-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/gnu-unique-test" "${COOKBOOK_SOURCE}/gnu-unique-test.c"
 # MP4 decoding; headless-mp4-test.py (run on the host) also plays the clip on the desktop

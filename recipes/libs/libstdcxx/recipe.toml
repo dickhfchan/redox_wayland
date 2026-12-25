@@ -3,11 +3,15 @@ description = "GNU C++ runtime library"
 
 [build]
 template = "custom"
+# The library from our source, with the call_once fix (see gcc13). The one of the
+# prebuilt toolchain has the same symbols, and programs are still linked with it
+dependencies = ["libstdcxx-v3"]
 script = """
 # Avoid replacing host libstdc++ when using "host:"
 if [ "$TARGET" != "$COOKBOOK_HOST_TARGET" ]; then
 mkdir -p "${COOKBOOK_STAGE}/usr/lib"
-cp -av ${COOKBOOK_HOST_SYSROOT}/${GNU_TARGET}/lib/libstdc++.so* ${COOKBOOK_STAGE}/usr/lib/
+cp -av ${COOKBOOK_SYSROOT}/usr/lib/libstdc++.so* ${COOKBOOK_STAGE}/usr/lib/
+rm -f ${COOKBOOK_STAGE}/usr/lib/libstdc++.so*-gdb.py
 chmod 644 ${COOKBOOK_STAGE}/usr/lib/libstdc++.so*
 fi
 """

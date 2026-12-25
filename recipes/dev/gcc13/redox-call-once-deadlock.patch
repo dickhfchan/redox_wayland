@@ -1,0 +1,64 @@
+--- a/libstdc++-v3/src/c++11/mutex.cc
++++ b/libstdc++-v3/src/c++11/mutex.cc
+@@ -64,13 +64,40 @@
+     static unique_lock<mutex>* __once_functor_lock_ptr = nullptr;
+     return std::__exchange(__once_functor_lock_ptr, ptr);
+   }
++
++  // The callable of the current thread, between __set_once_functor_lock_ptr
++  // and __once_proxy. Raw storage, because a thread can still use call_once
++  // while its thread_local objects are destroyed.
++  alignas(function<void()>) __thread unsigned char
++    thread_functor[sizeof(function<void()>)];
++  __thread bool have_thread_functor;
++
++  function<void()>
++  take_thread_functor()
++  {
++    auto* functor = reinterpret_cast<function<void()>*>(thread_functor);
++    function<void()> callable = std::move(*functor);
++    functor->~function();
++    have_thread_functor = false;
++    return callable;
++  }
+ }
+ 
+   // code linked against ABI 3.4.12 and later uses this
+   void
+   __set_once_functor_lock_ptr(unique_lock<mutex>* __ptr)
+   {
+-    (void) set_lock_ptr(__ptr);
++    // The caller has locked the global mutex, stored its callable, and calls
++    // pthread_once next. If that waits for a callable in another thread which
++    // uses call_once too, both would wait for ever (PR libstdc++/97949). So
++    // take the callable, and unlock the mutex before pthread_once.
++    if (!__ptr)
++      return;
++    if (have_thread_functor) // The last flag was already set
++      take_thread_functor();
++    ::new (thread_functor) function<void()>(std::move(__once_functor));
++    have_thread_functor = true;
++    __ptr->unlock();
+   }
+ 
+   // unsafe - retained for compatibility with ABI 3.4.11
+@@ -81,10 +108,18 @@
+     return once_functor_lock;
+   }
+ 
+-  // This is called via pthread_once while __get_once_mutex() is locked.
++  // This is called via pthread_once, with ABI 3.4.11 while __get_once_mutex()
++  // is locked.
+   extern "C" void
+   __once_proxy()
+   {
++    if (have_thread_functor)
++    {
++      // The callable can use call_once, so take it before it runs.
++      take_thread_functor()();
++      return;
++    }
++
+     // Get the callable out of the global functor.
+     function<void()> callable = std::move(__once_functor);
+ 

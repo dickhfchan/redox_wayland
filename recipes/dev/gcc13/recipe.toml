@@ -1,7 +1,13 @@
 [source]
 git = "https://gitlab.redox-os.org/redox-os/gcc"
 branch = "redox-13.2.0"
+# Pinned to the revision the patch was made against
+rev = "f7a389f59c648bdfff59729fa8128c02f73d1d25"
 shallow_clone = true
+# libstdc++: call_once held one lock for all flags while it waited for a flag, so
+# two threads could wait for each other (rustc hung in LLVM that way). Used by
+# libstdcxx, which builds the library from this source
+patches = ["redox-call-once-deadlock.patch"]
 script = """
 DYNAMIC_INIT
 LIBTOOL_BUILD_AUX="${COOKBOOK_LIBTOOL_DIR:-$COOKBOOK_HOST_SYSROOT}"/share/libtool/build-aux

@@ -36,6 +36,8 @@ mesa = "source"
 # and libuv (Node's child processes)
 python312 = "source"
 libuv = "source"
+# The C++ library, with a fix for a deadlock in std::call_once (rustc hung)
+libstdcxx = "source"
 nodejs-21 = "binary"
 rust = "binary"
 gcc13 = "binary"
