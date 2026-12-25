@@ -359,6 +359,8 @@ pre)
     run exec-start 60 exec-start-test
     # CPUs do not look pages up in page tables that were freed
     run stale-table 60 stale-table-test 20
+    # Finished threads give their memory back, their kernel stack too
+    run thread-memory 60 thread-memory-test
     # The process manager survives many messages over Unix sockets (the desktop froze)
     run procmgr-wait 60 procmgr-wait-test 20
     # FFmpeg and GStreamer decode an MP4

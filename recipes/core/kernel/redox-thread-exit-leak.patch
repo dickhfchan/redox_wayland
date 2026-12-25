@@ -1,0 +1,168 @@
+--- a/src/context/context.rs
++++ b/src/context/context.rs
+@@ -167,6 +167,8 @@
+     /// interrupts or syscalls occur. This flag is set for all contexts but kmain.
+     pub userspace: bool,
+     pub being_sigkilled: bool,
++    /// The context has ended itself: it exits at the end of the system call it is in
++    pub exiting: bool,
+     pub fmap_ret: Option<Frame>,
+     /// Priority
+     pub prio: usize,
+@@ -256,6 +258,7 @@
+             is_active: false,
+             queue_key: None,
+             being_sigkilled: false,
++            exiting: false,
+             owner_proc_id,
+ 
+             euid: 0,
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -1368,8 +1368,8 @@
+ 
+     percpu
+         .switch_internals
+-        .being_sigkilled
+-        .set(next_context.being_sigkilled);
++        .exit_after_syscall
++        .set(next_context.being_sigkilled || next_context.exiting);
+ 
+     unsafe {
+         percpu.new_addrsp_guard.set(addr_space_guard);
+@@ -1431,7 +1431,7 @@
+ 
+     /// The idle process.
+     idle_ctxt: RefCell<Option<Arc<ContextLock>>>,
+-    pub(crate) being_sigkilled: Cell<bool>,
++    pub(crate) exit_after_syscall: Cell<bool>,
+ 
+     // wakeups
+     pub(crate) ipi_context_wakeup_list: Mutex<L4, Vec<WeakContextRef>>,
+@@ -1462,7 +1462,7 @@
+             current_ctxt: RefCell::new(None),
+             sched_ctxt: RefCell::new(None),
+             idle_ctxt: RefCell::new(None),
+-            being_sigkilled: Cell::new(false),
++            exit_after_syscall: Cell::new(false),
+             ipi_context_wakeup_list: Mutex::new(Vec::new()),
+             local_wakeup_list: RefCell::new(Vec::new()),
+             tmp_wakeups: RefCell::new(Vec::new()),
+--- a/src/scheme/proc.rs
++++ b/src/scheme/proc.rs
+@@ -1,4 +1,5 @@
+ use crate::{
++    percpu::PercpuBlock,
+     context::{
+         self,
+         context::{HardBlockedReason, LockedFdTbl, SignalState},
+@@ -1304,29 +1305,7 @@
+                     }
+                     ContextVerb::ForceKill => {
+                         if context::is_current(&context) {
+-                            //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
+-                            // The following functionality simplifies the cleanup step when detached threads
+-                            // terminate.
+-                            if let Some(post_unmap) = args.next() {
+-                                let base = post_unmap?;
+-                                let size = args.next().ok_or(Error::new(EINVAL))??;
+-
+-                                if size > 0 {
+-                                    let addrsp = AddrSpace::current()?;
+-                                    let res = addrsp.munmap(
+-                                        PageSpan::validate_nonempty(
+-                                            VirtualAddress::new(base),
+-                                            size,
+-                                        )
+-                                        .ok_or(Error::new(EINVAL))?,
+-                                        false,
+-                                        token,
+-                                    )?;
+-                                    handle_notify_files(res, token);
+-                                }
+-                            }
+-                            drop(context);
+-                            crate::syscall::exit_this_context(None, token);
++                            exit_after_syscall(args, token)
+                         } else {
+                             let cpu_id = {
+                                 let mut ctxt = context.write(token.token());
+@@ -1387,29 +1366,7 @@
+                 match context_verb {
+                     ContextVerb::ForceKill => {
+                         if context::is_current(&context) {
+-                            //trace!("FORCEKILL SELF {} {}", context.read().debug_id, context.read().pid);
+-                            // The following functionality simplifies the cleanup step when detached threads
+-                            // terminate.
+-                            if let Some(post_unmap) = args.next() {
+-                                let base = post_unmap?;
+-                                let size = args.next().ok_or(Error::new(EINVAL))??;
+-
+-                                if size > 0 {
+-                                    let addrsp = AddrSpace::current()?;
+-                                    let res = addrsp.munmap(
+-                                        PageSpan::validate_nonempty(
+-                                            VirtualAddress::new(base),
+-                                            size,
+-                                        )
+-                                        .ok_or(Error::new(EINVAL))?,
+-                                        false,
+-                                        token,
+-                                    )?;
+-                                    handle_notify_files(res, token);
+-                                }
+-                            }
+-                            drop(context);
+-                            crate::syscall::exit_this_context(None, token);
++                            exit_after_syscall(args, token)
+                         } else {
+                             Err(Error::new(EPERM))
+                         }
+@@ -1818,3 +1775,36 @@
+         try_stop_context(context, token, |context, _| context.read_env_regs())
+     }
+ }
++
++/// The current context ends itself, after unmapping what `args` say (its stack).
++///
++/// It exits when the system call returns, and not here: that would not return, and what the
++/// callers hold would never be dropped. sys_write holds the file description of the context's
++/// own status, and through that the context and its kernel stack were lost.
++fn exit_after_syscall(
++    mut args: impl Iterator<Item = Result<usize>>,
++    token: &mut CleanLockToken,
++) -> Result<usize> {
++    if let Some(post_unmap) = args.next() {
++        let base = post_unmap?;
++        let size = args.next().ok_or(Error::new(EINVAL))??;
++
++        if size > 0 {
++            let addrsp = AddrSpace::current()?;
++            let res = addrsp.munmap(
++                PageSpan::validate_nonempty(VirtualAddress::new(base), size)
++                    .ok_or(Error::new(EINVAL))?,
++                false,
++                token,
++            )?;
++            handle_notify_files(res, token);
++        }
++    }
++    // The first is for when another context runs in between
++    context::current().write(token.token()).exiting = true;
++    PercpuBlock::current()
++        .switch_internals
++        .exit_after_syscall
++        .set(true);
++    Ok(size_of::<usize>())
++}
+--- a/src/syscall/mod.rs
++++ b/src/syscall/mod.rs
+@@ -301,7 +301,7 @@
+     let percpu = PercpuBlock::current();
+     percpu.inside_syscall.set(false);
+ 
+-    if percpu.switch_internals.being_sigkilled.get() {
++    if percpu.switch_internals.exit_after_syscall.get() {
+         exit_this_context(None, token);
+     }
+ 
