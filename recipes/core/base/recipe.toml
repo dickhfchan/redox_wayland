@@ -55,6 +55,9 @@ patches = [
     # only one client at a time could wait to be accepted (now 16) and others were refused
     # (now they try again), and a program that connected without blocking was not told
     "redox-netstack-readiness.patch",
+    # procmgr: wait again after an interrupted wait instead of giving up. Without the process
+    # manager nothing can start, exit or send a message, and the desktop froze
+    "redox-procmgr-interrupted.patch",
 ]
 
 [build]

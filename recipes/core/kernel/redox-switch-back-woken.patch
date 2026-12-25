@@ -1,0 +1,60 @@
+--- a/src/context/switch.rs
++++ b/src/context/switch.rs
+@@ -209,12 +209,12 @@
+     schedule_time: u128,
+     token: &mut CleanLockToken,
+ ) -> SwitchResult {
+-    if try_direct_switch_back(percpu, schedule_time, token) {
+-        return SwitchResult::Switched;
+-    }
++    let (prev_sched_guard, next_sched_guard, next_addrsp_guard, schedule_time) = loop {
++        if try_direct_switch_back(percpu, schedule_time, token) {
++            return SwitchResult::Switched;
++        }
+ 
+-    let (prev_sched_guard, next_sched_guard, next_addrsp_guard, schedule_time) =
+-        match schedule(percpu, schedule_time, token) {
++        break match schedule(percpu, schedule_time, token) {
+             ScheduleResult::Picked {
+                 prev_sched_context,
+                 next_sched_context,
+@@ -229,11 +229,20 @@
+             // didn't change sched context, so will not change current context
+             ScheduleResult::AlreadyCurrent => return SwitchResult::Switched,
+             ScheduleResult::AllContextsIdle => {
++                // The owner of the timeslice goes on. If that is not the current context, it
++                // was woken by another CPU after try_direct_switch_back() saw it asleep: switch
++                // to it now. The current context must not go on if it sleeps (or is dead), it
++                // would take this for an interrupted wait.
++                if !context::current().read(token.token()).status.is_runnable() {
++                    continue;
++                }
++
+                 percpu.stats.set_state(cpu_stats::CpuState::Idle);
+ 
+                 return SwitchResult::AllContextsIdle;
+             }
+         };
++    };
+ 
+     let was_idle = Arc::ptr_eq(
+         ArcContextLockWriteGuard::rwlock(&prev_sched_guard),
+@@ -992,6 +1001,18 @@
+         }
+     }
+ 
++    // The current context sleeps, and the owner of its timeslice may not run on this CPU any more
++    // (its affinity was changed): go idle and leave the owner in the queue for the other CPUs
++    if final_winner.is_none()
++        && prev_runnable
++        && cur_context_guard
++            .as_ref()
++            .is_some_and(|current| !current.status.is_runnable())
++        && (prev_context_guard.running || !prev_context_guard.sched_affinity.contains(cpu_id))
++    {
++        final_winner = NextContextResult::Other(unsafe { idle_context.write_arc() }, None);
++    }
++
+     if final_winner.is_some() || prev_runnable {
+         if contexts_data.total_weight > 0 {
+             let v_advance = elapsed_ticks / contexts_data.total_weight as u128;

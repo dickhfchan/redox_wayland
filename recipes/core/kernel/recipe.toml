@@ -62,6 +62,10 @@ patches = [
     # answers, which could come from the wrong ones. CPUs also leave an address space before
     # they say so, and pages replaced in the server of a mapped file are flushed and freed
     "redox-free-tables-after-flush.patch",
+    # A program that called a daemon lends it its CPU time. If another CPU woke the program just as
+    # the daemon went to sleep, the kernel went on with the sleeping daemon, which saw a wait
+    # interrupted by no signal. That ended the process manager, and the desktop froze
+    "redox-switch-back-woken.patch",
 ]
 
 [build]

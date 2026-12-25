@@ -1,0 +1,17 @@
+--- a/bootstrap/src/procmgr.rs
++++ b/bootstrap/src/procmgr.rs
+@@ -99,7 +99,13 @@
+             }
+         }
+         // TODO: multiple events?
+-        let event = queue.next_event().expect("failed to get next event");
++        let event = match queue.next_event() {
++            Ok(event) => event,
++            // Not a signal, this process gets none, but the kernel may wake it for nothing.
++            // Nothing can start or exit without the process manager, so never give up for that.
++            Err(err) if err.errno == EINTR => continue,
++            Err(err) => panic!("bootstrap: failed to get next event: {err}"),
++        };
+ 
+         if event.data == socket_ident {
+             'reqs: loop {
