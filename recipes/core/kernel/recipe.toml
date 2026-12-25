@@ -56,6 +56,12 @@ patches = [
     # rest of a page table behind the removed page, not from its start each time. New mappings
     # do not interrupt the other CPUs. Unmapping was 2.8 ms of starting a 12 MB program
     "redox-unmap-sparse.patch",
+    # Memory safety: an emptied page table was reused at once, while other CPUs could still look
+    # pages up in it, and then read and write whatever memory its new contents pointed to. Free
+    # it after they have flushed, and wait for the flush of each CPU instead of for a number of
+    # answers, which could come from the wrong ones. CPUs also leave an address space before
+    # they say so, and pages replaced in the server of a mapped file are flushed and freed
+    "redox-free-tables-after-flush.patch",
 ]
 
 [build]

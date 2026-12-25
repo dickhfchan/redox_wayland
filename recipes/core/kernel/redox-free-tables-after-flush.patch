@@ -1,0 +1,848 @@
+--- a/rmm/src/page/mapper.rs
++++ b/rmm/src/page/mapper.rs
+@@ -291,28 +291,67 @@
+         }
+     }
+ 
++    /// Unmap a page and free the page tables that are empty then, at once: only for tables that
++    /// no other CPU uses. See [`Self::unmap_phys_deferred`].
+     pub unsafe fn unmap_phys(
+         &mut self,
+         virt: VirtualAddress,
+     ) -> Option<(PhysicalAddress, u8, PageFlags<A>, PageFlush<A>)> {
++        let mut tables = EmptyTables::new();
++        let res = unsafe { self.unmap_phys_deferred(virt, &mut tables) };
++        for table in tables.iter() {
++            unsafe { self.allocator.free_one(table) };
++        }
++        res
++    }
++
++    /// Unmap a page. The page tables that are empty then are no longer part of the address space,
++    /// but CPUs remember the tables they went through as they remember pages, and may still look
++    /// pages up in them. The caller must free them after all CPUs have flushed their TLBs.
++    pub unsafe fn unmap_phys_deferred(
++        &mut self,
++        virt: VirtualAddress,
++        empty_tables: &mut EmptyTables,
++    ) -> Option<(PhysicalAddress, u8, PageFlags<A>, PageFlush<A>)> {
+         //TODO: verify virt is aligned
+         let mut table = self.table();
+ 
+         let unmap_parents = A::KERNEL_SEPARATE_TABLE || table.index_of(virt)? < A::PAGE_ENTRIES / 2; // Is a userspace mapping
+ 
+         unsafe {
+-            unmap_phys_inner(virt, &mut table, unmap_parents, &mut self.allocator)
++            unmap_phys_inner(virt, &mut table, unmap_parents, empty_tables)
+                 // FIXME: may need to construct multiple page flushes if the level is higher
+                 .map(|(pa, lvl, pf)| (pa, lvl, pf, PageFlush::new(virt)))
+         }
+     }
+ }
+ 
++/// The page tables that one unmapped page left empty: at most one for each level below the top.
++pub struct EmptyTables {
++    tables: [PhysicalAddress; 4],
++    count: usize,
++}
++impl EmptyTables {
++    pub const fn new() -> Self {
++        Self {
++            tables: [PhysicalAddress::new(0); 4],
++            count: 0,
++        }
++    }
++    fn push(&mut self, table: PhysicalAddress) {
++        self.tables[self.count] = table;
++        self.count += 1;
++    }
++    pub fn iter(&self) -> impl Iterator<Item = PhysicalAddress> + '_ {
++        self.tables[..self.count].iter().copied()
++    }
++}
++
+ unsafe fn unmap_phys_inner<A: Arch>(
+     virt: VirtualAddress,
+     table: &mut PageTable<A>,
+     unmap_parents: bool,
+-    allocator: &mut impl FrameAllocator,
++    empty_tables: &mut EmptyTables,
+ ) -> Option<(PhysicalAddress, u8, PageFlags<A>)> {
+     unsafe {
+         let i = table.index_of(virt)?;
+@@ -336,7 +375,7 @@
+             (Some(_), _) => table.next(i)?,
+         };
+ 
+-        let res = unmap_phys_inner(virt, &mut subtable, unmap_parents, allocator)?;
++        let res = unmap_phys_inner(virt, &mut subtable, unmap_parents, empty_tables)?;
+ 
+         if unmap_parents {
+             // TODO: Use a counter? This would reduce the remaining number of available bits, but could be
+@@ -351,8 +390,8 @@
+                 .any(|e| e.present());
+ 
+             if !is_still_populated {
+-                allocator.free_one(subtable.phys());
+                 table.set_entry(i, PageEntry::new(0, 0));
++                empty_tables.push(subtable.phys());
+             }
+         }
+ 
+@@ -473,15 +512,26 @@
+             );
+         }
+ 
+-        // Everything by walking from one to the next, as unmapping a grant does
++        // Everything by walking from one to the next, as unmapping a grant does. The emptied
++        // tables stay allocated until they are freed here, and no entry leads to them any more
++        let used = mapper.allocator().usage().used().data();
++        let mut empty = Vec::new();
+         let mut next = VirtualAddress::new(0);
+         while let Some(virt) = mapper.next_mapped(next, limit) {
+-            let (phys, _, _, flush) = unsafe { mapper.unmap_phys(virt) }.unwrap();
++            let mut tables = EmptyTables::new();
++            let (phys, _, _, flush) =
++                unsafe { mapper.unmap_phys_deferred(virt, &mut tables) }.unwrap();
++            empty.extend(tables.iter());
++            assert_eq!(mapper.allocator().usage().used().data(), used);
+             unsafe { flush.ignore() };
+             assert_eq!(model.remove(&virt.data()), Some(phys.data()));
+             next = virt.add(PAGE);
+         }
+         assert!(model.is_empty());
++        assert_eq!(empty.len(), used, "each table is reported once");
++        for table in empty {
++            unsafe { mapper.allocator_mut().free_one(table) };
++        }
+         assert_eq!(mapper.allocator().usage().used().data(), 0, "page tables left");
+     }
+ }
+--- a/src/context/context.rs
++++ b/src/context/context.rs
+@@ -410,7 +410,11 @@
+                     prev_addrsp
+                 ));
+ 
+-                // See [`crate::percpu::switch_arch_hook`].
++                // See [`crate::percpu::switch_arch_hook`]. The new address space is not locked
++                // yet, so its page tables cannot be used right away.
++                unsafe {
++                    crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
++                }
+                 prev_addrsp.used_by.atomic_clear(this_percpu.cpu_id);
+ 
+                 core::sync::atomic::fence(Ordering::SeqCst);
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -10,9 +10,9 @@
+     mem::ManuallyDrop,
+     num::NonZeroUsize,
+     ops::{Bound, Deref},
+-    sync::atomic::{AtomicU32, Ordering},
++    sync::atomic::Ordering,
+ };
+-use rmm::{Arch as _, FrameAllocator, FrameCount, PageFlush};
++use rmm::{Arch as _, EmptyTables, FrameAllocator, FrameCount, PageFlush};
+ use smallvec::SmallVec;
+ use syscall::{error::*, flag::MapFlags, GrantFlags, MunmapFlags, NumaMemoryPolicy};
+ 
+@@ -24,7 +24,7 @@
+         AddRefError, Enomem, Frame, Page, PageFlags, PageInfo, PageMapper, RaiiFrame, RefCount,
+         RefKind, RmmA, TableKind, TheFrameAllocator, VirtualAddress, PAGE_SIZE,
+     },
+-    percpu::PercpuBlock,
++    percpu::{get_percpu_block, PercpuBlock},
+     scheme::KernelSchemes,
+     sync::{
+         CleanLockToken, LockToken, RwLock, RwLockReadGuard, RwLockUpgradableGuard,
+@@ -115,14 +115,12 @@
+ #[derive(Debug)]
+ pub struct AddrSpaceWrapper {
+     pub inner: RwLock<L5, AddrSpace>,
+-    pub tlb_ack: AtomicU32,
+     pub used_by: LogicalCpuSet,
+ }
+ impl AddrSpaceWrapper {
+     pub fn new() -> Result<Arc<Self>> {
+         Ok(Arc::new(Self {
+             inner: RwLock::new(AddrSpace::new()?),
+-            tlb_ack: AtomicU32::new(0),
+             used_by: LogicalCpuSet::empty(),
+         }))
+     }
+@@ -199,7 +197,7 @@
+ 
+         let _this_mapper = &mut guard.table.utable;
+         let this_mapper = &mut guard.table.utable;
+-        let mut this_flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
++        let mut this_flusher = Flusher::with_cpu_set(&self.used_by);
+ 
+         for (grant_base, grant_info) in guard.grants.iter() {
+             let new_grant = match grant_info.provider {
+@@ -290,7 +288,7 @@
+         let guard = &mut *guard;
+ 
+         let mapper = &mut guard.table.utable;
+-        let mut flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
++        let mut flusher = Flusher::with_cpu_set(&self.used_by);
+ 
+         // TODO: Remove allocation (might require BTreeMap::set_key or interior mutability).
+         let regions = guard
+@@ -360,7 +358,7 @@
+         let mut guard = self.acquire_write(token.downgrade());
+         let guard = &mut *guard;
+ 
+-        let mut flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
++        let mut flusher = Flusher::with_cpu_set(&self.used_by);
+         AddrSpace::munmap_inner(
+             &mut guard.grants,
+             &mut guard.table.utable,
+@@ -498,12 +496,12 @@
+         let mut src_flusher;
+         let mut src_opt = match src_opt {
+             Some((aw, a)) => {
+-                src_flusher = Flusher::with_cpu_set(&aw.used_by, &aw.tlb_ack);
++                src_flusher = Flusher::with_cpu_set(&aw.used_by);
+                 Some((&mut a.grants, &mut a.table.utable, &mut src_flusher))
+             }
+             None => None,
+         };
+-        let mut dst_flusher = Flusher::with_cpu_set(&dst_lock.used_by, &dst_lock.tlb_ack);
++        let mut dst_flusher = Flusher::with_cpu_set(&dst_lock.used_by);
+ 
+         let dst_base = match requested_dst_base {
+             Some(base) if new_flags.contains(MapFlags::MAP_FIXED_NOREPLACE) => {
+@@ -793,7 +791,7 @@
+                     let mut notify_files = Self::munmap_inner(
+                         &mut self.grants,
+                         &mut self.table.utable,
+-                        &mut Flusher::with_cpu_set(&dst_lock.used_by, &dst_lock.tlb_ack),
++                        &mut Flusher::with_cpu_set(&dst_lock.used_by),
+                         requested_span,
+                         unpin,
+                     )?;
+@@ -823,7 +821,7 @@
+             selected_span.base,
+             page_flags(flags),
+             &mut self.table.utable,
+-            &mut Flusher::with_cpu_set(&dst_lock.used_by, &dst_lock.tlb_ack),
++            &mut Flusher::with_cpu_set(&dst_lock.used_by),
+         )?;
+         self.grants.insert(grant);
+ 
+@@ -1552,9 +1550,9 @@
+         if let Some(src) = src {
+             let mut guard = src.addr_space_guard;
+             let mut src_addrspace = &mut *guard;
+-            let mut src_flusher_state =
+-                Flusher::with_cpu_set(&src.addr_space_lock.used_by, &src.addr_space_lock.tlb_ack)
+-                    .detach();
++            // Flushes when it is dropped, before the lock is released
++            let mut src_flusher =
++                Flusher::with_cpu_set(&src.addr_space_lock.used_by);
+             for dst_page in span.pages() {
+                 let src_page = src.src_base.next_by(dst_page.offset_from(span.base));
+ 
+@@ -1602,10 +1600,6 @@
+                             //
+                             //flush.ignore();
+ 
+-                            let mut src_flusher = Flusher {
+-                                active_cpus: &src.addr_space_lock.used_by,
+-                                state: src_flusher_state,
+-                            };
+                             src_flusher.queue(
+                                 frame,
+                                 None,
+@@ -1615,7 +1609,6 @@
+                             if let Some(old_frame) = old_frame {
+                                 src_flusher.queue(old_frame, None, TlbShootdownActions::FREE);
+                             }
+-                            src_flusher_state = src_flusher.detach();
+ 
+                             // TODO: there used to be an additional remove_ref here, was that
+                             // correct?
+@@ -1969,11 +1962,13 @@
+             let dst_page = dst_base.next_by(src_page.offset_from(self.base));
+ 
+             // TODO: Validate flags?
+-            let Some((phys, lvl, _flags, flush)) =
+-                (unsafe { src_mapper.unmap_phys(src_page.start_address()) })
+-            else {
++            let mut empty_tables = EmptyTables::new();
++            let Some((phys, lvl, _flags, flush)) = (unsafe {
++                src_mapper.unmap_phys_deferred(src_page.start_address(), &mut empty_tables)
++            }) else {
+                 continue;
+             };
++            src_flusher.queue_empty_tables(&empty_tables);
+             unsafe {
+                 flush.ignore();
+             }
+@@ -2075,9 +2070,14 @@
+ 
+             for i in 0..self.info.page_count {
+                 unsafe {
++                    let mut empty_tables = EmptyTables::new();
+                     let (phys, lvl, _, flush) = mapper
+-                        .unmap_phys(self.base.next_by(i).start_address())
++                        .unmap_phys_deferred(
++                            self.base.next_by(i).start_address(),
++                            &mut empty_tables,
++                        )
+                         .expect("all physborrowed grants must be fully Present in the page tables");
++                    flusher.queue_empty_tables(&empty_tables);
+                     flush.ignore();
+                     // TODO: huge pages
+                     debug_assert_eq!(lvl, 0);
+@@ -2094,13 +2094,15 @@
+         } else {
+             let mut pages = MappedPages::new(self.span());
+             while let Some(page) = pages.next(mapper) {
+-                let Some((phys, lvl, _, flush)) =
+-                    (unsafe { mapper.unmap_phys(page.start_address()) })
+-                else {
++                let mut empty_tables = EmptyTables::new();
++                let Some((phys, lvl, _, flush)) = (unsafe {
++                    mapper.unmap_phys_deferred(page.start_address(), &mut empty_tables)
++                }) else {
+                     // Lazy mappings do not need to be unmapped.
+                     pages.skip_hole();
+                     continue;
+                 };
++                flusher.queue_empty_tables(&empty_tables);
+ 
+                 // TODO: huge pages
+                 debug_assert_eq!(lvl, 0);
+@@ -2640,7 +2642,7 @@
+         let faulting_page = self.faulting_page;
+         let mut addr_space = self.addr_space_lock.acquire_write(token.downgrade());
+         let mut flusher =
+-            Flusher::with_cpu_set(&self.addr_space_lock.used_by, &self.addr_space_lock.tlb_ack);
++            Flusher::with_cpu_set(&self.addr_space_lock.used_by);
+ 
+         let Some((grant_base, grant_info)) = addr_space.grants.contains(faulting_page) else {
+             debug!("Lacks grant");
+@@ -2839,10 +2841,7 @@
+                         }
+ 
+                         if let Some(old_frame) = old_frame {
+-                            let mut foreign_flusher = Flusher::with_cpu_set(
+-                                &foreign_address_space.used_by,
+-                                &foreign_address_space.tlb_ack,
+-                            );
++                            let mut foreign_flusher = Flusher::with_cpu_set(&foreign_address_space.used_by);
+                             foreign_flusher.queue(old_frame, None, TlbShootdownActions::FREE);
+                             foreign_flusher.flush();
+                         }
+@@ -3046,7 +3045,11 @@
+         phys_contiguous_count: Option<NonZeroUsize>,
+         actions: TlbShootdownActions,
+     );
++    /// Free page tables that are no longer part of the address space when no CPU can be looking
++    /// anything up in them any more.
++    fn queue_empty_tables(&mut self, tables: &EmptyTables);
+ }
++/// For address spaces that no CPU uses
+ pub struct NopFlusher;
+ impl GenericFlusher for NopFlusher {
+     fn queue(
+@@ -3059,6 +3062,11 @@
+             handle_free_action(frame, phys_contiguous_count);
+         }
+     }
++    fn queue_empty_tables(&mut self, tables: &EmptyTables) {
++        for table in tables.iter() {
++            unsafe { deallocate_frame(Frame::containing(table)) };
++        }
++    }
+ }
+ fn handle_free_action(base: Frame, phys_contiguous_count: Option<NonZeroUsize>) {
+     if let Some(count) = phys_contiguous_count {
+@@ -3097,20 +3105,13 @@
+     }
+ }
+ #[derive(Debug)]
+-struct FlusherState<'addrsp> {
+-    // TODO: what capacity?
+-    pagequeue: ArrayVec<PageQueueEntry, 32>,
+-    dirty: bool,
+-
+-    ackword: &'addrsp AtomicU32,
+-}
+-
+-#[derive(Debug)]
+ enum PageQueueEntry {
+     Free {
+         base: Frame,
+         phys_contiguous_count: Option<NonZeroUsize>,
+     },
++    /// Page tables have no reference count
++    FreeTable { table: Frame },
+     Other {
+         actions: TlbShootdownActions,
+         //page: Page,
+@@ -3118,61 +3119,49 @@
+ }
+ 
+ #[derive(Debug)]
+-pub struct Flusher<'a, 'addrsp> {
++pub struct Flusher<'a> {
+     active_cpus: &'a LogicalCpuSet,
+-    state: FlusherState<'addrsp>,
++    // TODO: what capacity?
++    pagequeue: ArrayVec<PageQueueEntry, 32>,
++    dirty: bool,
+ }
+ 
+-impl<'a, 'addrsp> Flusher<'a, 'addrsp> {
+-    fn with_cpu_set(set: &'a LogicalCpuSet, ackword: &'addrsp AtomicU32) -> Self {
++impl<'a> Flusher<'a> {
++    fn with_cpu_set(set: &'a LogicalCpuSet) -> Self {
+         Self {
+             active_cpus: set,
+-            state: FlusherState {
+-                pagequeue: ArrayVec::new(),
+-                dirty: false,
+-                ackword,
+-            },
++            pagequeue: ArrayVec::new(),
++            dirty: false,
+         }
+     }
+-    fn detach(mut self) -> FlusherState<'addrsp> {
+-        static DUMMY: AtomicU32 = AtomicU32::new(0);
+-        let state = core::mem::replace(
+-            &mut self.state,
+-            FlusherState {
+-                pagequeue: ArrayVec::new(),
+-                ackword: &DUMMY,
+-                dirty: false,
+-            },
+-        );
+-        core::mem::forget(self);
+-        state
+-    }
+     // NOTE: Lock must be held, which must be guaranteed by the caller.
+     pub fn flush(&mut self) {
+-        let pages = core::mem::take(&mut self.state.pagequeue);
++        let pages = core::mem::take(&mut self.pagequeue);
+ 
+         #[expect(clippy::bool_comparison)]
+-        if pages.is_empty() && core::mem::replace(&mut self.state.dirty, false) == false {
++        if pages.is_empty() && core::mem::replace(&mut self.dirty, false) == false {
+             return;
+         }
+ 
+-        self.state.ackword.store(0, Ordering::SeqCst);
+-
+-        let mut affected_cpu_count = 0;
+-
+         let current_cpu_id = crate::cpu_id();
++        let asked_cpus = LogicalCpuSet::empty();
+ 
+         for cpu_id in self.active_cpus.iter() {
+             if cpu_id == current_cpu_id {
+                 continue;
+             }
++            let Some(percpu) = get_percpu_block(cpu_id) else {
++                warn!("Trying to TLB shootdown a CPU that doesn't exist or isn't initialized.");
++                continue;
++            };
+ 
+-            crate::percpu::shootdown_tlb_ipi(Some(cpu_id));
++            crate::percpu::shootdown_tlb_ipi(percpu);
+ 
+             core::sync::atomic::fence(Ordering::SeqCst);
+ 
++            // Otherwise it has left the address space, which is as good as a flush
+             if self.active_cpus.contains(cpu_id) {
+-                affected_cpu_count += 1;
++                asked_cpus.atomic_set(cpu_id);
+             }
+         }
+ 
+@@ -3183,18 +3172,21 @@
+         #[cfg(target_arch = "aarch64")]
+         let mut stall_watch = crate::arch::misc::StallWatch::start(2);
+ 
+-        while self.state.ackword.load(Ordering::SeqCst) < affected_cpu_count {
+-            PercpuBlock::current().maybe_handle_tlb_shootdown();
+-            #[cfg(target_arch = "aarch64")]
+-            if stall_watch.stalled() {
+-                error!(
+-                    "TLB shootdown stalled on CPU {}: acknowledgements {}/{}",
+-                    current_cpu_id,
+-                    self.state.ackword.load(Ordering::SeqCst),
+-                    affected_cpu_count
+-                );
++        for percpu in asked_cpus.iter().filter_map(get_percpu_block) {
++            // Maybe already that of someone else, after ours
++            let request = percpu.tlb_requests.last();
++
++            while !percpu.tlb_requests.is_done(request) {
++                PercpuBlock::current().maybe_handle_tlb_shootdown();
++                #[cfg(target_arch = "aarch64")]
++                if stall_watch.stalled() {
++                    error!(
++                        "TLB shootdown stalled on CPU {}: no answer from {}",
++                        current_cpu_id, percpu.cpu_id
++                    );
++                }
++                core::hint::spin_loop();
+             }
+-            core::hint::spin_loop();
+         }
+ 
+         for entry in pages {
+@@ -3205,6 +3197,7 @@
+                 } => {
+                     handle_free_action(base, phys_contiguous_count);
+                 }
++                PageQueueEntry::FreeTable { table } => unsafe { deallocate_frame(table) },
+                 PageQueueEntry::Other { actions } => {
+                     // We currently invalidate everything on each flush
+                     let _ = actions;
+@@ -3213,7 +3206,7 @@
+         }
+     }
+ }
+-impl GenericFlusher for Flusher<'_, '_> {
++impl GenericFlusher for Flusher<'_> {
+     fn queue(
+         &mut self,
+         frame: Frame,
+@@ -3238,15 +3231,26 @@
+         } else {
+             PageQueueEntry::Other { actions }
+         };
+-        self.state.dirty = true;
++        self.dirty = true;
+ 
+-        if self.state.pagequeue.is_full() {
++        if self.pagequeue.is_full() {
+             self.flush();
+         }
+-        self.state.pagequeue.push(entry);
++        self.pagequeue.push(entry);
++    }
++    fn queue_empty_tables(&mut self, tables: &EmptyTables) {
++        for table in tables.iter() {
++            self.dirty = true;
++            if self.pagequeue.is_full() {
++                self.flush();
++            }
++            self.pagequeue.push(PageQueueEntry::FreeTable {
++                table: Frame::containing(table),
++            });
++        }
+     }
+ }
+-impl Drop for Flusher<'_, '_> {
++impl Drop for Flusher<'_> {
+     fn drop(&mut self) {
+         self.flush();
+     }
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -97,6 +97,9 @@
+ /// Time
+ mod time;
+ 
++/// Requests to flush TLBs
++mod tlb_shootdown;
++
+ #[cfg_attr(not(test), global_allocator)]
+ static ALLOCATOR: allocator::Allocator = allocator::Allocator;
+ 
+--- a/src/percpu.rs
++++ b/src/percpu.rs
+@@ -4,7 +4,7 @@
+ };
+ use core::{
+     cell::{Cell, RefCell},
+-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
++    sync::atomic::{AtomicPtr, Ordering},
+ };
+ use spin::Once;
+ 
+@@ -23,6 +23,7 @@
+     numa::{NumaNode, NumaNodeID},
+     ptrace::Session,
+     syscall::debug::SyscallDebugInfo,
++    tlb_shootdown::TlbRequests,
+ };
+ 
+ /// The percpu block, that stored all percpu variables.
+@@ -38,7 +39,7 @@
+     pub current_addrsp: RefCell<Option<Arc<AddrSpaceWrapper>>>,
+     pub new_addrsp_tmp: Cell<Option<Arc<AddrSpaceWrapper>>>,
+     pub new_addrsp_guard: Cell<Option<AddrSpaceSwitchReadGuard>>,
+-    pub wants_tlb_shootdown: AtomicBool,
++    pub tlb_requests: TlbRequests,
+ 
+     // TODO: Put mailbox queues here, e.g. for TLB shootdown? Just be sure to 128-byte align it
+     // first to avoid cache invalidation.
+@@ -92,58 +93,21 @@
+ 
+ // PercpuBlock::current() is implemented somewhere in the arch-specific modules
+ 
+-pub fn shootdown_tlb_ipi(target: Option<LogicalCpuId>) {
++/// Ask another CPU to flush its TLB. Its `tlb_requests` tell when it has.
++pub fn shootdown_tlb_ipi(target: &PercpuBlock) {
+     if cfg!(not(feature = "multi_core")) {
+         return;
+     }
++    assert_ne!(target.cpu_id, PercpuBlock::current().cpu_id);
+ 
+-    if let Some(target) = target {
+-        let my_percpublock = PercpuBlock::current();
+-        assert_ne!(target, my_percpublock.cpu_id);
+-
+-        let Some(percpublock) = get_percpu_block(target) else {
+-            warn!("Trying to TLB shootdown a CPU that doesn't exist or isn't initialized.");
+-            return;
+-        };
+-        #[expect(clippy::bool_comparison)]
+-        while percpublock
+-            .wants_tlb_shootdown
+-            .swap(true, Ordering::Release)
+-            == true
+-        {
+-            // Load is faster than CAS or on x86, LOCK BTS
+-            while percpublock.wants_tlb_shootdown.load(Ordering::Relaxed) == true {
+-                my_percpublock.maybe_handle_tlb_shootdown();
+-                core::hint::spin_loop();
+-            }
+-        }
+-
+-        crate::ipi::ipi_single(crate::ipi::IpiKind::Tlb, percpublock);
+-    } else {
+-        let current = crate::cpu_id();
+-        for id in 0..crate::cpu_count() {
+-            // TODO: Optimize: use global counter and percpu ack counters, send IPI using
+-            // destination shorthand "all CPUs".
+-            let id = LogicalCpuId::new(id);
+-            if id != current {
+-                shootdown_tlb_ipi(Some(id));
+-            }
+-        }
+-    }
++    target.tlb_requests.request();
++    crate::ipi::ipi_single(crate::ipi::IpiKind::Tlb, target);
+ }
+ impl PercpuBlock {
+     pub fn maybe_handle_tlb_shootdown(&self) {
+-        #[expect(clippy::bool_comparison)]
+-        if self.wants_tlb_shootdown.swap(false, Ordering::Relaxed) == false {
+-            return;
+-        }
+-
+         // TODO: Finer-grained flush
+-        crate::memory::RmmA::invalidate_all();
+-
+-        if let Some(addrsp) = &*self.current_addrsp.borrow() {
+-            addrsp.tlb_ack.fetch_add(1, Ordering::Release);
+-        }
++        self.tlb_requests
++            .handle(|| crate::memory::RmmA::invalidate_all());
+     }
+ }
+ 
+@@ -182,17 +146,27 @@
+             // If we are not switching to a different address space, we can simply return early.
+             return;
+         }
++        // Leave the previous page tables before telling others so: as soon as this CPU is not in
++        // `used_by`, they are freed without asking it.
++        match (&next_addrsp, &next_addrsp_guard) {
++            (Some(next_addrsp), Some(guard)) => {
++                next_addrsp.used_by.atomic_set(percpu.cpu_id);
++                guard.table.utable.make_current();
++            }
++            _ => {
++                crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
++            }
++        }
++
+         if let Some(prev_addrsp) = &*cur_addrsp {
+             prev_addrsp.used_by.atomic_clear(percpu.cpu_id);
+ 
+             // See [`Flusher::flush`].
+             //
+-            // Without the fence, `wants_tlb_shootdown` check *may* happen
+-            // before the CPU is removed from the `used_by` set. Hence, if a
+-            // shootdown request arises *after* the check and *before* removing
+-            // the CPU from the set, it would be missed and the CPU who
+-            // requested the shootdown would spin forever since the request was
+-            // never ACKed.
++            // Without the fence, the check for requests *may* happen before
++            // the CPU is removed from the `used_by` set. Hence, if a shootdown
++            // request arises *after* the check and *before* removing the CPU
++            // from the set, it would only be handled when the interrupt is.
+             core::sync::atomic::fence(Ordering::SeqCst);
+ 
+             percpu.maybe_handle_tlb_shootdown();
+@@ -200,22 +174,9 @@
+ 
+         drop(cur_addrsp);
+ 
+-        // Tell future TLB shootdown handlers that old_addrsp_tmp is no longer the current address
+-        // space.
+         *percpu.current_addrsp.borrow_mut() = next_addrsp;
+ 
+-        if let Some(next_addrsp) = &*percpu.current_addrsp.borrow() {
+-            next_addrsp.used_by.atomic_set(percpu.cpu_id);
+-        }
+-        match next_addrsp_guard {
+-            Some(next_addrsp) => {
+-                next_addrsp.table.utable.make_current();
+-                drop(next_addrsp);
+-            }
+-            _ => {
+-                crate::memory::RmmA::set_table(rmm::TableKind::User, empty_cr3());
+-            }
+-        }
++        drop(next_addrsp_guard);
+     }
+ }
+ impl PercpuBlock {
+@@ -226,7 +187,7 @@
+             current_addrsp: RefCell::new(None),
+             new_addrsp_tmp: Cell::new(None),
+             new_addrsp_guard: Cell::new(None),
+-            wants_tlb_shootdown: AtomicBool::new(false),
++            tlb_requests: TlbRequests::new(),
+             ptrace_flags: Cell::new(PtraceFlags::empty()),
+             ptrace_session: RefCell::new(None),
+             inside_syscall: Cell::new(false),
+--- a/src/syscall/process.rs
++++ b/src/syscall/process.rs
+@@ -52,7 +52,9 @@
+             .map_or_else(|_| FdTbl::new(), RwLock::into_inner);
+         let addrspace_opt = context
+             .set_addr_space(None, token)
+-            .and_then(|a| Arc::try_unwrap(a).ok());
++            // Not try_unwrap: if the last two threads exit at the same time, that fails for
++            // both, and the address space is dropped here, with this context locked
++            .and_then(Arc::into_inner);
+         drop(mem::replace(&mut context.syscall_head, SyscallFrame::Dummy));
+         drop(mem::replace(&mut context.syscall_tail, SyscallFrame::Dummy));
+         (addrspace_opt, close_files)
+--- a/src/tlb_shootdown.rs
++++ b/src/tlb_shootdown.rs
+@@ -0,0 +1,113 @@
++//! Requests to one CPU to flush its TLB.
++//!
++//! Requests are numbered, and a CPU says up to which number it has flushed. So the one who asks
++//! knows of each CPU by itself that it did, whichever address space it uses by then and however
++//! many others ask at the same time.
++
++use core::sync::atomic::{AtomicU64, Ordering};
++
++pub struct TlbRequests {
++    requested: AtomicU64,
++    done: AtomicU64,
++}
++
++impl TlbRequests {
++    pub const fn new() -> Self {
++        Self {
++            requested: AtomicU64::new(0),
++            done: AtomicU64::new(0),
++        }
++    }
++
++    /// Ask the CPU to flush. What it must no longer see has been changed before.
++    pub fn request(&self) {
++        self.requested.fetch_add(1, Ordering::SeqCst);
++    }
++
++    /// The number of the last request, to wait for with [`Self::is_done`].
++    pub fn last(&self) -> u64 {
++        self.requested.load(Ordering::SeqCst)
++    }
++
++    pub fn is_done(&self, request: u64) -> bool {
++        self.done.load(Ordering::Acquire) >= request
++    }
++
++    /// On the CPU itself: flush if that was requested. An interrupt may do the same in between.
++    pub fn handle(&self, flush: impl FnOnce()) {
++        let requested = self.last();
++        if self.is_done(requested) {
++            return;
++        }
++        flush();
++        self.done.fetch_max(requested, Ordering::Release);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_request_during_a_flush_needs_another_one() {
++        let cpu = TlbRequests::new();
++        cpu.request();
++        let first = cpu.last();
++        cpu.handle(|| cpu.request());
++        assert!(cpu.is_done(first) && !cpu.is_done(cpu.last()));
++        cpu.handle(|| ());
++        assert!(cpu.is_done(cpu.last()));
++        cpu.handle(|| panic!("nothing was requested"));
++    }
++
++    #[test]
++    fn an_interrupt_during_a_flush_does_not_take_back_what_is_done() {
++        let cpu = TlbRequests::new();
++        cpu.request();
++        cpu.handle(|| {
++            cpu.request();
++            cpu.handle(|| ());
++        });
++        assert!(cpu.is_done(cpu.last()));
++    }
++
++    /// Threads as CPUs, each with a "TLB" that remembers a shared value until it is flushed
++    #[test]
++    fn no_cpu_keeps_an_old_value_after_its_flush() {
++        use std::{sync::atomic::AtomicBool, thread};
++        const CPUS: usize = 3;
++        let cpus = [const { TlbRequests::new() }; CPUS];
++        let tlbs = [const { AtomicU64::new(0) }; CPUS];
++        let memory = AtomicU64::new(0);
++        let stop = AtomicBool::new(false);
++        thread::scope(|scope| {
++            for i in 0..CPUS {
++                let (cpus, tlbs, memory, stop) = (&cpus, &tlbs, &memory, &stop);
++                scope.spawn(move || {
++                    while !stop.load(Ordering::Relaxed) {
++                        cpus[i].handle(|| {
++                            tlbs[i].store(memory.load(Ordering::Relaxed), Ordering::Relaxed)
++                        });
++                    }
++                });
++            }
++            let ask = || {
++                for _ in 0..50_000 {
++                    let value = memory.fetch_add(1, Ordering::Relaxed) + 1;
++                    cpus.iter().for_each(TlbRequests::request);
++                    for (cpu, tlb) in cpus.iter().zip(&tlbs) {
++                        let request = cpu.last();
++                        while !cpu.is_done(request) {
++                            core::hint::spin_loop();
++                        }
++                        assert!(tlb.load(Ordering::Relaxed) >= value);
++                    }
++                }
++            };
++            let other = scope.spawn(ask);
++            ask();
++            let _ = other.join();
++            stop.store(true, Ordering::Relaxed);
++        });
++    }
++}

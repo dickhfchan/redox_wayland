@@ -357,6 +357,8 @@ pre)
     run file-size 10 file-size-test
     run call-once 30 call-once-test
     run exec-start 60 exec-start-test
+    # CPUs do not look pages up in page tables that were freed
+    run stale-table 60 stale-table-test 20
     # FFmpeg and GStreamer decode an MP4
     run mp4 90 mp4-test
     # A process finishes exiting while its other threads are going to sleep
