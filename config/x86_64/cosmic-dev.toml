@@ -356,6 +356,7 @@ pre)
     run gmtime 10 gmtime-test
     run file-size 10 file-size-test
     run call-once 30 call-once-test
+    run exec-start 60 exec-start-test
     # FFmpeg and GStreamer decode an MP4
     run mp4 90 mp4-test
     # A process finishes exiting while its other threads are going to sleep

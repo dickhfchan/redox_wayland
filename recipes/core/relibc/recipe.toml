@@ -123,6 +123,11 @@ patches = [
     "redox-gmtime-utc.patch",
     # sync() did nothing, but redoxfs now keeps changes in memory for up to a second
     "redox-sync.patch",
+    # Program start: exec reads the start of a file once instead of three or four times. ld.so
+    # uses the program that exec loaded instead of opening and mapping it again, opens each
+    # library once, and reads only its headers and what is written to. It gets the program's
+    # path from exec: with an argv[0] that is no path ("-bash") programs did not start
+    "redox-exec-fewer-reads.patch",
 ]
 
 [build]
@@ -139,6 +144,21 @@ fi
 fi
 
 export CARGO=${CARGO:-env -u CARGO cargo}
+
+# The time zone tables of chrono-tz as read-only data (see chrono-tz-inline-names.sh): build
+# with a changed copy of the crate that Cargo.lock names
+chrono_tz=$(cd "${COOKBOOK_SOURCE}" && ${CARGO} metadata --locked --format-version 1 --filter-platform "${TARGET}" |
+    grep -oE '"manifest_path":"[^"]*/chrono-tz-[0-9.]+/Cargo.toml"' | sort -u | cut -d'"' -f4)
+if [ ! -f "${chrono_tz}" ]; then
+    echo "chrono-tz: not found, or more than one version of it: '${chrono_tz}'" >&2
+    exit 1
+fi
+rm -rf "${COOKBOOK_BUILD}/chrono-tz"
+cp -r "$(dirname "${chrono_tz}")" "${COOKBOOK_BUILD}/chrono-tz"
+"${COOKBOOK_RECIPE}/chrono-tz-inline-names.sh" "${COOKBOOK_BUILD}/chrono-tz"
+echo "paths = ['${COOKBOOK_BUILD}/chrono-tz']" > "${COOKBOOK_BUILD}/chrono-tz.toml"
+export CARGO="${CARGO} --config ${COOKBOOK_BUILD}/chrono-tz.toml"
+
 "${COOKBOOK_MAKE}" \
     -C "${COOKBOOK_SOURCE}" \
     -j"${COOKBOOK_MAKE_JOBS}" \

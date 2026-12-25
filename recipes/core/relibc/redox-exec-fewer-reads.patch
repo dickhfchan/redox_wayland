@@ -1,0 +1,1052 @@
+--- a/redox-rt/src/proc.rs
++++ b/redox-rt/src/proc.rs
+@@ -43,12 +43,18 @@
+     at_phnum: usize,
+     at_phent: usize,
+     name: Box<[u8]>,
++    /// Path of the program itself, also if `name` is that of a script
++    image_path: Box<[u8]>,
+     min_mmap_addr: usize,
+     grants_fd: usize,
+ }
+ 
+ pub struct ExtraInfo<'a> {
+     pub cwd: Option<&'a [u8]>,
++    /// The first bytes of the image file, if the caller has read them already, or empty
++    pub image_head: &'a [u8],
++    /// Path of the image file if it is not the `path` of the process (a script's interpreter)
++    pub image_path: Option<&'a [u8]>,
+     // POSIX states that while sigactions are reset, ignored sigactions will remain ignored.
+     pub sigignmask: u64,
+     // POSIX also states that the sigprocmask must be preserved across execs.
+@@ -84,8 +90,33 @@
+     // We load the executable into memory (albeit at different offsets in this executable), fix
+     // some misalignments, and then switch address space.
+ 
++    // What is needed first (the headers, the interpreter's path, in small programs all the
++    // data) is at the start of the file. Every read is a round trip to the file system, so
++    // take it with one.
++    let mut head_buf;
++    let head: &[u8] = if !extrainfo.image_head.is_empty() {
++        extrainfo.image_head
++    } else {
++        head_buf = vec![0_u8; PAGE_SIZE];
++        image_file.lseek(0, SEEK_SET)?;
++        let len = image_file.read(&mut head_buf)?;
++        &head_buf[..len]
++    };
++    let read_image = |offset: u64, buf: &mut [u8]| -> Result<()> {
++        let in_head = usize::try_from(offset)
++            .ok()
++            .and_then(|start| head.get(start..start.checked_add(buf.len())?));
++        match in_head {
++            Some(bytes) => {
++                buf.copy_from_slice(bytes);
++                Ok(())
++            }
++            None => pread_all(&image_file, offset, buf),
++        }
++    };
++
+     let mut header_bytes = [0_u8; size_of::<Header>()];
+-    pread_all(&image_file, 0, &mut header_bytes)?;
++    read_image(0, &mut header_bytes)?;
+     let header = Header::from_bytes(&header_bytes);
+ 
+     if header.e_ident[..4] != [0x7F, 0x45, 0x4C, 0x46] {
+@@ -129,7 +160,7 @@
+     let header_e_phoff = header.e_phoff;
+     #[cfg(target_pointer_width = "32")]
+     let header_e_phoff = u64::from(header.e_phoff);
+-    pread_all(&image_file, header_e_phoff, phs).map_err(|_| Error::new(EIO))?;
++    read_image(header_e_phoff, phs).map_err(|_| Error::new(EIO))?;
+ 
+     let mut span: Option<Range<usize>> = None;
+     for ph_idx in 0..phnum {
+@@ -199,7 +230,7 @@
+                 let segment_p_offset = segment.p_offset;
+                 #[cfg(target_pointer_width = "32")]
+                 let segment_p_offset = u64::from(segment.p_offset);
+-                pread_all(&image_file, segment_p_offset, &mut interp)?;
++                read_image(segment_p_offset, &mut interp)?;
+ 
+                 interpreter = Some(interp.into_boxed_slice());
+             }
+@@ -265,8 +296,7 @@
+                     let segment_p_offset = segment.p_offset;
+                     #[cfg(target_pointer_width = "32")]
+                     let segment_p_offset = u64::from(segment.p_offset);
+-                    pread_all(
+-                        &image_file,
++                    read_image(
+                         segment_p_offset,
+                         &mut dst_memory[voff..voff + filesz],
+                     )?;
+@@ -285,6 +315,7 @@
+                 at_phent: phentsize,
+                 phdrs_vaddr,
+                 name: path.into(),
++                image_path: extrainfo.image_path.unwrap_or(path).into(),
+                 min_mmap_addr,
+                 grants_fd: grants_fd.take(),
+             },
+@@ -370,7 +401,10 @@
+ 
+     let total_args_envs_auxvpointee_size = args.iter().map(|arg| arg.len() + 1).sum::<usize>()
+         + envs.iter().map(|env| env.len() + 1).sum::<usize>()
+-        + extrainfo.cwd.map_or(0, |s| s.len() + 1);
++        + extrainfo.cwd.map_or(0, |s| s.len() + 1)
++        + interp_override
++            .as_ref()
++            .map_or(0, |interp| interp.image_path.len() + 1);
+     let args_envs_size_aligned = total_args_envs_auxvpointee_size.next_multiple_of(PAGE_SIZE);
+     let target_args_env_address = mmap_anon_remote(
+         &grants_fd,
+@@ -406,6 +440,15 @@
+             Ok(address)
+         };
+ 
++        // The dynamic linker has the program in memory, but not its path: argv[0] can be
++        // anything.
++        if let Some(ref interp) = interp_override {
++            push(append(&interp.image_path)?)?;
++            push(AT_REDOX_IMAGE_PATH_PTR)?;
++            push(interp.image_path.len())?;
++            push(AT_REDOX_IMAGE_PATH_LEN)?;
++        }
++
+         if let Some(cwd) = extrainfo.cwd {
+             push(append(cwd)?)?;
+             push(AT_REDOX_INITIAL_CWD_PTR)?;
+--- a/src/ld_so/dso.rs
++++ b/src/ld_so/dso.rs
+@@ -3,7 +3,7 @@
+ //! * <https://www.akkadia.org/drepper/dsohowto.pdf>
+ 
+ use object::{
+-    NativeEndian, Object, StringTable, SymbolIndex, U32, elf,
++    NativeEndian, StringTable, SymbolIndex, U32, elf,
+     read::elf::{
+         Dyn as _, GnuHashTable, HashTable as SysVHashTable, ProgramHeader as _, Rel as _,
+         Rela as _, Sym as _, Version, VersionTable,
+@@ -477,21 +477,27 @@
+     #[expect(clippy::too_many_arguments, reason = "all required")]
+     pub fn new(
+         path: &str,
+-        data: &[u8],
+-        fd: Option<c_int>,
+-        base_addr: Option<usize>,
++        source: Source,
+         dlopened: bool,
+-        load_symbols: bool,
+         id: usize,
+         tls_module_id: usize,
+         tls_offset: usize,
+     ) -> Result<(DSO, Option<Master>, Vec<ProgramHeader>), String> {
+-        let elf = ElfFile::parse(data).map_err(|err| err.to_string())?;
++        let headers = match source {
++            Source::File(fd) => ObjectHeaders::read(fd)?,
++            Source::Memory(program) => ObjectHeaders {
++                phdrs: program.phdrs.to_vec(),
++                // Only a position-dependent program is where it was linked to be
++                pie: program.base != 0,
++                entry: program.entry - program.base,
++                phoff: 0,
++            },
++        };
+ 
+         let path_c = CString::new(path).map_err(|err| err.to_string())?;
+         let path_cc = CStr::borrow(&path_c);
+         let (mmap, link_guard, tcb_master, dynamic) =
+-            DSO::mmap_and_copy(path, &path_cc, &elf, data, fd, base_addr, tls_offset)?;
++            DSO::load(path, &path_cc, &headers, &source, tls_offset)?;
+ 
+         let name = match dynamic.soname {
+             Some(soname) => soname,
+@@ -502,18 +508,19 @@
+             Some(ref master) => master.offset,
+             _ => 0,
+         };
+-        let entry_point = if is_pie_enabled(&elf) {
+-            mmap.as_ptr() as usize + usize::try_from(elf.entry()).expect("always within bounds")
++        let entry_point = if headers.pie {
++            mmap.as_ptr() as usize + headers.entry
+         } else {
+-            usize::try_from(elf.entry()).expect("always within bounds")
++            headers.entry
+         };
+ 
+-        use object::read::elf::FileHeader;
+-        let phoff = elf.elf_header().e_phoff(object::NativeEndian) as usize;
+-        let phnum = elf.elf_header().e_phnum(object::NativeEndian) as usize;
+-        let phdrs_ptr = unsafe { mmap.as_ptr().add(phoff) }.cast();
++        let phnum = headers.phdrs.len();
++        let phdrs_ptr = match source {
++            Source::File(_) => unsafe { mmap.as_ptr().add(headers.phoff) }.cast(),
++            Source::Memory(program) => program.phdrs.as_ptr(),
++        };
+ 
+-        let mut dso = DSO {
++        let dso = DSO {
+             name,
+             path_c,
+             id,
+@@ -534,7 +541,7 @@
+             },
+             tls_offset,
+ 
+-            pie: is_pie_enabled(&elf),
++            pie: headers.pie,
+             dynamic,
+             scope: spin::Once::new(),
+             is_ready: AtomicBool::new(false),
+@@ -542,11 +549,7 @@
+             is_me: false,
+         };
+ 
+-        if load_symbols {
+-            dso.mmap_symbols = dso.map_debug_symbols(&elf, data);
+-        }
+-
+-        Ok((dso, tcb_master, elf.elf_program_headers().to_vec()))
++        Ok((dso, tcb_master, headers.phdrs))
+     }
+ 
+     #[inline]
+@@ -678,13 +681,11 @@
+         addr >= start && addr < end
+     }
+ 
+-    fn mmap_and_copy<'a>(
++    fn load(
+         path: &str,
+         path_c: &CStr,
+-        elf: &ElfFile<'a>,
+-        data: &'a [u8],
+-        fd: Option<c_int>,
+-        base_addr: Option<usize>,
++        headers: &ObjectHeaders,
++        source: &Source,
+         tls_offset: usize,
+     ) -> Result<
+         (
+@@ -695,14 +696,14 @@
+         ),
+         String,
+     > {
+-        let endian = elf.endian();
++        let endian = NativeEndian;
+         log::trace!("# {}", path);
+         // data for struct LinkMap
+         let mut l_ld = 0;
+         // Calculate virtual memory bounds
+         let bounds = {
+             let mut bounds_opt: Option<(usize, usize)> = None;
+-            for ph in elf.elf_program_headers() {
++            for ph in &headers.phdrs {
+                 let align = ph.p_align(endian);
+                 if align == 0 {
+                     // clang generated PT_GNU_STACK with 0 align
+@@ -740,8 +741,9 @@
+         log::trace!("  bounds {:#x}, {:#x}", bounds.0, bounds.1);
+         // Allocate memory
+         let (link_guard, mmap) = unsafe {
+-            if let Some(addr) = base_addr {
+-                let size = if is_pie_enabled(elf) {
++            if let Source::Memory(program) = source {
++                let addr = program.base;
++                let size = if headers.pie {
+                     bounds.1
+                 } else {
+                     bounds.1 - bounds.0
+@@ -787,78 +789,61 @@
+             }
+         };
+ 
+-        let skip_load_segment_copy = base_addr.is_some();
+-        let mut tcb_master = None;
++        // The mapping, by address in the file
++        let in_mmap = |vaddr: usize, len: usize| -> Option<*mut u8> {
++            let offset = if headers.pie {
++                vaddr
++            } else {
++                vaddr.checked_sub(mmap.as_ptr() as usize)?
++            };
++            (offset.checked_add(len)? <= mmap.len())
++                .then(|| unsafe { mmap.as_ptr().cast_mut().add(offset) })
++        };
+ 
+-        // Read-only segments are mapped straight from the file (shared with every other
+-        // process that maps the same file), instead of copied into private memory.
+-        let file_map_ok = fd.is_some() && !skip_load_segment_copy && !has_textrel(elf, data);
++        if let Source::File(fd) = *source {
++            let is_load = |ph: &&ProgramHeader| ph.p_type(endian) == elf::PT_LOAD;
++            let segment = |ph: &ProgramHeader| -> Result<(*mut u8, usize, u64), String> {
++                let vaddr = usize::try_from(ph.p_vaddr(endian)).expect("always within bounds");
++                let size = usize::try_from(ph.p_filesz(endian)).expect("always within bounds");
++                let dst = in_mmap(vaddr, size)
++                    .ok_or_else(|| format!("failed to write {:#x} at {:#x}", size, vaddr))?;
++                Ok((dst, size, ph.p_offset(endian).into()))
++            };
++            let copy = |ph: &ProgramHeader| -> Result<(), String> {
++                let (dst, size, offset) = segment(ph)?;
++                log::trace!("  copy {:p}, {:#x} @ {:#x}", dst, size, offset);
++                read_exact_at(fd, unsafe { slice::from_raw_parts_mut(dst, size) }, offset)
++            };
+ 
+-        // Copy data
++            // Segments that are written get memory of their own, and the dynamic section with
++            // them, which says whether the others are written by relocations.
++            for ph in headers.phdrs.iter().filter(is_load) {
++                if !Self::can_map_segment(&headers.phdrs, ph) {
++                    copy(ph)?;
++                }
++            }
++            let textrel = headers.phdrs.iter().any(|ph| {
++                ph.p_type(endian) == elf::PT_DYNAMIC
++                    && dynamic_entries(ph, in_mmap).is_none_or(has_textrel)
++            });
++            // Read-only segments are mapped straight from the file (shared with every other
++            // process that maps the same file), instead of copied into private memory.
++            for ph in headers.phdrs.iter().filter(is_load) {
++                if Self::can_map_segment(&headers.phdrs, ph)
++                    && (textrel || !Self::map_segment_from_file(ph, fd, segment(ph)?.0))
++                {
++                    copy(ph)?;
++                }
++            }
++        }
++
++        let mut tcb_master = None;
+         let mut dynamic = None;
+-        for ph in elf.elf_program_headers() {
++        for ph in &headers.phdrs {
+             match ph.p_type(endian) {
+-                elf::PT_LOAD => {
+-                    if skip_load_segment_copy {
+-                        continue;
+-                    }
+-                    let obj_data = {
+-                        let (offset, size) = ph.file_range(endian);
+-                        let offset = usize::try_from(offset).expect("always within bounds");
+-                        let range =
+-                            offset..(offset + usize::try_from(size).expect("always within bounds"));
+-                        match data.get(range.clone()) {
+-                            Some(some) => some,
+-                            None => return Err(format!("failed to read {:x?}", range)),
+-                        }
+-                    };
+-
+-                    let mmap_data = {
+-                        let range = if is_pie_enabled(elf) {
+-                            let addr =
+-                                usize::try_from(ph.p_vaddr(endian)).expect("always within bounds");
+-                            addr..addr + obj_data.len()
+-                        } else {
+-                            let addr = usize::try_from(ph.p_vaddr(endian))
+-                                .expect("always within bounds")
+-                                - mmap.as_ptr() as usize;
+-                            addr..addr + obj_data.len()
+-                        };
+-                        match mmap.get_mut(range.clone()) {
+-                            Some(some) => some,
+-                            None => {
+-                                return Err(format!("failed to write {:x?}", range));
+-                            }
+-                        }
+-                    };
+-                    let _voff = ph.p_vaddr(endian) % ph.p_align(endian);
+-                    let _vsize = (usize::try_from(ph.p_memsz(endian) + _voff)
+-                        .expect("always within bounds"))
+-                    .next_multiple_of(
+-                        usize::try_from(ph.p_align(endian)).expect("always within bounds"),
+-                    );
+-                    log::trace!(
+-                        "  copy {:#x}, {:#x}: {:#x}, {:#x}",
+-                        ph.p_vaddr(endian) - _voff,
+-                        _vsize,
+-                        _voff,
+-                        obj_data.len()
+-                    );
+-                    if file_map_ok
+-                        && Self::map_segment_from_file(
+-                            elf,
+-                            ph,
+-                            fd.expect("checked by file_map_ok"),
+-                            mmap_data.as_mut_ptr(),
+-                        )
+-                    {
+-                        continue;
+-                    }
+-                    mmap_data.copy_from_slice(obj_data);
+-                }
+                 elf::PT_TLS => {
+                     let ptr = unsafe {
+-                        if is_pie_enabled(elf) {
++                        if headers.pie {
+                             mmap.as_ptr().add(
+                                 usize::try_from(ph.p_vaddr(endian)).expect("always within bounds"),
+                             )
+@@ -880,9 +865,7 @@
+                 }
+ 
+                 elf::PT_DYNAMIC => {
+-                    let entries = ph
+-                        .dynamic(endian, data)
+-                        .map_err(|err| err.to_string())?
++                    let entries = dynamic_entries(ph, in_mmap)
+                         .ok_or_else(|| "Unable to parse PT_DYNAMIC section".to_string())?;
+                     dynamic = Some((ph, entries));
+                 }
+@@ -893,7 +876,7 @@
+         let dynamic = dynamic.ok_or_else(|| "Unable to find PT_DYNAMIC section".to_string())?;
+ 
+         let (parsed_dynamic, debug) =
+-            Self::parse_dynamic(path, mmap.as_ptr(), is_pie_enabled(elf), dynamic.1)
++            Self::parse_dynamic(path, mmap.as_ptr(), headers.pie, dynamic.1)
+                 .map_err(|e| e.to_string())?;
+ 
+         if let Some(i) = debug {
+@@ -905,7 +888,7 @@
+                 (&raw const *guard).addr()
+             };
+             let bytes: [u8; size_of::<Dyn>() / 2] = rdebug_addr.to_ne_bytes();
+-            let start = if is_pie_enabled(elf) {
++            let start = if headers.pie {
+                 vaddr + i * size_of::<Dyn>() + size_of::<Dyn>() / 2
+             } else {
+                 vaddr + i * size_of::<Dyn>() + size_of::<Dyn>() / 2
+@@ -931,54 +914,58 @@
+         ))
+     }
+ 
+-    /// Map a read-only `PT_LOAD` segment from the file at `dst` (where its file data goes),
+-    /// replacing the anonymous memory there. Returns false, leaving `dst` untouched, if the
+-    /// segment cannot be mapped that way: it must never be written, since private file
+-    /// mappings share their pages with the file system's cache.
+-    fn map_segment_from_file(
+-        elf: &ElfFile<'_>,
+-        seg: &ProgramHeader,
+-        fd: c_int,
+-        dst: *mut u8,
+-    ) -> bool {
+-        let endian = elf.endian();
++    /// Whether a `PT_LOAD` segment can be mapped from the file: it must never be written, since
++    /// private file mappings share their pages with the file system's cache.
++    fn can_map_segment(phdrs: &[ProgramHeader], seg: &ProgramHeader) -> bool {
++        let endian = NativeEndian;
+         let page = Sys::getpagesize();
+-        let flags = seg.p_flags(endian);
+-        let Ok(offset) = usize::try_from(seg.p_offset(endian)) else {
+-            return false;
+-        };
+-        let Ok(vaddr) = usize::try_from(seg.p_vaddr(endian)) else {
+-            return false;
+-        };
+-        let Ok(filesz) = usize::try_from(seg.p_filesz(endian)) else {
++        let (Ok(offset), Ok(vaddr), Ok(filesz)) = (
++            usize::try_from(seg.p_offset(endian)),
++            usize::try_from(seg.p_vaddr(endian)),
++            usize::try_from(seg.p_filesz(endian)),
++        ) else {
+             return false;
+         };
+-        if flags & elf::PF_W != 0
++        if seg.p_flags(endian) & elf::PF_W != 0
+             || filesz == 0
+             || seg.p_memsz(endian) != seg.p_filesz(endian)
+             || offset % page != vaddr % page
+-            || (dst as usize) % page != vaddr % page
+         {
+             return false;
+         }
+-        let voff = vaddr % page;
+-        let first = vaddr - voff;
++        let first = vaddr - vaddr % page;
+         let end = (vaddr + filesz).next_multiple_of(page);
+         // No page of the mapping may hold anything that is written: the dynamic section
+         // (DT_DEBUG is patched in) or part of a writable segment.
+-        for other in elf.elf_program_headers() {
++        !phdrs.iter().any(|other| {
+             let (t, f) = (other.p_type(endian), other.p_flags(endian));
+             if !(t == elf::PT_DYNAMIC || (t == elf::PT_LOAD && f & elf::PF_W != 0)) {
+-                continue;
++                return false;
+             }
+             let o_start = usize::try_from(other.p_vaddr(endian)).unwrap_or(0) / page * page;
+             let o_end = usize::try_from(other.p_vaddr(endian) + other.p_memsz(endian))
+                 .unwrap_or(usize::MAX)
+                 .next_multiple_of(page);
+-            if o_start < end && first < o_end {
+-                return false;
+-            }
++            o_start < end && first < o_end
++        })
++    }
++
++    /// Map a segment for which [`Self::can_map_segment`] holds from the file at `dst` (where its
++    /// file data goes), replacing the anonymous memory there. Returns false, leaving memory to
++    /// copy into, if that fails.
++    fn map_segment_from_file(seg: &ProgramHeader, fd: c_int, dst: *mut u8) -> bool {
++        let endian = NativeEndian;
++        let page = Sys::getpagesize();
++        let offset = usize::try_from(seg.p_offset(endian)).expect("checked by can_map_segment");
++        let vaddr = usize::try_from(seg.p_vaddr(endian)).expect("checked by can_map_segment");
++        let filesz = usize::try_from(seg.p_filesz(endian)).expect("checked by can_map_segment");
++        let voff = vaddr % page;
++        if dst as usize % page != voff {
++            return false;
+         }
++        let first = vaddr - voff;
++        let end = (vaddr + filesz).next_multiple_of(page);
++        let flags = seg.p_flags(endian);
+         let mut prot = sys_mman::PROT_READ;
+         if flags & elf::PF_X != 0 {
+             prot |= sys_mman::PROT_EXEC;
+@@ -1022,9 +1009,13 @@
+         }
+     }
+ 
+-    fn map_debug_symbols(&mut self, elf: &ElfFile<'_>, data: &[u8]) -> Option<MemoryMapHandle> {
+-        let link = self.link.as_mut()?;
+-        Self::map_debug_symbols_raw(link, elf, data)
++    /// Load the symbols for debuggers from `data`, the whole file.
++    pub(crate) fn load_debug_symbols(&mut self, data: &[u8]) {
++        if let Some(link) = self.link.as_mut()
++            && let Ok(elf) = ElfFile::parse(data)
++        {
++            self.mmap_symbols = Self::map_debug_symbols_raw(link, &elf, data);
++        }
+     }
+ 
+     pub(crate) fn map_debug_symbols_raw(
+@@ -1737,30 +1728,119 @@
+ }
+ 
+ /// Whether relocations write into read-only segments (DT_TEXTREL / DF_TEXTREL).
+-fn has_textrel(elf: &ElfFile<'_>, data: &[u8]) -> bool {
+-    let endian = elf.endian();
+-    for ph in elf.elf_program_headers() {
+-        if ph.p_type(endian) != elf::PT_DYNAMIC {
+-            continue;
+-        }
+-        let Ok(Some(entries)) = ph.dynamic(endian, data) else {
+-            return true;
+-        };
+-        for d in entries {
+-            let tag = d.d_tag(endian) as u64;
+-            let val = d.d_val(endian) as u64;
+-            if tag == elf::DT_TEXTREL as u64
+-                || (tag == elf::DT_FLAGS as u64 && val & elf::DF_TEXTREL as u64 != 0)
+-            {
+-                return true;
++fn has_textrel(entries: &[Dyn]) -> bool {
++    entries.iter().any(|d| {
++        let tag = d.d_tag(NativeEndian) as u64;
++        let val = d.d_val(NativeEndian) as u64;
++        tag == elf::DT_TEXTREL as u64
++            || (tag == elf::DT_FLAGS as u64 && val & elf::DF_TEXTREL as u64 != 0)
++    })
++}
++
++/// The dynamic section of an object in memory
++fn dynamic_entries(
++    ph: &ProgramHeader,
++    in_mmap: impl Fn(usize, usize) -> Option<*mut u8>,
++) -> Option<&'static [Dyn]> {
++    let vaddr = usize::try_from(ph.p_vaddr(NativeEndian)).ok()?;
++    let size = usize::try_from(ph.p_filesz(NativeEndian)).ok()?;
++    let ptr = in_mmap(vaddr, size)?.cast::<Dyn>().cast_const();
++    ptr.is_aligned()
++        .then(|| unsafe { slice::from_raw_parts(ptr, size / size_of::<Dyn>()) })
++}
++
++/// Where an object comes from
++#[derive(Clone, Copy)]
++pub enum Source {
++    File(c_int),
++    /// The main program, which exec has loaded
++    Memory(LoadedProgram),
++}
++
++#[derive(Clone, Copy)]
++pub struct LoadedProgram {
++    /// What to add to the addresses in its headers
++    pub base: usize,
++    pub phdrs: &'static [ProgramHeader],
++    pub entry: usize,
++}
++
++struct ObjectHeaders {
++    phdrs: Vec<ProgramHeader>,
++    /// Position-independent
++    pie: bool,
++    entry: usize,
++    phoff: usize,
++}
++
++impl ObjectHeaders {
++    fn read(fd: c_int) -> Result<Self, String> {
++        use object::read::elf::FileHeader as _;
++
++        // Mostly all in the first page. As words, for the alignment of the headers
++        let mut buf = vec![0_u64; 4096 / size_of::<u64>()];
++        let mut len = read_at(fd, as_bytes_mut(&mut buf), 0)?;
++
++        loop {
++            let data = &as_bytes_mut(&mut buf)[..len];
++            let header = FileHeader::parse(&*data).map_err(|err| err.to_string())?;
++            let endian = header.endian().map_err(|err| err.to_string())?;
++            let phoff = usize::try_from(header.e_phoff(endian)).expect("always within bounds");
++            let end = usize::from(header.e_phentsize(endian))
++                .checked_mul(usize::from(header.e_phnum(endian)))
++                .and_then(|size| size.checked_add(phoff))
++                .ok_or_else(|| "program headers out of bounds".to_string())?;
++            if end > len {
++                // No more than 1 MiB, as for exec
++                if end > 1024 * 1024 {
++                    return Err("program headers out of bounds".to_string());
++                }
++                buf = vec![0_u64; end.div_ceil(size_of::<u64>())];
++                read_exact_at(fd, &mut as_bytes_mut(&mut buf)[..end], 0)?;
++                len = end;
++                continue;
+             }
++            return Ok(Self {
++                phdrs: header
++                    .program_headers(endian, &*data)
++                    .map_err(|err| err.to_string())?
++                    .to_vec(),
++                pie: header.e_type(endian) == elf::ET_DYN,
++                entry: usize::try_from(header.e_entry(endian)).expect("always within bounds"),
++                phoff,
++            });
+         }
+     }
+-    false
+ }
+ 
+-fn is_pie_enabled(elf: &ElfFile) -> bool {
+-    elf.elf_header().e_type.get(elf.endian()) == elf::ET_DYN
++fn as_bytes_mut(words: &mut [u64]) -> &mut [u8] {
++    unsafe { slice::from_raw_parts_mut(words.as_mut_ptr().cast(), size_of_val(words)) }
++}
++
++/// Read until `buf` is full or the file ends.
++fn read_at(fd: c_int, buf: &mut [u8], offset: u64) -> Result<usize, String> {
++    let mut len = 0;
++    while len < buf.len() {
++        let pos = off_t::try_from(offset + len as u64).map_err(|err| err.to_string())?;
++        match Sys::pread(fd, &mut buf[len..], pos) {
++            Ok(0) => break,
++            Ok(n) => len += n,
++            Err(err) => return Err(format!("failed to read. errno: {}", err.0)),
++        }
++    }
++    Ok(len)
++}
++
++fn read_exact_at(fd: c_int, buf: &mut [u8], offset: u64) -> Result<(), String> {
++    match read_at(fd, buf, offset)? {
++        len if len == buf.len() => Ok(()),
++        len => Err(format!(
++            "failed to read {:#x} at {:#x}: the file ends after {:#x}",
++            buf.len(),
++            offset,
++            len
++        )),
++    }
+ }
+ 
+ fn basename(path: &str) -> &str {
+--- a/src/ld_so/linker.rs
++++ b/src/ld_so/linker.rs
+@@ -17,17 +17,17 @@
+ use crate::{
+     c_str::{CStr, CString},
+     error::Errno,
++    fs::File,
+     header::{
+         dl_tls::{__tls_get_addr, dl_tls_index},
+         dlfcn::Dl_info_t,
+         fcntl,
+         link::{dl_iterate_phdr_callback, dl_phdr_info},
+         sys_mman,
+-        unistd::F_OK,
+     },
+     ld_so::{
+         debug::LinkMapGuard,
+-        dso::{Dyn, ElfFile, MemoryMapHandle, SymbolBinding},
++        dso::{Dyn, ElfFile, LoadedProgram, MemoryMapHandle, Source, SymbolBinding},
+     },
+     out::Out,
+     platform::{
+@@ -44,7 +44,6 @@
+ use super::dso::Rela;
+ use super::{
+     PATH_SEP,
+-    access::accessible,
+     debug::{_dl_debug_state, _r_debug, RTLDState},
+     dso::{DSO, ProgramHeader},
+     tcb::{Master, Tcb},
+@@ -423,11 +422,12 @@
+         }
+     }
+ 
+-    pub fn load_program(&mut self, path: &str, base_addr: Option<usize>) -> Result<usize> {
++    /// `loaded` is given if the program is in memory already.
++    pub fn load_program(&mut self, path: &str, loaded: Option<LoadedProgram>) -> Result<usize> {
+         let (dso, new_objects) = self.load_object(
+             path,
+             None,
+-            base_addr,
++            loaded,
+             false,
+             if self.config.bind_now {
+                 Resolve::Now
+@@ -645,7 +645,7 @@
+         &mut self,
+         path: &str,
+         runpath: Option<&str>,
+-        base_addr: Option<usize>,
++        loaded: Option<LoadedProgram>,
+         dlopened: bool,
+         resolve: Resolve,
+         scope: ScopeKind,
+@@ -667,7 +667,7 @@
+         let loaded = self.load_objects_recursive(
+             path,
+             runpath,
+-            base_addr,
++            loaded,
+             dlopened,
+             &mut new_objects,
+             &mut objects_data,
+@@ -852,10 +852,7 @@
+         if !self.config.debug_flags.contains(DebugFlags::SYMBOLS) {
+             return;
+         }
+-        let file = self
+-            .search_object("/lib/libc.so.6", None)
+-            .ok()
+-            .and_then(|s| self.read_file(&s).ok());
++        let file = self.read_file("/lib/libc.so.6").ok();
+         if let Some(data) = file.as_ref().map(|s| s.data())
+             && let Some(link) = self.me.link.as_mut()
+             && let Ok(elf) = ElfFile::parse(data)
+@@ -882,7 +879,7 @@
+         &mut self,
+         name: &str,
+         parent_runpath: Option<&str>,
+-        base_addr: Option<usize>,
++        loaded: Option<LoadedProgram>,
+         dlopened: bool,
+         new_objects: &mut Vec<Arc<DSO>>,
+         objects_data: &mut Vec<Option<Vec<ProgramHeader>>>,
+@@ -966,16 +963,17 @@
+             return Ok(obj);
+         }
+ 
+-        let path = self.search_object(name, parent_runpath)?;
+-        let file = self.read_file(&path)?;
+-        let data = file.data();
+-        let (obj, tcb_master, elf) = DSO::new(
++        let (path, source, _file) = match loaded {
++            Some(program) => (Cow::Borrowed(name), Source::Memory(program), None),
++            None => {
++                let (path, file) = self.open_object(name, parent_runpath)?;
++                (path, Source::File(*file), Some(file))
++            }
++        };
++        let (mut obj, tcb_master, phdrs) = DSO::new(
+             &path,
+-            data,
+-            Some(file.fd),
+-            base_addr,
++            source,
+             dlopened,
+-            load_symbols,
+             self.next_object_id,
+             self.next_tls_module_id,
+             // Ensure TLS is aligned to 16 bytes for SSE
+@@ -999,6 +997,10 @@
+             );
+         }
+ 
++        if load_symbols && let Ok(file) = self.read_file(&path) {
++            obj.load_debug_symbols(file.data());
++        }
++
+         self.next_object_id += 1;
+ 
+         if let Some(mut master) = tcb_master {
+@@ -1041,7 +1043,7 @@
+             )?;
+         }
+ 
+-        objects_data.push(Some(elf));
++        objects_data.push(Some(phdrs));
+         new_objects.push(obj.clone());
+ 
+         scope.set_owner(Arc::downgrade(&obj));
+@@ -1050,41 +1052,49 @@
+         Ok(obj)
+     }
+ 
+-    fn search_object<'a>(
++    /// Find an object and open it, with one request for each place where it may be.
++    fn open_object<'a>(
+         &self,
+         name: &'a str,
+         parent_runpath: Option<&str>,
+-    ) -> Result<Cow<'a, str>> {
++    ) -> Result<(Cow<'a, str>, File)> {
+         let debug = self.config.debug_flags.contains(DebugFlags::SEARCH);
+         if debug {
+             eprintln!("[ld.so]: looking for '{}'", name);
+         }
++        let open = |path: &str| -> Option<File> {
++            let path_c = CString::new(path).ok()?;
++            // Not File::open: it sets errno, which is thread-local, and at the start of a
++            // program there is no thread-local memory yet
++            let flags = fcntl::O_RDONLY | fcntl::O_CLOEXEC;
++            let file = File::new(Sys::open(CStr::borrow(&path_c), flags, 0).ok()?);
++            if debug {
++                eprintln!("[ld.so]: found at '{}'!", path);
++            }
++            Some(file)
++        };
++
++        if name.contains('/')
++            && let Some(file) = open(name)
++        {
++            return Ok((name.into(), file));
++        }
+ 
+-        if name.contains('/') && accessible(name, F_OK).is_ok() {
++        let mut search_paths = Vec::new();
++        if let Some(runpath) = parent_runpath {
++            search_paths.extend(runpath.split(PATH_SEP));
++        }
++        if let Some(ld_path) = self.config.library_path.as_ref() {
++            search_paths.extend(ld_path.split(PATH_SEP));
++        }
++        search_paths.push("/lib");
++        for part in search_paths.iter() {
++            let full_path = format!("{}/{}", part, name);
+             if debug {
+-                eprintln!("[ld.so]: found at '{}'!", name);
++                eprintln!("[ld.so]: trying path '{}'", full_path);
+             }
+-            return Ok(name.into());
+-        } else {
+-            let mut search_paths = Vec::new();
+-            if let Some(runpath) = parent_runpath {
+-                search_paths.extend(runpath.split(PATH_SEP));
+-            }
+-            if let Some(ld_path) = self.config.library_path.as_ref() {
+-                search_paths.extend(ld_path.split(PATH_SEP));
+-            }
+-            search_paths.push("/lib");
+-            for part in search_paths.iter() {
+-                let full_path = format!("{}/{}", part, name);
+-                if debug {
+-                    eprintln!("[ld.so]: trying path '{}'", full_path);
+-                }
+-                if accessible(&full_path, F_OK).is_ok() {
+-                    if debug {
+-                        eprintln!("[ld.so]: found at '{}'!", full_path);
+-                    }
+-                    return Ok(full_path.into());
+-                }
++            if let Some(file) = open(&full_path) {
++                return Ok((full_path.into(), file));
+             }
+         }
+ 
+--- a/src/ld_so/start.rs
++++ b/src/ld_so/start.rs
+@@ -22,8 +22,8 @@
+     },
+     ld_so::{
+         dso::{
+-            DT_RELR, DT_RELRENT, DT_RELRSZ, Dyn, FileHeader, ProgramHeader, Rel, Rela, Relocation,
+-            RelocationKind, Relr, apply_relr,
++            DT_RELR, DT_RELRENT, DT_RELRSZ, Dyn, FileHeader, LoadedProgram, ProgramHeader, Rel,
++            Rela, Relocation, RelocationKind, Relr, apply_relr,
+         },
+         linker::{DebugFlags, Me},
+     },
+@@ -120,6 +120,17 @@
+     sp.set_argc(sp.argc() - 1);
+ }
+ 
++/// The path of the program as given to exec
++#[cfg(target_os = "redox")]
++unsafe fn image_path(auxv: *const usize) -> Option<&'static str> {
++    use redox_rt::auxv_defs::{AT_REDOX_IMAGE_PATH_LEN, AT_REDOX_IMAGE_PATH_PTR};
++
++    let ptr = unsafe { crate::platform::get_auxv_raw(auxv, AT_REDOX_IMAGE_PATH_PTR) }?;
++    let len = unsafe { crate::platform::get_auxv_raw(auxv, AT_REDOX_IMAGE_PATH_LEN) }?;
++    let path = unsafe { slice::from_raw_parts(ptr as *const u8, len) };
++    core::str::from_utf8(path).ok()
++}
++
+ fn resolve_path_name<'a>(
+     name_or_path: &'a str,
+     envs: &BTreeMap<String, String>,
+@@ -369,14 +380,19 @@
+         }
+     }
+ 
+-    stage2(sp, self_base, is_manual, base_addr, dyns, my_phdrs)
++    let loaded = base_addr.map(|base| LoadedProgram {
++        base,
++        phdrs,
++        entry: at_entry,
++    });
++    stage2(sp, self_base, is_manual, loaded, dyns, my_phdrs)
+ }
+ 
+ fn stage2(
+     sp: &'static mut Stack,
+     self_base: usize,
+     is_manual: bool,
+-    base_addr: Option<usize>,
++    loaded: Option<LoadedProgram>,
+     my_dyns: &'static [Dyn],
+     my_phdrs: &'static [ProgramHeader],
+ ) -> usize {
+@@ -481,6 +497,17 @@
+     #[cfg(target_os = "redox")]
+     let _ = redox_rt::signal::set_rdebug(rdebug_addr.addr());
+ 
++    // argv[0] can be anything, so go by the path from exec. An older exec does not tell; a
++    // program in memory needs no file then either.
++    #[cfg(target_os = "redox")]
++    let image = if is_manual {
++        None
++    } else {
++        unsafe { image_path(sp.auxv().cast()) }
++    };
++    #[cfg(not(target_os = "redox"))]
++    let image: Option<&str> = None;
++
+     let name_or_path = if is_manual {
+         // ld.so is run directly by user and not via execve() or similar systemcall
+         println!("argv: {:#?}", argv);
+@@ -511,15 +538,23 @@
+         crate::platform::init_inner(auxv);
+     }
+ 
+-    let Some((path, _name)) = resolve_path_name(&name_or_path, &envs) else {
+-        eprintln!("[ld.so]: failed to locate '{name_or_path}'");
+-        unistd::_exit(1);
++    let path = match image {
++        Some(path) => Cow::Borrowed(path),
++        None => match resolve_path_name(&name_or_path, &envs) {
++            Some((path, _name)) => path,
++            None if loaded.is_some() => Cow::Borrowed(name_or_path.as_str()),
++            None => {
++                eprintln!("[ld.so]: failed to locate '{name_or_path}'");
++                unistd::_exit(1);
++            }
++        },
+     };
+ 
+     let config = Config::from_env(&envs);
+     if config.debug_flags.contains(DebugFlags::LOAD) {
+         eprintln!("[ld.so]: relocated self at {self_base:#x}!");
+-        if let Some(base_addr) = base_addr {
++        if let Some(ref loaded) = loaded {
++            let base_addr = loaded.base;
+             eprintln!("[ld.so]: executable has been already loaded at {base_addr:#x?}");
+         }
+     }
+@@ -535,7 +570,7 @@
+         config,
+     );
+     linker.load_my_symbols();
+-    let entry = match linker.load_program(&path, base_addr) {
++    let entry = match linker.load_program(&path, loaded) {
+         Ok(entry) => entry,
+         Err(err) => {
+             eprintln!("[ld.so]: failed to link '{path}': {err:?}");
+--- a/src/platform/auxv_defs.rs
++++ b/src/platform/auxv_defs.rs
+@@ -61,3 +61,10 @@
+ 
+ #[cfg(target_os = "redox")]
+ pub const AT_REDOX_FILETABLE_FD: usize = 45;
++
++/// Path of the program that the dynamic linker finds in memory, without a NUL
++#[cfg(target_os = "redox")]
++pub const AT_REDOX_IMAGE_PATH_PTR: usize = 46;
++
++#[cfg(target_os = "redox")]
++pub const AT_REDOX_IMAGE_PATH_LEN: usize = 47;
+--- a/src/platform/redox/exec.rs
++++ b/src/platform/redox/exec.rs
+@@ -18,7 +18,7 @@
+     proc::{ExtraInfo, FdGuard, FdGuardUpper, FexecResult, InterpOverride},
+     sys::Resugid,
+ };
+-use syscall::{data::Stat, error::*, flag::*};
++use syscall::{PAGE_SIZE, data::Stat, error::*, flag::*};
+ 
+ fn fexec_impl(
+     exec_file: FdGuardUpper,
+@@ -129,7 +129,24 @@
+ 
+     // Path to interpreter binary and args if found
+     let mut exec_fd_guard = ExecFdGuardWrapper::new(exec_fd_guard);
+-    let (interpreter_path, interpreter_args) = { parse_interpreter(&mut exec_fd_guard)? };
++    // The start of the file, which also has the headers of a program: one round trip to the
++    // file system instead of one for each of them
++    let mut head_buf = vec![0; PAGE_SIZE];
++    // fexecve can get a descriptor that was read from
++    let head_len = exec_fd_guard
++        .seek(SeekFrom::Start(0))
++        .and_then(|_| exec_fd_guard.read(&mut head_buf))
++        .map_err(|_| Error::new(ENOEXEC))?;
++    let mut image_head = &head_buf[..head_len];
++
++    let (interpreter_path, interpreter_args) = if image_head.starts_with(b"#!") {
++        exec_fd_guard
++            .seek(SeekFrom::Start(0))
++            .map_err(|_| Error::new(EIO))?;
++        parse_interpreter(&mut exec_fd_guard)?
++    } else {
++        (None, None)
++    };
+     let mut exec_fd_guard = exec_fd_guard.take();
+ 
+     // Total number of arguments which includes the interpreter if interpreted and its args
+@@ -173,6 +190,7 @@
+             true,
+         )?)
+         .to_upper()?;
++        image_head = &[];
+ 
+         // Push interpreter to arguments
+         args.push(interpreter.as_bytes());
+@@ -259,6 +277,8 @@
+             .map(|fd| fd.as_ref().unwrap().fd.as_raw_fd()),
+         filetable_fd: Some(filetable_binary_fd.as_raw_fd()),
+         same_process: true,
++        image_head,
++        image_path: interpreter_path.as_ref().map(|path| path.as_bytes()),
+     };
+ 
+     fexec_impl(
+--- a/src/platform/redox/mod.rs
++++ b/src/platform/redox/mod.rs
+@@ -1575,6 +1575,8 @@
+             cwd_fd: Some(cwd_fd.as_raw_fd()),
+             filetable_fd: Some(new_file_table.as_raw_fd()),
+             same_process: false,
++            image_head: &[],
++            image_path: None,
+         };
+ 
+         if let Some(attr) = fat {
