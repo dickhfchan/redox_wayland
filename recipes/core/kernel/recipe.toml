@@ -51,6 +51,11 @@ patches = [
     # release walked one list of all free memory under a lock that all CPUs share, and the
     # list got longer with uptime (creating a thread: 1228 us, now 427)
     "redox-heap-size-classes.patch",
+    # Memory: skip what was never touched when a mapping is removed, protected or copied by
+    # fork (every page of the 8 MB stack and of reserved memory was tried), and look for the
+    # rest of a page table behind the removed page, not from its start each time. New mappings
+    # do not interrupt the other CPUs. Unmapping was 2.8 ms of starting a 12 MB program
+    "redox-unmap-sparse.patch",
 ]
 
 [build]

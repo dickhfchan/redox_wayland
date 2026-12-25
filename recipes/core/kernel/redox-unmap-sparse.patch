@@ -1,0 +1,302 @@
+--- a/rmm/src/page/mapper.rs
++++ b/rmm/src/page/mapper.rs
+@@ -84,6 +84,48 @@
+         Some((entry.address().ok()?, entry.flags()))
+     }
+ 
++    /// The first mapped page in `virt..end`, both page aligned and in the user half. Skips what
++    /// has no page tables a whole table at a time.
++    pub fn next_mapped(
++        &self,
++        mut virt: VirtualAddress,
++        end: VirtualAddress,
++    ) -> Option<VirtualAddress> {
++        'walk: while virt < end {
++            let mut table = self.table();
++            loop {
++                let i = table.index_of(virt)?;
++                let present = |j: &usize| unsafe { table.entry(*j) }.is_some_and(|e| e.present());
++
++                match (i..A::PAGE_ENTRIES).find(present) {
++                    Some(j) if j == i => {}
++                    Some(j) => {
++                        virt = table.entry_base(j)?;
++                        continue 'walk;
++                    }
++                    None => {
++                        let entry_size =
++                            1 << (table.level() * A::PAGE_ENTRY_SHIFT + A::PAGE_SHIFT);
++                        virt = table.entry_base(A::PAGE_ENTRIES - 1)?.add(entry_size);
++                        continue 'walk;
++                    }
++                }
++
++                let is_page = match NonZeroU8::new(table.level().try_into().unwrap()) {
++                    None => true,
++                    Some(level) => A::entry_flag_large(level).is_some_and(|flag| {
++                        unsafe { table.entry(i) }.is_some_and(|e| e.flags().data() & flag != 0)
++                    }),
++                };
++                if is_page {
++                    return Some(virt);
++                }
++                table = unsafe { table.next(i)? };
++            }
++        }
++        None
++    }
++
+     pub unsafe fn remap_with_full(
+         &mut self,
+         virt: VirtualAddress,
+@@ -299,7 +341,12 @@
+         if unmap_parents {
+             // TODO: Use a counter? This would reduce the remaining number of available bits, but could be
+             // faster (benchmark is needed).
+-            let is_still_populated = (0..A::PAGE_ENTRIES)
++            //
++            // Ranges are unmapped upwards, so what is left is mostly right behind this entry. From
++            // the start of the table, every page looked at all the entries cleared before it.
++            let first = subtable.index_of(virt)?;
++            let is_still_populated = (first..A::PAGE_ENTRIES)
++                .chain(0..first)
+                 .map(|j| subtable.entry(j).expect("must be within bounds"))
+                 .any(|e| e.present());
+ 
+@@ -321,3 +368,120 @@
+             .finish()
+     }
+ }
++
++#[cfg(all(test, feature = "std", target_pointer_width = "64"))]
++mod tests {
++    extern crate std;
++
++    use std::{collections::BTreeMap, vec::Vec};
++
++    use super::*;
++    use crate::{emulate::EmulateArch, FrameCount, FrameUsage};
++
++    const PAGE: usize = EmulateArch::PAGE_SIZE;
++
++    /// Page tables come from the first 2 MiB, which is all the emulated machine maps
++    struct Frames {
++        free: Vec<usize>,
++        total: usize,
++    }
++    unsafe impl FrameAllocator for Frames {
++        fn allocate(&mut self, count: FrameCount) -> Option<PhysicalAddress> {
++            assert_eq!(count.data(), 1);
++            let phys = PhysicalAddress::new(self.free.pop()?);
++            unsafe {
++                EmulateArch::write_bytes(EmulateArch::phys_to_virt(phys), 0, PAGE);
++            }
++            Some(phys)
++        }
++        unsafe fn free(&mut self, address: PhysicalAddress, count: FrameCount) {
++            assert_eq!(count.data(), 1);
++            assert!(!self.free.contains(&address.data()), "double free");
++            self.free.push(address.data());
++        }
++        fn usage(&self) -> FrameUsage {
++            FrameUsage::new(
++                FrameCount::new(self.total - self.free.len()),
++                FrameCount::new(self.total),
++            )
++        }
++    }
++
++    #[test]
++    fn sparse_mappings_match_a_model() {
++        unsafe { EmulateArch::init() };
++        let free: Vec<usize> = (4..512).map(|i| i * PAGE).collect();
++        let total = free.len();
++        let mut mapper = unsafe {
++            PageMapper::<EmulateArch, _>::current(TableKind::Kernel, Frames { free, total })
++        };
++        let mut model = BTreeMap::new();
++        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
++        let mut random = move |n: usize| {
++            seed ^= seed << 13;
++            seed ^= seed >> 7;
++            seed ^= seed << 17;
++            (seed % n as u64) as usize
++        };
++        // Neighbours in one table, in the next table, and far apart; the last one is the
++        // end of the user half
++        let regions = [
++            0x20_0000 - 8 * PAGE,
++            0x4000_0000 - 8 * PAGE,
++            0x7f_ffff_0000,
++            0x7fff_ffff_0000,
++        ];
++        let limit = VirtualAddress::new(0x8000_0000_0000);
++
++        for round in 0..6000 {
++            let virt = regions[random(regions.len())] + random(16) * PAGE;
++            let address = VirtualAddress::new(virt);
++            // Fill up at first, empty towards the end
++            if random(6000) > round {
++                let phys = PhysicalAddress::new((1 + random(1 << 20)) * PAGE);
++                if model.insert(virt, phys.data()).is_none() {
++                    unsafe {
++                        mapper
++                            .map_phys(address, phys, PageFlags::new().user(true), 0)
++                            .unwrap()
++                            .ignore();
++                    }
++                } else {
++                    let old = mapper.translate(address).unwrap().0.data();
++                    model.insert(virt, old);
++                }
++            } else {
++                let old = unsafe { mapper.unmap_phys(address) }.map(|(phys, level, _, flush)| {
++                    assert_eq!(level, 0);
++                    unsafe { flush.ignore() };
++                    phys.data()
++                });
++                assert_eq!(old, model.remove(&virt));
++            }
++
++            let from = [0, virt, virt + PAGE, regions[random(4)]][random(4)];
++            let to = [limit.data(), virt, virt + PAGE, regions[random(4)]][random(4)];
++            assert_eq!(
++                mapper
++                    .next_mapped(VirtualAddress::new(from), VirtualAddress::new(to))
++                    .map(|v| v.data()),
++                model
++                    .keys()
++                    .copied()
++                    .find(|&page| page >= from && page < to),
++                "from {from:#x} to {to:#x}"
++            );
++        }
++
++        // Everything by walking from one to the next, as unmapping a grant does
++        let mut next = VirtualAddress::new(0);
++        while let Some(virt) = mapper.next_mapped(next, limit) {
++            let (phys, _, _, flush) = unsafe { mapper.unmap_phys(virt) }.unwrap();
++            unsafe { flush.ignore() };
++            assert_eq!(model.remove(&virt.data()), Some(phys.data()));
++            next = virt.add(PAGE);
++        }
++        assert!(model.is_empty());
++        assert_eq!(mapper.allocator().usage().used().data(), 0, "page tables left");
++    }
++}
+--- a/src/context/memory.rs
++++ b/src/context/memory.rs
+@@ -1807,10 +1807,11 @@
+             CopyMappingsMode::Borrowed => (true, RefKind::Shared),
+         };
+ 
+-        // TODO: Page table iterator
+-        for page_idx in 0..page_count {
+-            let src_page = src_base.next_by(page_idx);
+-            let dst_page = dst_base.next_by(page_idx).start_address();
++        let mut src_pages = MappedPages::new(PageSpan::new(src_base, page_count));
++        while let Some(src_page) = src_pages.next(src_mapper) {
++            let dst_page = dst_base
++                .next_by(src_page.offset_from(src_base))
++                .start_address();
+ 
+             let src_frame = match rk {
+                 RefKind::Cow => {
+@@ -1822,6 +1823,7 @@
+                         //
+                         // TODO: If eager, allocate zeroed page if writable, or use *the* zeroed page (also
+                         // for read-only)?
++                        src_pages.skip_hole();
+                         continue;
+                     };
+                     unsafe {
+@@ -2011,7 +2013,8 @@
+     ) {
+         assert!(self.info.mapped);
+ 
+-        for page in self.span().pages() {
++        let mut pages = MappedPages::new(self.span());
++        while let Some(page) = pages.next(mapper) {
+             unsafe {
+                 // Lazy mappings don't require remapping, as info.flags will be updated.
+                 let Some((old_flags, phys, flush)) =
+@@ -2024,6 +2027,7 @@
+                         }
+                     })
+                 else {
++                    pages.skip_hole();
+                     continue;
+                 };
+                 flush.ignore();
+@@ -2088,11 +2092,13 @@
+                 TlbShootdownActions::FREE,
+             );
+         } else {
+-            for page in self.span().pages() {
+-                // Lazy mappings do not need to be unmapped.
++            let mut pages = MappedPages::new(self.span());
++            while let Some(page) = pages.next(mapper) {
+                 let Some((phys, lvl, _, flush)) =
+                     (unsafe { mapper.unmap_phys(page.start_address()) })
+                 else {
++                    // Lazy mappings do not need to be unmapped.
++                    pages.skip_hole();
+                     continue;
+                 };
+ 
+@@ -2996,6 +3002,40 @@
+     Borrowed,
+ }
+ 
++/// The pages of a span from the first to the last. After `skip_hole`, called for a page that is
++/// not mapped, it goes on at the next one that is: large grants (stacks, reserved address space)
++/// are mostly untouched, and trying each of their pages took longer than all the others.
++struct MappedPages {
++    next: Page,
++    end: Page,
++    in_hole: bool,
++}
++impl MappedPages {
++    fn new(span: PageSpan) -> Self {
++        Self {
++            next: span.base,
++            end: span.end(),
++            in_hole: false,
++        }
++    }
++    fn next(&mut self, mapper: &PageMapper) -> Option<Page> {
++        if core::mem::take(&mut self.in_hole) {
++            self.next = Page::containing_address(
++                mapper.next_mapped(self.next.start_address(), self.end.start_address())?,
++            );
++        }
++        if self.next >= self.end {
++            return None;
++        }
++        let page = self.next;
++        self.next = page.next();
++        Some(page)
++    }
++    fn skip_hole(&mut self) {
++        self.in_hole = true;
++    }
++}
++
+ // TODO: Check if polymorphism is worth it in terms of code size performance penalty vs optimized
+ // away checks.
+ pub trait GenericFlusher {
+@@ -3180,6 +3220,14 @@
+         phys_contiguous_count: Option<NonZeroUsize>,
+         actions: TlbShootdownActions,
+     ) {
++        // x86 CPUs do not remember that a page was not mapped, so there is nothing to flush: not
++        // worth interrupting the others every 32 pages. (aarch64 CPUs do not either, but need
++        // the barrier that comes with a flush.)
++        if cfg!(any(target_arch = "x86", target_arch = "x86_64"))
++            && actions.bits() == TlbShootdownActions::NEW_MAPPING.bits()
++        {
++            return;
++        }
+         let actions = actions & !TlbShootdownActions::NEW_MAPPING;
+ 
+         let entry = if actions.contains(TlbShootdownActions::FREE) {
