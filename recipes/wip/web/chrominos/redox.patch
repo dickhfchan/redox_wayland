@@ -240,16 +240,6 @@
  mp4 = "0.14"
  # macOS video decoding (ADR-0021).
  objc2-core-foundation = "0.3"
---- a/crates/chrominos-gfx/Cargo.toml
-+++ b/crates/chrominos-gfx/Cargo.toml
-@@ -22,5 +22,6 @@
- 
- # AVIF (YouTube's thumbnails) with dav1d where the system has no decoder:
- # needs libdav1d-dev.
--[target.'cfg(not(target_os = "macos"))'.dependencies]
-+# (Redox has no dav1d package: no AVIF there.)
-+[target.'cfg(not(any(target_os = "macos", target_os = "redox")))'.dependencies]
- image = { workspace = true, features = ["avif-native"] }
 --- a/crates/chrominos-js/Cargo.toml
 +++ b/crates/chrominos-js/Cargo.toml
 @@ -17,7 +17,6 @@

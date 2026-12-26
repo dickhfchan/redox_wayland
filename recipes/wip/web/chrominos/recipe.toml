@@ -3,12 +3,15 @@
 # crate patches (../../cosmic/redox-cosmic/redox-cosmic.sh).
 #
 # - redox.patch: scripts run on QuickJS (V8 is only a prebuilt library, and there
-#   is none for Redox); no AVIF images (no dav1d package); Wayland's clipboard in
-#   place of arboard's X11 one; the Wayland app id, for the .desktop file and icon.
+#   is none for Redox); Wayland's clipboard in place of arboard's X11 one; the
+#   Wayland app id, for the .desktop file and icon.
+# - window-buttons.patch: no separate title bar, as Chrome on Linux: the window's
+#   buttons are at the end of the tab strip, and the window's edges resize it.
 # - winit-0.30-redox-wayland.patch, softbuffer-0.4-redox-wayland.patch: the
 #   released crates (COSMIC uses forks) know only Orbital on Redox.
 # - openh264-sys2-redox.patch: its build script and CPU count know Redox.
 # - rquickjs-sys-redox.patch: the 64-bit Unix bindings on Redox.
+# - cpal-redox.patch: sound output through audiod (cpal had no output on Redox).
 [source]
 git = "https://github.com/dickhfchan/chrominos.git"
 rev = "0fda55a08543fac60b9e2c5a9ecbdc60c8a6346b"
@@ -16,6 +19,8 @@ rev = "0fda55a08543fac60b9e2c5a9ecbdc60c8a6346b"
 [build]
 template = "custom"
 dependencies = [
+    # AVIF images, as many of YouTube's thumbnails are (a static library)
+    "dav1d",
     "libwayland",
     "libxkbcommon",
 ]
@@ -27,12 +32,14 @@ export "CC_${HOST_TRIPLE}=cc" "AR_${HOST_TRIPLE}=ar" "CFLAGS_${HOST_TRIPLE}="
 
 rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox.patch"
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/window-buttons.patch"
 COSMIC="${COOKBOOK_RECIPE}/../../cosmic/redox-cosmic"
 . "${COSMIC}/redox-cosmic.sh"
 REDOX_COSMIC_EXTRA="winit:0\\.30\\.:${COOKBOOK_RECIPE}/winit-0.30-redox-wayland.patch \
 softbuffer:0\\.4\\.:${COOKBOOK_RECIPE}/softbuffer-0.4-redox-wayland.patch \
 openh264-sys2:0\\.9\\.:${COOKBOOK_RECIPE}/openh264-sys2-redox.patch \
 rquickjs-sys:0\\.15\\.:${COOKBOOK_RECIPE}/rquickjs-sys-redox.patch \
+cpal:0\\.15\\.:${COOKBOOK_RECIPE}/cpal-redox.patch \
 sctk-adwaita:0\\.10\\.:${COSMIC}/sctk-adwaita-redox-no-helpers.patch" redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
 bin_name=chrominos bin_final_name=chrominos bin_flags="--package chrominos-shell --features quickjs" cookbook_cargo_build

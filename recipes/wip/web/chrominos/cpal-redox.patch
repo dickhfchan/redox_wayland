@@ -1,0 +1,284 @@
+--- a/src/host/mod.rs
++++ b/src/host/mod.rs
+@@ -24,6 +24,8 @@
+ pub(crate) mod null;
+ #[cfg(target_os = "android")]
+ pub(crate) mod oboe;
++#[cfg(target_os = "redox")]
++pub(crate) mod redox;
+ #[cfg(windows)]
+ pub(crate) mod wasapi;
+ #[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen"))]
+--- a/src/host/redox/mod.rs
++++ b/src/host/redox/mod.rs
+@@ -0,0 +1,235 @@
++//! Sound output on Redox: audiod mixes what programs write to `/scheme/audio`, 16 bit
++//! stereo at 44.1 kHz. A write waits while audiod still holds [`HANDLE_FRAMES`] or more of
++//! this program's sound. There is no input.
++
++use std::fs::{File, OpenOptions};
++use std::io::Write;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
++use std::thread::{self, JoinHandle};
++use std::time::{Duration, Instant};
++
++use crate::traits::{DeviceTrait, HostTrait, StreamTrait};
++use crate::{
++    BackendSpecificError, BuildStreamError, Data, DefaultStreamConfigError, DeviceNameError,
++    DevicesError, InputCallbackInfo, OutputCallbackInfo, OutputStreamTimestamp, PauseStreamError,
++    PlayStreamError, SampleFormat, SampleRate, StreamConfig, StreamError, StreamInstant,
++    SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
++    SupportedStreamConfigsError,
++};
++
++const DEVICE: &str = "/scheme/audio";
++const RATE: u32 = 44100;
++const CHANNELS: usize = 2;
++/// audiod's and the drivers' sizes (audiod/src/lib.rs in base)
++const CHUNK_FRAMES: usize = 512;
++const HANDLE_FRAMES: usize = 2048;
++const DRIVER_FRAMES: usize = 3 * CHUNK_FRAMES;
++
++pub type SupportedInputConfigs = std::vec::IntoIter<SupportedStreamConfigRange>;
++pub type SupportedOutputConfigs = std::vec::IntoIter<SupportedStreamConfigRange>;
++pub type Devices = std::vec::IntoIter<Device>;
++
++pub struct Host;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Device;
++
++pub struct Stream {
++    shared: Arc<Shared>,
++    thread: Option<JoinHandle<()>>,
++}
++
++#[derive(Default)]
++struct Shared {
++    playing: AtomicBool,
++    stop: AtomicBool,
++}
++
++impl Host {
++    pub fn new() -> Result<Self, crate::HostUnavailable> {
++        Ok(Host)
++    }
++}
++
++impl HostTrait for Host {
++    type Devices = Devices;
++    type Device = Device;
++
++    fn is_available() -> bool {
++        std::path::Path::new(DEVICE).exists()
++    }
++
++    fn devices(&self) -> Result<Self::Devices, DevicesError> {
++        Ok(vec![Device].into_iter())
++    }
++
++    fn default_input_device(&self) -> Option<Device> {
++        None
++    }
++
++    fn default_output_device(&self) -> Option<Device> {
++        Some(Device)
++    }
++}
++
++fn frames(n: usize) -> Duration {
++    Duration::from_nanos(n as u64 * 1_000_000_000 / u64::from(RATE))
++}
++
++/// When the next buffer will be heard, given when the last one written ends
++fn heard_at(now: Instant, queued_until: Instant) -> Instant {
++    queued_until.clamp(now + frames(DRIVER_FRAMES), now + frames(DRIVER_FRAMES + HANDLE_FRAMES))
++}
++
++fn play(
++    mut device: File,
++    shared: &Shared,
++    mut fill: impl FnMut(&mut Data, &OutputCallbackInfo),
++    mut failed: impl FnMut(StreamError),
++) {
++    let started = Instant::now();
++    let instant = |t: Instant| {
++        let since = t.duration_since(started);
++        StreamInstant::new(since.as_secs() as i64, since.subsec_nanos())
++    };
++    let mut samples = [0f32; CHUNK_FRAMES * CHANNELS];
++    let mut bytes = [0u8; CHUNK_FRAMES * CHANNELS * 2];
++    let mut queued_until = started;
++    while !shared.stop.load(Ordering::Acquire) {
++        if !shared.playing.load(Ordering::Acquire) {
++            thread::park_timeout(Duration::from_millis(100));
++            continue;
++        }
++        let now = Instant::now();
++        let at = heard_at(now, queued_until);
++        let timestamp = OutputStreamTimestamp { callback: instant(now), playback: instant(at) };
++        samples.fill(0.0);
++        // SAFETY: the pointer, length and format are those of `samples`, which outlives `data`
++        let mut data = unsafe {
++            Data::from_parts(samples.as_mut_ptr().cast(), samples.len(), SampleFormat::F32)
++        };
++        fill(&mut data, &OutputCallbackInfo { timestamp });
++        for (out, s) in bytes.chunks_exact_mut(2).zip(&samples) {
++            out.copy_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
++        }
++        if let Err(err) = device.write_all(&bytes) {
++            let description = format!("{DEVICE}: {err}");
++            return failed(BackendSpecificError { description }.into());
++        }
++        queued_until = at + frames(CHUNK_FRAMES);
++    }
++}
++
++impl DeviceTrait for Device {
++    type SupportedInputConfigs = SupportedInputConfigs;
++    type SupportedOutputConfigs = SupportedOutputConfigs;
++    type Stream = Stream;
++
++    fn name(&self) -> Result<String, DeviceNameError> {
++        Ok("audiod".to_owned())
++    }
++
++    fn supported_input_configs(
++        &self,
++    ) -> Result<SupportedInputConfigs, SupportedStreamConfigsError> {
++        Ok(Vec::new().into_iter())
++    }
++
++    fn supported_output_configs(
++        &self,
++    ) -> Result<SupportedOutputConfigs, SupportedStreamConfigsError> {
++        Ok(vec![SupportedStreamConfigRange {
++            channels: CHANNELS as u16,
++            min_sample_rate: SampleRate(RATE),
++            max_sample_rate: SampleRate(RATE),
++            buffer_size: SupportedBufferSize::Unknown,
++            sample_format: SampleFormat::F32,
++        }]
++        .into_iter())
++    }
++
++    fn default_input_config(&self) -> Result<SupportedStreamConfig, DefaultStreamConfigError> {
++        Err(DefaultStreamConfigError::StreamTypeNotSupported)
++    }
++
++    fn default_output_config(&self) -> Result<SupportedStreamConfig, DefaultStreamConfigError> {
++        Ok(SupportedStreamConfig::new(
++            CHANNELS as u16,
++            SampleRate(RATE),
++            SupportedBufferSize::Unknown,
++            SampleFormat::F32,
++        ))
++    }
++
++    fn build_input_stream_raw<D, E>(
++        &self,
++        _config: &StreamConfig,
++        _sample_format: SampleFormat,
++        _data_callback: D,
++        _error_callback: E,
++        _timeout: Option<Duration>,
++    ) -> Result<Self::Stream, BuildStreamError>
++    where
++        D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
++        E: FnMut(StreamError) + Send + 'static,
++    {
++        Err(BuildStreamError::StreamConfigNotSupported)
++    }
++
++    fn build_output_stream_raw<D, E>(
++        &self,
++        config: &StreamConfig,
++        sample_format: SampleFormat,
++        data_callback: D,
++        error_callback: E,
++        _timeout: Option<Duration>,
++    ) -> Result<Self::Stream, BuildStreamError>
++    where
++        D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
++        E: FnMut(StreamError) + Send + 'static,
++    {
++        if usize::from(config.channels) != CHANNELS
++            || config.sample_rate.0 != RATE
++            || sample_format != SampleFormat::F32
++        {
++            return Err(BuildStreamError::StreamConfigNotSupported);
++        }
++        let backend = |err: std::io::Error| BackendSpecificError {
++            description: format!("{DEVICE}: {err}"),
++        };
++        let device = OpenOptions::new().write(true).open(DEVICE).map_err(backend)?;
++        let shared = Arc::new(Shared::default());
++        let worker = Arc::clone(&shared);
++        let thread = thread::Builder::new()
++            .name("cpal_redox_out".to_owned())
++            .spawn(move || play(device, &worker, data_callback, error_callback))
++            .map_err(backend)?;
++        Ok(Stream { shared, thread: Some(thread) })
++    }
++}
++
++impl StreamTrait for Stream {
++    fn play(&self) -> Result<(), PlayStreamError> {
++        self.shared.playing.store(true, Ordering::Release);
++        if let Some(thread) = &self.thread {
++            thread.thread().unpark();
++        }
++        Ok(())
++    }
++
++    fn pause(&self) -> Result<(), PauseStreamError> {
++        self.shared.playing.store(false, Ordering::Release);
++        Ok(())
++    }
++}
++
++impl Drop for Stream {
++    fn drop(&mut self) {
++        self.shared.stop.store(true, Ordering::Release);
++        if let Some(thread) = self.thread.take() {
++            thread.thread().unpark();
++            let _ = thread.join();
++        }
++    }
++}
+--- a/src/platform/mod.rs
++++ b/src/platform/mod.rs
+@@ -696,6 +696,24 @@
+     }
+ }
+ 
++#[cfg(target_os = "redox")]
++mod platform_impl {
++    pub use crate::host::redox::{
++        Device as RedoxDevice, Devices as RedoxDevices, Host as RedoxHost, Stream as RedoxStream,
++        SupportedInputConfigs as RedoxSupportedInputConfigs,
++        SupportedOutputConfigs as RedoxSupportedOutputConfigs,
++    };
++
++    impl_platform_host!(Redox redox "audiod");
++
++    /// The default host for the current compilation target platform.
++    pub fn default_host() -> Host {
++        RedoxHost::new()
++            .expect("the default host should always be available")
++            .into()
++    }
++}
++
+ #[cfg(not(any(
+     windows,
+     target_os = "linux",
+@@ -706,6 +724,7 @@
+     target_os = "ios",
+     target_os = "emscripten",
+     target_os = "android",
++    target_os = "redox",
+     all(target_arch = "wasm32", feature = "wasm-bindgen"),
+ )))]
+ mod platform_impl {

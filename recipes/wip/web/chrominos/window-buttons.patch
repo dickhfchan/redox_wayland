@@ -1,0 +1,333 @@
+--- a/crates/chrominos-shell/src/app.rs
++++ b/crates/chrominos-shell/src/app.rs
+@@ -24,7 +24,7 @@
+ use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+ use winit::keyboard::{Key, ModifiersState, NamedKey};
+-use winit::window::{CursorIcon, Window, WindowId};
++use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+ 
+ /// Events posted to the UI thread.
+ pub enum UserEvent {
+@@ -168,6 +168,8 @@
+     /// The last press on the page (when and where) and its click count:
+     /// presses close in time and place count up (a double click).
+     last_press: Option<(std::time::Instant, f32, f32, u8)>,
++    /// The last press on the empty tab strip: a second one soon after maximises the window.
++    strip_press: Option<std::time::Instant>,
+     /// Wheel movement over the "Bookmark all tabs" tree not yet a row.
+     all_tabs_wheel: f32,
+     /// The window's name (⋮ › More tools › Name window…): shown as its
+@@ -282,6 +284,7 @@
+         cursor: PhysicalPosition::new(0.0, 0.0),
+         page_pressed: false,
+         last_press: None,
++        strip_press: None,
+         all_tabs_wheel: 0.0,
+         window_name: String::new(),
+         task_manager: None,
+@@ -770,6 +773,20 @@
+                 None
+             }
+             UiAction::TabSearch | UiAction::Profile => None,
++            UiAction::MinimizeWindow => {
++                if let Some(s) = &self.state {
++                    s.window.set_minimized(true);
++                }
++                None
++            }
++            UiAction::MaximizeWindow => {
++                self.toggle_maximized();
++                None
++            }
++            UiAction::CloseWindow => {
++                event_loop.exit();
++                None
++            }
+             UiAction::Extensions => {
+                 self.close_popup();
+                 self.ui.extensions.menu_open = !self.ui.extensions.menu_open;
+@@ -1439,7 +1456,44 @@
+         self.refresh();
+     }
+ 
++    fn toggle_maximized(&self) {
++        if let Some(s) = &self.state {
++            s.window.set_maximized(!s.window.is_maximized());
++        }
++    }
++
++    /// The edge or corner of the window under the pointer, where a frame would be to resize it by.
++    fn resize_edge(&self) -> Option<ResizeDirection> {
++        const EDGE: f64 = 4.0;
++        const CORNER: f64 = 12.0;
++        let window = &self.state.as_ref()?.window;
++        if !self.ui.window_buttons || window.is_maximized() || window.fullscreen().is_some() {
++            return None;
++        }
++        let k = f64::from(self.scale());
++        let (w, h) = self.css_size();
++        let (left, top) = (self.cursor.x / k, self.cursor.y / k);
++        let (right, bottom) = (f64::from(w) - left, f64::from(h) - top);
++        if left.min(top).min(right).min(bottom) >= EDGE {
++            return None;
++        }
++        Some(match (top < CORNER, bottom < CORNER, left < CORNER, right < CORNER) {
++            (true, _, true, _) => ResizeDirection::NorthWest,
++            (true, _, _, true) => ResizeDirection::NorthEast,
++            (_, true, true, _) => ResizeDirection::SouthWest,
++            (_, true, _, true) => ResizeDirection::SouthEast,
++            (true, ..) => ResizeDirection::North,
++            (_, true, ..) => ResizeDirection::South,
++            (_, _, true, _) => ResizeDirection::West,
++            _ => ResizeDirection::East,
++        })
++    }
++
+     fn click(&mut self, event_loop: &ActiveEventLoop) {
++        if let (Some(edge), Some(s)) = (self.resize_edge(), &self.state) {
++            let _ = s.window.drag_resize_window(edge);
++            return;
++        }
+         let k = f64::from(self.scale());
+         #[allow(clippy::cast_possible_truncation)]
+         let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
+@@ -1504,6 +1558,14 @@
+         }
+         if y < chrominos_ui::metrics::TAB_STRIP_HEIGHT {
+             // Empty tab-strip space acts as the title bar.
++            if self.ui.window_buttons {
++                let now = std::time::Instant::now();
++                if self.strip_press.take().is_some_and(|t| now.duration_since(t).as_millis() < 500) {
++                    self.toggle_maximized();
++                    return;
++                }
++                self.strip_press = Some(now);
++            }
+             if let Some(s) = &self.state {
+                 let _ = s.window.drag_window();
+             }
+@@ -1618,8 +1680,10 @@
+         let in_page = y >= top && !self.ui.menu_open && self.browser.active_page().is_some();
+         let dock = self.over_dock();
+         let in_page = in_page && dock.is_none();
++        let edge = self.resize_edge();
+         if let Some(s) = &self.state {
+             s.window.set_cursor(match hovered {
++                _ if edge.is_some() => edge.map_or(CursorIcon::Default, CursorIcon::from),
+                 None if dock == Some(None) || self.dock.resizing => CursorIcon::ColResize,
+                 Some(UiAction::FocusOmnibox) => CursorIcon::Text,
+                 // What the page last said is under the pointer.
+@@ -2486,6 +2550,12 @@
+             use winit::platform::wayland::WindowAttributesExtWayland;
+             attrs.with_name("chrominos", "chrominos")
+         };
++        // Like Chrome on Linux: no separate title bar either; the window's buttons end the tab strip.
++        #[cfg(target_os = "redox")]
++        let attrs = {
++            self.ui.window_buttons = true;
++            attrs.with_decorations(false)
++        };
+         let window = match event_loop.create_window(attrs) {
+             Ok(w) => Rc::new(w),
+             Err(e) => {
+@@ -2687,6 +2757,7 @@
+         match event {
+             WindowEvent::CloseRequested => event_loop.exit(),
+             WindowEvent::Resized(PhysicalSize { .. }) | WindowEvent::ScaleFactorChanged { .. } => {
++                self.ui.maximized = self.state.as_ref().is_some_and(|s| s.window.is_maximized());
+                 self.update_viewport();
+                 self.refresh();
+                 self.report_window();
+--- a/crates/chrominos-ui/src/icons.rs
++++ b/crates/chrominos-ui/src/icons.rs
+@@ -61,6 +61,23 @@
+     line(dl, vec![(cx + s, cy - s), (cx - s, cy + s)], 1.5, c);
+ }
+ 
++/// Minimise window: a line.
++pub fn minimize(dl: &mut DisplayList, r: RectF, c: Color) {
++    let (cx, cy) = center(r);
++    line(dl, vec![(cx - 5.0, cy + 4.0), (cx + 5.0, cy + 4.0)], 1.5, c);
++}
++
++/// Maximise window: a square; `restore`: two, one behind the other.
++pub fn maximize(dl: &mut DisplayList, r: RectF, restore: bool, c: Color) {
++    let (cx, cy) = center(r);
++    if restore {
++        dl.push(DisplayItem::StrokeRoundedRect { rect: RectF::new(cx - 5.0, cy - 2.5, 7.5, 7.5), radius: 1.0, width: 1.5, color: c });
++        line(dl, vec![(cx - 2.0, cy - 5.0), (cx + 5.0, cy - 5.0), (cx + 5.0, cy + 2.0)], 1.5, c);
++    } else {
++        dl.push(DisplayItem::StrokeRoundedRect { rect: RectF::new(cx - 5.0, cy - 5.0, 10.0, 10.0), radius: 1.0, width: 1.5, color: c });
++    }
++}
++
+ /// "+" (new tab).
+ pub fn plus(dl: &mut DisplayList, r: RectF, c: Color) {
+     let (cx, cy) = center(r);
+--- a/crates/chrominos-ui/src/lib.rs
++++ b/crates/chrominos-ui/src/lib.rs
+@@ -104,6 +104,12 @@
+     NewTab,
+     /// The tab-search button.
+     TabSearch,
++    /// Minimise the window.
++    MinimizeWindow,
++    /// Maximise the window, or give it back its size.
++    MaximizeWindow,
++    /// Close the window.
++    CloseWindow,
+     /// The bookmark star in the omnibox.
+     Bookmark,
+     /// The profile (avatar) button.
+@@ -197,6 +203,10 @@
+     pub can_go_back: bool,
+     /// Whether forward navigation is possible.
+     pub can_go_forward: bool,
++    /// Whether Chrominos draws the window's buttons, at the end of the tab strip.
++    pub window_buttons: bool,
++    /// Whether the window is maximised (for the maximise button's icon).
++    pub maximized: bool,
+     /// Element under the mouse, for hover highlights.
+     pub hovered: Option<UiAction>,
+     /// Whether the app menu is open.
+@@ -268,6 +278,8 @@
+             omnibox: Omnibox::default(),
+             can_go_back: false,
+             can_go_forward: false,
++            window_buttons: false,
++            maximized: false,
+             hovered: None,
+             menu_open: false,
+             submenu: None,
+@@ -297,6 +309,8 @@
+     pub tab_close: Vec<RectF>,
+     /// The new-tab button.
+     pub new_tab: RectF,
++    /// Minimise, maximise and close, if Chrominos draws them ([`BrowserUi::window_buttons`]).
++    pub window_buttons: Option<[RectF; 3]>,
+     /// Back button.
+     pub back: RectF,
+     /// Forward button.
+@@ -331,23 +345,31 @@
+     pub fn layout(&self, width: f32) -> UiLayout {
+         let tab_y = m::TAB_STRIP_HEIGHT - m::TAB_HEIGHT;
+         let ts = m::TAB_SEARCH_SIZE;
+-        let tab_search = RectF::new(m::TAB_SEARCH_X, tab_y, ts, ts);
++        // The window's buttons are before the tabs (macOS draws them) or after them.
++        let shift = if self.window_buttons { m::TAB_STRIP_SHIFT } else { 0.0 };
++        let leading = m::TAB_STRIP_LEADING - shift;
++        let tab_search = RectF::new(m::TAB_SEARCH_X - shift, tab_y, ts, ts);
++        let window_buttons = self.window_buttons.then(|| {
++            let wb = m::WINDOW_BUTTON_SIZE;
++            [2.0, 1.0, 0.0].map(|i: f32| RectF::new(width - m::WINDOW_BUTTON_TRAILING - wb - i * m::WINDOW_BUTTON_PITCH, tab_y, wb, wb))
++        });
++        let end = window_buttons.map_or(width, |b| b[0].x - m::WINDOW_BUTTON_GAP);
+ 
+         let n = self.tabs.len().max(1);
+-        let avail = width - m::TAB_STRIP_LEADING - m::NEW_TAB_BUTTON_SIZE - m::NEW_TAB_GAP - 8.0;
++        let avail = end - leading - m::NEW_TAB_BUTTON_SIZE - m::NEW_TAB_GAP - 8.0;
+         #[allow(clippy::cast_precision_loss)]
+         let tab_w = (avail / n as f32 - m::TAB_SPACING).clamp(m::TAB_MIN_WIDTH, m::TAB_MAX_WIDTH);
+         let mut tabs = Vec::new();
+         let mut tab_close = Vec::new();
+         for i in 0..self.tabs.len() {
+             #[allow(clippy::cast_precision_loss)]
+-            let x = m::TAB_STRIP_LEADING + i as f32 * (tab_w + m::TAB_SPACING);
++            let x = leading + i as f32 * (tab_w + m::TAB_SPACING);
+             tabs.push(RectF::new(x, tab_y, tab_w, m::TAB_HEIGHT));
+             let cs = m::TAB_CLOSE_SIZE;
+             let content_cy = tab_y + (m::TAB_HEIGHT - m::TAB_FOOT_RADIUS + 2.0) / 2.0;
+             tab_close.push(RectF::new(x + tab_w - m::TAB_PADDING - cs, content_cy - cs / 2.0, cs, cs));
+         }
+-        let after_tabs = tabs.last().map_or(m::TAB_STRIP_LEADING, |r| r.x + r.w) + m::NEW_TAB_GAP;
++        let after_tabs = tabs.last().map_or(leading, |r| r.x + r.w) + m::NEW_TAB_GAP;
+         let nt = m::NEW_TAB_BUTTON_SIZE;
+         let new_tab = RectF::new(after_tabs, tab_y + (m::TAB_HEIGHT - nt) / 2.0 - 3.0, nt, nt);
+ 
+@@ -376,6 +398,7 @@
+             tabs,
+             tab_close,
+             new_tab,
++            window_buttons,
+             back,
+             forward,
+             reload,
+@@ -392,6 +415,12 @@
+     /// Hit-tests a click at `(x, y)` in window coordinates.
+     #[must_use]
+     pub fn hit_test(&self, width: f32, x: f32, y: f32) -> Option<UiAction> {
++        // The window can be closed or minimised whatever is open in it.
++        if let Some(buttons) = self.layout(width).window_buttons
++            && let Some(i) = buttons.iter().position(|r| r.contains(x, y))
++        {
++            return Some([UiAction::MinimizeWindow, UiAction::MaximizeWindow, UiAction::CloseWindow][i]);
++        }
+         if let Some(p) = &self.prompt {
+             return Some(p.hit(width, x, y));
+         }
+@@ -529,6 +558,27 @@
+     }
+ 
+     #[test]
++    fn window_buttons_end_the_tab_strip() {
++        let mut ui = BrowserUi { window_buttons: true, ..BrowserUi::default() };
++        for _ in 0..8 {
++            ui.tabs.push(TabModel { title: String::new(), url: String::new(), loading: false, favicon: None });
++        }
++        let l = ui.layout(1000.0);
++        let [minimize, maximize, close] = l.window_buttons.unwrap();
++        assert_eq!(l.tab_search.x, 8.0);
++        assert!(l.tab_search.x + l.tab_search.w < l.tabs[0].x);
++        assert!(l.new_tab.x + l.new_tab.w < minimize.x && minimize.x + minimize.w < maximize.x);
++        assert!(maximize.x + maximize.w < close.x && close.x + close.w < 1000.0);
++        assert!(close.y + close.h < m::TAB_STRIP_HEIGHT);
++        let hit = |r: RectF| ui.hit_test(1000.0, r.x + r.w / 2.0, r.y + r.h / 2.0);
++        assert_eq!(hit(minimize), Some(UiAction::MinimizeWindow));
++        assert_eq!(hit(maximize), Some(UiAction::MaximizeWindow));
++        assert_eq!(hit(close), Some(UiAction::CloseWindow));
++        assert_eq!(ui.hit_test(1000.0, minimize.x - 10.0, 20.0), None, "free, to drag the window");
++        assert_eq!(BrowserUi::default().layout(1000.0).window_buttons, None);
++    }
++
++    #[test]
+     fn hit_testing() {
+         let mut ui = BrowserUi::default();
+         ui.tabs.push(TabModel { title: "Two".into(), url: String::new(), loading: false, favicon: None });
+--- a/crates/chrominos-ui/src/metrics.rs
++++ b/crates/chrominos-ui/src/metrics.rs
+@@ -15,6 +15,16 @@
+ pub const TAB_SEARCH_SIZE: f32 = 28.0;
+ /// Left edge of the first tab.
+ pub const TAB_STRIP_LEADING: f32 = 126.0;
++/// How much further left the tab strip starts where the window buttons are at its end.
++pub const TAB_STRIP_SHIFT: f32 = TAB_SEARCH_X - 8.0;
++/// Size of a window button (minimise, maximise, close), where Chrominos draws them.
++pub const WINDOW_BUTTON_SIZE: f32 = 28.0;
++/// Distance from one window button to the next.
++pub const WINDOW_BUTTON_PITCH: f32 = 34.0;
++/// Right inset after the close button.
++pub const WINDOW_BUTTON_TRAILING: f32 = 8.0;
++/// Space that is kept free before the window buttons, to drag the window by.
++pub const WINDOW_BUTTON_GAP: f32 = 32.0;
+ /// Gap between tabs.
+ pub const TAB_SPACING: f32 = 2.0;
+ /// Narrowest tab.
+--- a/crates/chrominos-ui/src/paint.rs
++++ b/crates/chrominos-ui/src/paint.rs
+@@ -104,6 +104,15 @@
+ 
+         self.hover_circle(dl, UiAction::NewTab, l.new_tab, t);
+         icons::plus(dl, l.new_tab, t.icon);
++
++        if let Some([minimize, maximize, close]) = l.window_buttons {
++            self.hover_circle(dl, UiAction::MinimizeWindow, minimize, t);
++            icons::minimize(dl, minimize, t.icon);
++            self.hover_circle(dl, UiAction::MaximizeWindow, maximize, t);
++            icons::maximize(dl, maximize, self.maximized, t.icon);
++            self.hover_circle(dl, UiAction::CloseWindow, close, t);
++            icons::cross(dl, close, 5.0, t.icon);
++        }
+     }
+ 
+     fn paint_toolbar(&self, dl: &mut DisplayList, l: &UiLayout, t: &Theme) {
