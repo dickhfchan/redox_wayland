@@ -1,0 +1,25 @@
+# Claude Code. 2.1.112 is the last version that is a program for Node.js: later ones are ready-made
+# programs for Linux, macOS and Windows. It is Anthropic's, not free software: this recipe only
+# fetches it from npm (LICENSE.md in it).
+[package]
+description = "Claude Code, Anthropic's coding agent for the terminal"
+version = "2.1.112"
+dependencies = [
+    "nodejs-21",
+    # Its tools also run bash and git, which the image has
+    "ripgrep",
+]
+
+[source]
+tar = "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.112.tgz"
+blake3 = "fca337d999f36c98d5256a073add7652817c531e232835c86285220a2a7c38d0"
+
+[build]
+template = "custom"
+script = """
+mkdir -p "${COOKBOOK_STAGE}/usr/bin" "${COOKBOOK_STAGE}/usr/lib/claude-code"
+# Not vendor/: ripgrep and a sandbox for other systems
+cp "${COOKBOOK_SOURCE}"/{cli.js,package.json,LICENSE.md,README.md} "${COOKBOOK_STAGE}/usr/lib/claude-code/"
+install -m 755 "${COOKBOOK_RECIPE}/files/claude" "${COOKBOOK_STAGE}/usr/bin/claude"
+ln -s /usr/bin/node "${COOKBOOK_STAGE}/usr/lib/claude-code/claude"
+"""

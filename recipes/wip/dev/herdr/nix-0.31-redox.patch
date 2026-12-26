@@ -1,0 +1,10 @@
+libc's sigaction.sa_flags is an int on Redox now (0.2.190), as elsewhere.
+--- a/src/sys/signal.rs
++++ b/src/sys/signal.rs
+@@ -427,5 +427,5 @@
+ 
+ cfg_if! {
+     if #[cfg(target_os = "redox")] {
+-        type SaFlags_t = libc::c_ulong;
++        type SaFlags_t = libc::c_int;
+     } else if #[cfg(target_env = "uclibc")] {

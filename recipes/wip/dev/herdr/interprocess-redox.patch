@@ -1,0 +1,40 @@
+Redox's ucred holds signed ids, and its local sockets have no timeouts (EINVAL).
+--- a/src/os/unix/local_socket/peer_creds.rs	2026-12-26 02:16:37.740723560 -0800
++++ b/src/os/unix/local_socket/peer_creds.rs	2026-12-26 02:16:37.770490821 -0800
+@@ -89,7 +89,7 @@
+             target_os = "fuchsia",
+             target_os = "openbsd",
+         ))]
+-        return Some(self.0.uid);
++        return Some(self.0.uid as uid_t);
+         #[cfg(any(
+             target_os = "freebsd",
+             target_os = "dragonfly",
+@@ -112,7 +112,7 @@
+             target_os = "fuchsia",
+             target_os = "openbsd",
+         ))]
+-        return Some(self.0.gid);
++        return Some(self.0.gid as gid_t);
+         #[cfg(target_os = "netbsd")]
+         return Some(self.0.unp_egid);
+         #[allow(unreachable_code)]
+--- a/src/os/unix/uds_local_socket/stream.rs	2026-12-26 02:16:37.741053272 -0800
++++ b/src/os/unix/uds_local_socket/stream.rs	2026-12-26 03:24:07.049622556 -0800
+@@ -58,10 +58,16 @@
+ 
+     #[inline]
+     fn set_recv_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
++        if cfg!(target_os = "redox") {
++            return Ok(());
++        }
+         self.0.set_read_timeout(timeout)
+     }
+     #[inline]
+     fn set_send_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
++        if cfg!(target_os = "redox") {
++            return Ok(());
++        }
+         self.0.set_write_timeout(timeout)
+     }
+ 

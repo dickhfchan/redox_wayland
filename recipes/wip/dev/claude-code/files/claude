@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Claude Code 2.1.112, the last version that runs on Node.js: newer ones are programs for Linux,
+# macOS and Windows only, so it must not update itself.
+export DISABLE_AUTOUPDATER=1
+# Redox's own ripgrep: the package brings none for Redox
+export USE_BUILTIN_RIPGREP=0
+export SHELL="${SHELL:-/usr/bin/bash}"
+# Notes of the C library about what Redox lacks (getrusage) would be written over the screen
+export RELIBC_LOG_LEVEL="${RELIBC_LOG_LEVEL:-ERROR}"
+# For signing in. Not the default browser: Claude's page refuses Chrominos as out of date
+export BROWSER="${BROWSER:-firefox-wayland}"
+# Node under the name "claude": herdr knows its agents by the name of their process
+exec /usr/lib/claude-code/claude /usr/lib/claude-code/cli.js "$@"

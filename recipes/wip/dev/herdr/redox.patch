@@ -1,0 +1,567 @@
+diff --git a/crates/ghostty-vt/build.rs b/crates/ghostty-vt/build.rs
+index af02e0a..66a7a9a 100644
+--- a/crates/ghostty-vt/build.rs
++++ b/crates/ghostty-vt/build.rs
+@@ -15,6 +15,9 @@ fn zig_target(target: &str) -> &str {
+         "aarch64-apple-ios-sim" => "aarch64-ios-simulator",
+         "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
+         "aarch64-pc-windows-msvc" => "aarch64-windows-msvc",
++        // Zig has no Redox target. The library needs no system but a heap: relibc's
++        // malloc (src/lib/allocator.zig).
++        "x86_64-unknown-redox" => "x86_64-freestanding-none",
+         other => panic!("unsupported target for libghostty-vt build: {other}"),
+     }
+ }
+diff --git a/crates/ghostty-vt/src/lib.rs b/crates/ghostty-vt/src/lib.rs
+index 4bf3675..86f3c47 100644
+--- a/crates/ghostty-vt/src/lib.rs
++++ b/crates/ghostty-vt/src/lib.rs
+@@ -9,6 +9,8 @@
+     rustdoc::all
+ )]
+ pub mod bindings;
++#[cfg(target_os = "redox")]
++mod redox_no_images;
+ 
+ use std::cell::Cell;
+ use std::collections::hash_map::DefaultHasher;
+@@ -1832,6 +1834,9 @@ impl Terminal {
+ 
+     fn kitty_graphics(&self) -> Result<ffi::GhosttyKittyGraphics, Error> {
+         let mut graphics: ffi::GhosttyKittyGraphics = ptr::null_mut();
++        if cfg!(target_os = "redox") {
++            return Ok(graphics);
++        }
+         unsafe {
+             ffi::ghostty_terminal_get(
+                 self.raw,
+diff --git a/crates/ghostty-vt/src/redox_no_images.rs b/crates/ghostty-vt/src/redox_no_images.rs
+new file mode 100644
+index 0000000..c8f4cf9
+--- /dev/null
++++ b/crates/ghostty-vt/src/redox_no_images.rs
+@@ -0,0 +1,73 @@
++//! The freestanding libghostty-vt that Redox uses has no Kitty graphics (they
++//! need the system's clock). `Terminal::kitty_graphics` answers null there, so
++//! none of these is called; they only let the program link.
++use crate::ffi::*;
++use std::os::raw::c_void;
++
++const NONE: GhosttyResult = GhosttyResult_GHOSTTY_NO_VALUE;
++
++#[no_mangle]
++extern "C" fn ghostty_kitty_graphics_get(
++    _: GhosttyKittyGraphics,
++    _: GhosttyKittyGraphicsData,
++    _: *mut c_void,
++) -> GhosttyResult {
++    NONE
++}
++
++#[no_mangle]
++extern "C" fn ghostty_kitty_graphics_image(
++    _: GhosttyKittyGraphics,
++    _: u32,
++) -> GhosttyKittyGraphicsImage {
++    std::ptr::null_mut()
++}
++
++#[no_mangle]
++extern "C" fn ghostty_kitty_graphics_image_get(
++    _: GhosttyKittyGraphicsImage,
++    _: GhosttyKittyGraphicsImageData,
++    _: *mut c_void,
++) -> GhosttyResult {
++    NONE
++}
++
++#[no_mangle]
++extern "C" fn ghostty_kitty_graphics_placement_iterator_new(
++    _: *const GhosttyAllocator,
++    _: *mut GhosttyKittyGraphicsPlacementIterator,
++) -> GhosttyResult {
++    NONE
++}
++
++#[no_mangle]
++extern "C" fn ghostty_kitty_graphics_placement_iterator_free(
++    _: GhosttyKittyGraphicsPlacementIterator,
++) {
++}
++
++#[no_mangle]
++extern "C" fn ghostty_kitty_graphics_placement_next(
++    _: GhosttyKittyGraphicsPlacementIterator,
++) -> bool {
++    false
++}
++
++#[no_mangle]
++extern "C" fn ghostty_kitty_graphics_placement_get(
++    _: GhosttyKittyGraphicsPlacementIterator,
++    _: GhosttyKittyGraphicsPlacementData,
++    _: *mut c_void,
++) -> GhosttyResult {
++    NONE
++}
++
++#[no_mangle]
++extern "C" fn ghostty_kitty_graphics_placement_render_info(
++    _: GhosttyKittyGraphicsPlacementIterator,
++    _: GhosttyKittyGraphicsImage,
++    _: GhosttyTerminal,
++    _: *mut GhosttyKittyGraphicsPlacementRenderInfo,
++) -> GhosttyResult {
++    NONE
++}
+diff --git a/src/client/terminal_geometry.rs b/src/client/terminal_geometry.rs
+index 02d6d05..92a3ce9 100644
+--- a/src/client/terminal_geometry.rs
++++ b/src/client/terminal_geometry.rs
+@@ -31,7 +31,7 @@ pub(super) fn ioctl_cell_size(
+ }
+ 
+ fn ioctl_terminal_geometry() -> Option<(u16, u16, u32, u32)> {
+-    let size = crossterm::terminal::window_size().ok()?;
++    let size = crate::platform::terminal_window_size().ok()?;
+     let (cell_width_px, cell_height_px) = ioctl_cell_size(
+         size.columns,
+         size.rows,
+diff --git a/src/input/mouse.rs b/src/input/mouse.rs
+index 7579e70..108fc4a 100644
+--- a/src/input/mouse.rs
++++ b/src/input/mouse.rs
+@@ -31,7 +31,7 @@ impl HostGeometry {
+ 
+     #[cfg(unix)]
+     pub(crate) fn current() -> Option<Self> {
+-        let size = crossterm::terminal::window_size().ok()?;
++        let size = crate::platform::terminal_window_size().ok()?;
+         Self::new(
+             size.columns,
+             size.rows,
+diff --git a/src/pane.rs b/src/pane.rs
+index f80baeb..26f456d 100644
+--- a/src/pane.rs
++++ b/src/pane.rs
+@@ -1824,7 +1824,13 @@ fn truncate_handoff_history(history: String, max_bytes: usize) -> String {
+ }
+ 
+ fn pane_shell(configured_shell: &str) -> String {
+-    pane_shell_from(configured_shell, std::env::var("SHELL").ok())
++    // Redox's login shell is Ion, which the agents' commands are not written for.
++    let shell = if cfg!(target_os = "redox") {
++        Some("/usr/bin/bash".to_string())
++    } else {
++        std::env::var("SHELL").ok()
++    };
++    pane_shell_from(configured_shell, shell)
+ }
+ 
+ fn pane_shell_from(configured_shell: &str, env_shell: Option<String>) -> String {
+diff --git a/src/platform/mod.rs b/src/platform/mod.rs
+index 0349d7c..80f6472 100644
+--- a/src/platform/mod.rs
++++ b/src/platform/mod.rs
+@@ -248,7 +248,7 @@ pub(crate) struct PlatformCapabilities {
+ 
+ pub(crate) const fn capabilities() -> PlatformCapabilities {
+     PlatformCapabilities {
+-        live_handoff: cfg!(unix),
++        live_handoff: cfg!(all(unix, not(target_os = "redox"))),
+         direct_terminal_attach: cfg!(unix),
+         preserve_legacy_doubled_escape_input: cfg!(target_os = "macos"),
+     }
+@@ -477,10 +477,18 @@ pub(crate) use process_cwd as pane_process_cwd;
+ 
+ #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+ mod fallback;
+-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
++#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "redox")))]
+ pub use fallback::*;
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(not(target_os = "redox"))]
++pub(crate) use crossterm::terminal::window_size as terminal_window_size;
++
++#[cfg(target_os = "redox")]
++mod redox;
++#[cfg(target_os = "redox")]
++pub use redox::*;
++
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "redox"))]
+ pub(crate) fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) -> Option<String> {
+     if job.process_group_id != child_pid
+         || job.processes.iter().any(|process| process.pid != child_pid)
+@@ -503,7 +511,7 @@ fn normalized_process_name(name: &str) -> String {
+         .to_ascii_lowercase()
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "redox"))]
+ pub(crate) fn is_powershell_process_name(name: &str) -> bool {
+     matches!(
+         normalized_process_name(name).as_str(),
+@@ -511,7 +519,7 @@ pub(crate) fn is_powershell_process_name(name: &str) -> bool {
+     )
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "macos"))]
++#[cfg(any(target_os = "linux", target_os = "macos", target_os = "redox"))]
+ pub(crate) fn interactive_unix_shell_command(
+     argv: &[String],
+     shell_name: &str,
+diff --git a/src/platform/redox.rs b/src/platform/redox.rs
+new file mode 100644
+index 0000000..e674259
+--- /dev/null
++++ b/src/platform/redox.rs
+@@ -0,0 +1,233 @@
++//! Redox: the portable fallback, plus what relibc and the kernel's process
++//! list (`/scheme/sys/context`) can answer.
++
++use std::io::Write as _;
++use std::os::fd::RawFd;
++use std::os::unix::process::CommandExt as _;
++use std::path::Path;
++use std::process::{Command, Stdio};
++
++use super::{ForegroundJob, ForegroundProcess, Signal};
++
++pub use super::fallback::*;
++pub(crate) use super::unix_common::{
++    hostname, local_datetime, shutdown_client_stream, wait_client_stream_readable,
++    write_client_stream, ClientStreamReader,
++};
++
++// The libc crate has no getsid for Redox; relibc does.
++extern "C" {
++    fn getsid(pid: libc::pid_t) -> libc::pid_t;
++}
++
++pub(crate) fn config_file_link_count(path: &Path) -> std::io::Result<u64> {
++    use std::os::unix::fs::MetadataExt;
++    Ok(std::fs::metadata(path)?.nlink())
++}
++
++pub(crate) fn check_config_write_target(_target: &Path) -> std::io::Result<()> {
++    Ok(())
++}
++
++pub(crate) fn write_existing_config(_target: &Path, _contents: &[u8]) -> std::io::Result<bool> {
++    // Unix keeps atomic replacement for existing files too.
++    Ok(false)
++}
++
++pub(crate) fn create_config_temporary(
++    path: &Path,
++    private: bool,
++) -> std::io::Result<std::fs::File> {
++    use std::os::unix::fs::OpenOptionsExt;
++    std::fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .mode(if private { 0o600 } else { 0o666 })
++        .open(path)
++}
++
++/// As on Linux, without the extended attributes (RedoxFS has none).
++pub(crate) fn write_config_temporary(
++    source: Option<&Path>,
++    temporary: &Path,
++    contents: &[u8],
++) -> std::io::Result<()> {
++    use std::os::unix::fs::MetadataExt;
++    let mut output = std::fs::OpenOptions::new()
++        .write(true)
++        .truncate(true)
++        .open(temporary)?;
++    if let Some(source) = source {
++        let metadata = std::fs::metadata(source)?;
++        let current = output.metadata()?;
++        if (metadata.uid(), metadata.gid()) != (current.uid(), current.gid()) {
++            // Before the mode: chown can clear mode bits.
++            std::os::unix::fs::fchown(&output, Some(metadata.uid()), Some(metadata.gid()))?;
++        }
++        output.set_permissions(metadata.permissions())?;
++    }
++    output.write_all(contents)?;
++    output.sync_all()
++}
++
++pub(crate) fn scrollback_editor_argv(path: &Path) -> std::io::Result<Vec<String>> {
++    let command = r#"eval "${EDITOR:-vi} \"\$1\""; status=$?; rm -f "$1"; exit $status"#;
++    Ok(vec![
++        "/usr/bin/bash".into(),
++        "-c".into(),
++        command.into(),
++        "herdr".into(),
++        path.display().to_string(),
++    ])
++}
++
++pub(crate) fn interactive_shell_command(argv: &[String], shell_name: &str) -> Option<String> {
++    super::interactive_unix_shell_command(argv, shell_name, remote_reattach_argument)
++}
++
++pub fn detach_server_daemon_command(command: &mut Command) {
++    // SAFETY: setsid is async-signal-safe.
++    unsafe {
++        command.pre_exec(|| {
++            if libc::setsid() < 0 {
++                return Err(std::io::Error::last_os_error());
++            }
++            Ok(())
++        });
++    }
++}
++
++pub fn current_process_is_detached_server_daemon() -> bool {
++    unsafe { getsid(0) == libc::getpid() }
++}
++
++/// Pid and name of every user process; the kernel lists each thread on a line:
++/// `PID EUID EGID STAT CPU AFFINITY ACTTIME SCHTIME PRIVATE SHARED NAME`, where
++/// sizes are two words ("12 MB") and the name is the program's path.
++fn parse_processes(list: &str) -> Vec<(u32, String)> {
++    let mut processes: Vec<(u32, String)> = Vec::new();
++    for line in list.lines().skip(1) {
++        let mut fields = line.split_whitespace();
++        let Some(pid) = fields.next().and_then(|pid| pid.parse().ok()) else {
++            continue;
++        };
++        let Some(name) = fields.last() else { continue };
++        if pid != 0 && processes.iter().all(|(known, _)| *known != pid) {
++            processes.push((pid, name.to_string()));
++        }
++    }
++    processes
++}
++
++fn processes() -> Vec<(u32, String)> {
++    parse_processes(&std::fs::read_to_string("/scheme/sys/context").unwrap_or_default())
++}
++
++fn session(pid: u32) -> Option<i32> {
++    let session = unsafe { getsid(pid as i32) };
++    (session > 0).then_some(session)
++}
++
++/// The job in front of a pane. Redox's shells have no job control, so all of a
++/// pane's programs share its shell's group: the job is what the shell started
++/// (named by its first process), or the shell itself.
++fn pane_job(child_pid: u32) -> Option<ForegroundJob> {
++    let wanted = session(child_pid)?;
++    let mut processes: Vec<_> = processes()
++        .into_iter()
++        .filter(|(pid, _)| session(*pid) == Some(wanted))
++        .collect();
++    processes.sort_by_key(|(pid, _)| (*pid == child_pid, *pid));
++    if processes.len() > 1 {
++        processes.retain(|(pid, _)| *pid != child_pid);
++    }
++    Some(ForegroundJob {
++        process_group_id: processes.first()?.0,
++        processes: processes
++            .into_iter()
++            .map(|(pid, path)| ForegroundProcess {
++                pid,
++                name: path.rsplit('/').next().unwrap_or(&path).to_string(),
++                argv0: Some(path),
++                argv: None,
++                cmdline: None,
++            })
++            .collect(),
++    })
++}
++
++pub fn foreground_job(child_pid: u32) -> Option<ForegroundJob> {
++    pane_job(child_pid)
++}
++
++pub fn foreground_group_leader_job(process_group_id: u32) -> Option<ForegroundJob> {
++    let mut job = pane_job(session(process_group_id)? as u32)?;
++    job.processes.retain(|process| process.pid == process_group_id);
++    (!job.processes.is_empty()).then_some(job)
++}
++
++pub(crate) fn available_pane_shell(child_pid: u32) -> Option<String> {
++    super::available_pane_shell_from_job(child_pid, foreground_job(child_pid)?)
++}
++
++pub fn foreground_process_group_id(child_pid: u32) -> Option<u32> {
++    pane_job(child_pid).map(|job| job.process_group_id)
++}
++
++pub fn foreground_process_group_id_for_tty_fd(_fd: RawFd) -> Option<u32> {
++    None
++}
++
++/// Of our own terminal: /dev/tty can be another one on Redox.
++pub(crate) fn terminal_window_size() -> std::io::Result<crossterm::terminal::WindowSize> {
++    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
++    for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO] {
++        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ as _, &mut size) } == 0 {
++            return Ok(crossterm::terminal::WindowSize {
++                rows: size.ws_row,
++                columns: size.ws_col,
++                width: size.ws_xpixel,
++                height: size.ws_ypixel,
++            });
++        }
++    }
++    Err(std::io::Error::last_os_error())
++}
++
++pub fn session_processes(child_pid: u32) -> Vec<u32> {
++    let Some(wanted) = session(child_pid) else {
++        return Vec::new();
++    };
++    processes()
++        .into_iter()
++        .map(|(pid, _)| pid)
++        .filter(|pid| session(*pid) == Some(wanted))
++        .collect()
++}
++
++pub fn signal_processes(pids: &[u32], signal: Signal) {
++    let signal = match signal {
++        Signal::Hangup => libc::SIGHUP,
++        Signal::Terminate => libc::SIGTERM,
++        Signal::Kill => libc::SIGKILL,
++    };
++    for &pid in pids.iter().filter(|pid| **pid != 0) {
++        unsafe { libc::kill(pid as i32, signal) };
++    }
++}
++
++pub fn process_exists(pid: u32) -> bool {
++    pid != 0
++        && (unsafe { libc::kill(pid as i32, 0) } == 0
++            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
++}
++
++pub fn open_url(url: &str) -> std::io::Result<Option<std::process::Child>> {
++    Command::new("launcher")
++        .arg(url)
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .stderr(Stdio::null())
++        .spawn()
++        .map(Some)
++}
+diff --git a/src/platform/unix_common.rs b/src/platform/unix_common.rs
+index b013b06..dbb6920 100644
+--- a/src/platform/unix_common.rs
++++ b/src/platform/unix_common.rs
+@@ -86,7 +86,13 @@ pub(crate) fn write_client_stream(
+ 
+     let crate::ipc::LocalStream::UdSocket(socket) = stream;
+     let mut socket = socket.inner();
+-    let Some(timeout) = socket.write_timeout()? else {
++    // Redox's local sockets keep no timeout: the observers' (the only one set).
++    let timeout = if cfg!(target_os = "redox") {
++        Some(std::time::Duration::from_secs(30))
++    } else {
++        socket.write_timeout()?
++    };
++    let Some(timeout) = timeout else {
+         return socket.write_all(data);
+     };
+     let timed_out = || {
+@@ -250,7 +256,7 @@ impl RemoteBridgeWake {
+ }
+ 
+ pub(super) fn read_terminal_grid_size() -> std::io::Result<(u16, u16)> {
+-    crossterm::terminal::window_size().map(|size| (size.columns, size.rows))
++    super::terminal_window_size().map(|size| (size.columns, size.rows))
+ }
+ 
+ fn set_sigpipe_disposition(handler: libc::sighandler_t) {
+diff --git a/vendor/libghostty-vt/src/build/GhosttyLibVt.zig b/vendor/libghostty-vt/src/build/GhosttyLibVt.zig
+index 690f864..4dbc6a6 100644
+--- a/vendor/libghostty-vt/src/build/GhosttyLibVt.zig
++++ b/vendor/libghostty-vt/src/build/GhosttyLibVt.zig
+@@ -248,7 +248,7 @@ fn initLib(
+         // executables, which is the default on most Linux distributions.
+         // Native freestanding targets don't have a dynamic loader and some,
+         // such as Xtensa, don't support PIC relocations.
+-        lib.root_module.pic = target.result.os.tag != .freestanding;
++        lib.root_module.pic = true;
+     }
+ 
+     if (target.result.os.tag == .windows) {
+diff --git a/vendor/libghostty-vt/src/lib/allocator.zig b/vendor/libghostty-vt/src/lib/allocator.zig
+index de343da..b8db22a 100644
+--- a/vendor/libghostty-vt/src/lib/allocator.zig
++++ b/vendor/libghostty-vt/src/lib/allocator.zig
+@@ -17,6 +17,31 @@ pub const VTable = extern struct {
+     free: *const fn (*anyopaque, memory: [*]u8, memory_len: usize, alignment: u8, ret_addr: usize) callconv(.c) void,
+ };
+ 
++const relibc = struct {
++    extern fn posix_memalign(out: *?*anyopaque, alignment: usize, len: usize) callconv(.c) c_int;
++    extern fn free(ptr: ?*anyopaque) callconv(.c) void;
++};
++
++const redox_allocator: std.mem.Allocator = .{
++    .ptr = undefined,
++    .vtable = &.{
++        .alloc = redoxAlloc,
++        .resize = std.mem.Allocator.noResize,
++        .remap = std.mem.Allocator.noRemap,
++        .free = redoxFree,
++    },
++};
++
++fn redoxAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
++    var out: ?*anyopaque = null;
++    if (relibc.posix_memalign(&out, @max(alignment.toByteUnits(), 16), len) != 0) return null;
++    return @ptrCast(out);
++}
++
++fn redoxFree(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
++    relibc.free(memory.ptr);
++}
++
+ /// Returns an allocator to use for the given possibly-null C allocator,
+ /// ensuring some allocator is always returned.
+ pub fn default(c_alloc_: ?*const Allocator) std.mem.Allocator {
+@@ -34,9 +59,9 @@ pub fn default(c_alloc_: ?*const Allocator) std.mem.Allocator {
+     // Wasm
+     if (comptime builtin.target.cpu.arch.isWasm()) return std.heap.wasm_allocator;
+ 
+-    // Freestanding targets don't have a default heap. Using the failing
+-    // allocator makes a missing allocator show up as out-of-memory.
+-    if (comptime builtin.os.tag == .freestanding) return std.mem.Allocator.failing;
++    // Redox: built as freestanding (Zig has no Redox target), and linked into a
++    // program with relibc, whose malloc is the default heap.
++    if (comptime builtin.os.tag == .freestanding) return redox_allocator;
+ 
+     // No libc, use the preferred allocator for releases which is the
+     // Zig SMP allocator.
+diff --git a/vendor/portable-pty/Cargo.toml b/vendor/portable-pty/Cargo.toml
+index 8a33abf..6a14d07 100644
+--- a/vendor/portable-pty/Cargo.toml
++++ b/vendor/portable-pty/Cargo.toml
+@@ -77,7 +77,7 @@ optional = true
+ version = "1.0"
+ optional = true
+ 
+-[dependencies.serial2]
++[target."cfg(not(target_os = \"redox\"))".dependencies.serial2]
+ version = "0.2"
+ 
+ [dependencies.shell-words]
+diff --git a/vendor/portable-pty/src/lib.rs b/vendor/portable-pty/src/lib.rs
+index 3c04da4..f6d1abe 100644
+--- a/vendor/portable-pty/src/lib.rs
++++ b/vendor/portable-pty/src/lib.rs
+@@ -55,6 +55,7 @@ pub mod unix;
+ #[cfg(windows)]
+ pub mod win;
+ 
++#[cfg(not(target_os = "redox"))]
+ pub mod serial;
+ 
+ /// Represents the size of the visible display area in the pty

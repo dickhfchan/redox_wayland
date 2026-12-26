@@ -1,0 +1,44 @@
+# herdr, a terminal workspace manager for coding agents (https://herdr.dev),
+# for the terminal (cosmic-term) with Claude Code.
+#
+# - redox.patch: a platform file for Redox (processes, sessions, the pane's
+#   foreground job), and its terminal library, libghostty-vt.
+# - nix-0.31-redox.patch: the type of a signal handler's flags.
+# - interprocess-redox.patch: the types of a socket peer's ids, and no timeouts on
+#   local sockets (Redox's have none; herdr uses them only as a safety net).
+# - libghostty-vt is written in Zig, which has no Redox target: it is built as
+#   "freestanding" (no operating system), which upstream supports, with relibc's
+#   malloc as its heap. Zig itself is the official Linux build, checked by hash;
+#   target/zig/ keeps it and the one Unicode package Zig fetches (by hash too).
+[source]
+git = "https://github.com/herdrdev/herdr.git"
+rev = "2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+HOST_TRIPLE="${COOKBOOK_HOST_TARGET//-/_}"
+export "CC_${HOST_TRIPLE}=cc" "AR_${HOST_TRIPLE}=ar" "CFLAGS_${HOST_TRIPLE}="
+
+ZIG_DIR="${COOKBOOK_RECIPE}/target/zig"
+ZIG_NAME=zig-x86_64-linux-0.16.0
+mkdir -p "${ZIG_DIR}"
+[ -f "${ZIG_DIR}/${ZIG_NAME}.tar.xz" ] || curl -fL -o "${ZIG_DIR}/${ZIG_NAME}.tar.xz" "https://ziglang.org/download/0.16.0/${ZIG_NAME}.tar.xz"
+echo "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00  ${ZIG_DIR}/${ZIG_NAME}.tar.xz" | sha256sum -c
+[ -d "${ZIG_DIR}/${ZIG_NAME}" ] || tar -C "${ZIG_DIR}" -xf "${ZIG_DIR}/${ZIG_NAME}.tar.xz"
+export ZIG="${ZIG_DIR}/${ZIG_NAME}/zig" ZIG_GLOBAL_CACHE_DIR="${ZIG_DIR}/cache" LIBGHOSTTY_VT_SIMD=false
+
+rsync -a --delete --exclude target --exclude .zig-cache "${COOKBOOK_SOURCE}/" ./src/
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox.patch"
+COSMIC="${COOKBOOK_RECIPE}/../../cosmic/redox-cosmic"
+. "${COSMIC}/redox-cosmic.sh"
+REDOX_COSMIC_EXTRA="mio:1\\.1\\.:${COSMIC}/mio-redox-nonblock.patch nix:0\\.31\\.:${COOKBOOK_RECIPE}/nix-0.31-redox.patch interprocess:2\\.4\\.:${COOKBOOK_RECIPE}/interprocess-redox.patch" redox_cosmic ./src/Cargo.toml
+COOKBOOK_SOURCE="${PWD}/src"
+bin_name=herdr bin_final_name=herdr cookbook_cargo_build
+"""
+
+[package]
+description = "Terminal workspace manager for coding agents"
+# Its panes run bash, which the image has (named here, it would be built from source)
+onboarding = false
