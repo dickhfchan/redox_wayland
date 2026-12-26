@@ -1,0 +1,245 @@
+--- a/netstack/src/link/ethernet.rs
++++ b/netstack/src/link/ethernet.rs
+@@ -15,7 +15,11 @@
+ 
+ struct Neighbor {
+     hardware_address: EthernetAddress,
++    /// After this it is still used, while requests ask whether it is right
+     expires_at: Instant,
++    /// Requests sent since then, and when the next one may follow
++    tries: u32,
++    silent_until: Instant,
+ }
+ 
+ #[derive(Debug, Default)]
+@@ -53,6 +57,8 @@
+ 
+     const NEIGHBOR_LIVE_TIME: Duration = Duration::from_secs(60);
+     const ARP_SILENCE_TIME: Duration = Duration::from_secs(1);
++    /// How many requests an old neighbor may leave unanswered before it is forgotten
++    const NEIGHBOR_CONFIRM_TRIES: u32 = 5;
+ 
+     pub fn new(name: &str, network_file: File) -> Self {
+         let waiting_packets = PacketBuffer::new(
+@@ -155,6 +161,8 @@
+                     Neighbor {
+                         hardware_address: source_hardware_addr,
+                         expires_at: now + Self::NEIGHBOR_LIVE_TIME,
++                        tries: 0,
++                        silent_until: Instant::ZERO,
+                     },
+                 );
+ 
+@@ -244,7 +252,9 @@
+ 
+     fn handle_missing_neighbor(&mut self, next_hop: IpAddress, packet: &[u8], now: Instant) {
+         let Ok(buf) = self.waiting_packets.enqueue(packet.len(), next_hop) else {
+-            warn!(
++            // Not a warning: there can be hundreds a second, and writing them took the time in
++            // which the answer that ends this could have been read
++            debug!(
+                 "Dropped packet on {} because waiting queue was full",
+                 self.name
+             );
+@@ -264,15 +274,33 @@
+         }
+     }
+ 
+-    fn send_arp(&mut self, now: Instant) {
+-        let Some(hardware_address) = self.hardware_address else {
++    fn send_arp_request(&mut self, target: Ipv4Address) {
++        let (Some(hardware_address), Some(ip_address)) = (self.hardware_address, self.ip_address)
++        else {
+             return;
+         };
+ 
+-        let Some(ip_address) = self.ip_address else {
+-            return;
++        let arp_repr = ArpRepr::EthernetIpv4 {
++            operation: ArpOperation::Request,
++            source_hardware_addr: hardware_address,
++            source_protocol_addr: ip_address.address(),
++            target_hardware_addr: EthernetAddress::BROADCAST,
++            target_protocol_addr: target,
+         };
+ 
++        self.send_to(
++            EthernetAddress::BROADCAST,
++            arp_repr.buffer_len(),
++            |buf| arp_repr.emit(&mut ArpPacket::new_unchecked(buf)),
++            EthernetProtocol::Arp,
++        );
++    }
++
++    fn send_arp(&mut self, now: Instant) {
++        if self.hardware_address.is_none() || self.ip_address.is_none() {
++            return;
++        }
++
+         match self.arp_state {
+             ArpState::Discovered => {}
+             ArpState::Discovering { silent_until, .. } if silent_until > now => {}
+@@ -284,23 +312,10 @@
+                 ref mut tries,
+                 ref mut silent_until,
+             } => {
+-                let arp_repr = ArpRepr::EthernetIpv4 {
+-                    operation: ArpOperation::Request,
+-                    source_hardware_addr: hardware_address,
+-                    source_protocol_addr: ip_address.address(),
+-                    target_hardware_addr: EthernetAddress::BROADCAST,
+-                    target_protocol_addr: target,
+-                };
+-
+                 *tries += 1;
+                 *silent_until = now + Self::ARP_SILENCE_TIME;
+ 
+-                self.send_to(
+-                    EthernetAddress::BROADCAST,
+-                    arp_repr.buffer_len(),
+-                    |buf| arp_repr.emit(&mut ArpPacket::new_unchecked(buf)),
+-                    EthernetProtocol::Arp,
+-                );
++                self.send_arp_request(target);
+             }
+         }
+     }
+@@ -325,18 +340,30 @@
+ 
+         match self.neighbor_cache.entry(next_hop) {
+             Entry::Vacant(_) => self.handle_missing_neighbor(next_hop, packet, now),
+-            Entry::Occupied(e) => {
+-                if e.get().expires_at < now {
++            Entry::Occupied(mut e) => {
++                let neighbor = e.get_mut();
++                let confirm = neighbor.expires_at < now && neighbor.silent_until <= now;
++                if confirm && neighbor.tries >= Self::NEIGHBOR_CONFIRM_TRIES {
+                     e.remove();
+-                    self.handle_missing_neighbor(next_hop, packet, now)
+-                } else {
+-                    let mac = e.get().hardware_address;
+-                    self.send_to(
+-                        mac,
+-                        packet.len(),
+-                        |buf| buf.copy_from_slice(packet),
+-                        EthernetProtocol::Ipv4,
+-                    )
++                    self.handle_missing_neighbor(next_hop, packet, now);
++                    return;
++                }
++                if confirm {
++                    neighbor.tries += 1;
++                    neighbor.silent_until = now + Self::ARP_SILENCE_TIME;
++                }
++                let mac = neighbor.hardware_address;
++                self.send_to(
++                    mac,
++                    packet.len(),
++                    |buf| buf.copy_from_slice(packet),
++                    EthernetProtocol::Ipv4,
++                );
++                if confirm {
++                    // Traffic does not wait for the answer: everything that was sent meanwhile
++                    // was lost, once a minute, and a fast download stopped for many seconds
++                    let IpAddress::Ipv4(target) = next_hop;
++                    self.send_arp_request(target);
+                 }
+             }
+         }
+@@ -409,3 +436,96 @@
+         self.ip_address = Some(addr);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::net::UnixDatagram;
++
++    const OWN: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 1]);
++    const ROUTER: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 2]);
++    const OWN_IP: Ipv4Address = Ipv4Address::new(192, 168, 1, 14);
++    const ROUTER_IP: Ipv4Address = Ipv4Address::new(192, 168, 1, 1);
++
++    fn link() -> (EthernetLink, UnixDatagram) {
++        let (card, wire) = UnixDatagram::pair().unwrap();
++        card.set_nonblocking(true).unwrap();
++        wire.set_nonblocking(true).unwrap();
++        let mut link = EthernetLink::new("eth0", File::from(std::os::fd::OwnedFd::from(card)));
++        link.set_mac_address(OWN);
++        link.set_ip_address(IpCidr::Ipv4(Ipv4Cidr::new(OWN_IP, 24)));
++        (link, wire)
++    }
++
++    fn answer(link: &mut EthernetLink, mac: EthernetAddress, now: Instant) {
++        let reply = ArpRepr::EthernetIpv4 {
++            operation: ArpOperation::Reply,
++            source_hardware_addr: mac,
++            source_protocol_addr: ROUTER_IP,
++            target_hardware_addr: OWN,
++            target_protocol_addr: OWN_IP,
++        };
++        let mut packet = vec![0; reply.buffer_len()];
++        reply.emit(&mut ArpPacket::new_unchecked(&mut packet));
++        link.process_arp(&packet, now);
++    }
++
++    fn send(link: &mut EthernetLink, now: Instant) {
++        link.send(IpAddress::Ipv4(ROUTER_IP), &[0x45; 40], now);
++    }
++
++    /// What was sent: packets for `mac`, and ARP requests
++    fn sent(wire: &UnixDatagram, mac: EthernetAddress) -> (usize, usize) {
++        let (mut packets, mut requests) = (0, 0);
++        let mut buf = [0; 2000];
++        while let Ok(len) = wire.recv(&mut buf) {
++            let frame = EthernetFrame::new_unchecked(&buf[..len]);
++            match frame.ethertype() {
++                EthernetProtocol::Arp => requests += 1,
++                _ if frame.dst_addr() == mac => packets += 1,
++                _ => {}
++            }
++        }
++        (packets, requests)
++    }
++
++    #[test]
++    fn traffic_goes_on_while_an_old_neighbor_is_confirmed() {
++        let (mut link, wire) = link();
++        send(&mut link, Instant::from_secs(0));
++        assert_eq!(sent(&wire, ROUTER), (0, 1));
++        answer(&mut link, ROUTER, Instant::from_secs(0));
++        assert_eq!(sent(&wire, ROUTER), (1, 0), "what waited is sent");
++
++        let old = Instant::from_secs(61);
++        for _ in 0..50 {
++            send(&mut link, old);
++        }
++        assert_eq!(sent(&wire, ROUTER), (50, 1), "nothing waits, and one request asks");
++        send(&mut link, old + Duration::from_millis(1100));
++        assert_eq!(sent(&wire, ROUTER), (1, 1), "it asks again after a second");
++
++        // Confirmed, at another address: no more requests
++        answer(&mut link, EthernetAddress([2, 0, 0, 0, 0, 3]), Instant::from_secs(63));
++        send(&mut link, Instant::from_secs(64));
++        assert_eq!(sent(&wire, EthernetAddress([2, 0, 0, 0, 0, 3])), (1, 0));
++    }
++
++    #[test]
++    fn a_neighbor_that_does_not_answer_is_forgotten() {
++        let (mut link, wire) = link();
++        send(&mut link, Instant::from_secs(0));
++        answer(&mut link, ROUTER, Instant::from_secs(0));
++        sent(&wire, ROUTER);
++        let mut used = 0;
++        for second in 61..90 {
++            send(&mut link, Instant::from_secs(second));
++            used += sent(&wire, ROUTER).0;
++        }
++        assert!((3..=10).contains(&used), "used for {used} s more");
++        // And found again when it is back
++        answer(&mut link, ROUTER, Instant::from_secs(90));
++        send(&mut link, Instant::from_secs(90));
++        assert!(sent(&wire, ROUTER).0 >= 1);
++    }
++}

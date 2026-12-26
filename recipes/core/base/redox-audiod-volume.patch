@@ -1,0 +1,85 @@
+diff --git a/audiod/src/main.rs b/audiod/src/main.rs
+--- a/audiod/src/main.rs
++++ b/audiod/src/main.rs
+@@ -17,6 +17,18 @@
+ 
+ mod scheme;
+ 
++/// The volume to start with, kept by the Sound page of the settings
++const VOLUME_FILE: &str = "/etc/audiod/volume";
++const DEFAULT_VOLUME: i32 = 50;
++
++fn saved_volume() -> i32 {
++    std::fs::read_to_string(VOLUME_FILE)
++        .ok()
++        .and_then(|text| text.trim().parse().ok())
++        .filter(|volume| (0..=100).contains(volume))
++        .unwrap_or(DEFAULT_VOLUME)
++}
++
+ extern "C" fn sigusr_handler(_sig: usize) {}
+ 
+ #[expect(
+@@ -82,7 +94,7 @@
+ 
+     let socket = Socket::create().context("failed to create scheme")?;
+ 
+-    let mut scheme = AudioScheme::new();
++    let mut scheme = AudioScheme::new(saved_volume());
+ 
+     daemon.ready_sync_scheme(&socket, &mut scheme).unwrap();
+ 
+diff --git a/audiod/src/scheme.rs b/audiod/src/scheme.rs
+--- a/audiod/src/scheme.rs
++++ b/audiod/src/scheme.rs
+@@ -8,6 +8,7 @@
+ use scheme_utils::HandleMap;
+ use syscall::error::{Error, Result, EACCES, EBADF, EINVAL, ENOENT, EWOULDBLOCK};
+ use syscall::schemev2::NewFdFlags;
++use syscall::{Stat, MODE_CHR, MODE_DIR};
+ 
+ enum Handle {
+     Audio { buffer: VecDeque<(i16, i16)> },
+@@ -23,10 +24,10 @@
+ }
+ 
+ impl AudioSchemeInner {
+-    pub fn new() -> Self {
++    pub fn new(volume: i32) -> Self {
+         Self {
+             handles: HandleMap::new(),
+-            volume: 50,
++            volume,
+         }
+     }
+ 
+@@ -62,9 +63,9 @@
+ }
+ 
+ impl AudioScheme {
+-    pub fn new() -> Self {
++    pub fn new(volume: i32) -> Self {
+         Self {
+-            inner: Arc::new(Mutex::new(AudioSchemeInner::new())),
++            inner: Arc::new(Mutex::new(AudioSchemeInner::new(volume))),
+         }
+     }
+ }
+@@ -136,6 +137,17 @@
+         }
+     }
+ 
++    // Programs such as cat ask before they read
++    fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> Result<()> {
++        let inner = self.inner.lock().unwrap();
++        stat.st_mode = match inner.handles.get(id)? {
++            Handle::Audio { .. } => MODE_CHR | 0o222,
++            Handle::Volume => MODE_CHR | 0o666,
++            Handle::SchemeRoot => MODE_DIR | 0o755,
++        };
++        Ok(())
++    }
++
+     fn write(
+         &mut self,
+         id: usize,

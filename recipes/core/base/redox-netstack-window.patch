@@ -1,0 +1,50 @@
+diff --git a/netstack/Cargo.toml b/netstack/Cargo.toml
+--- a/netstack/Cargo.toml
++++ b/netstack/Cargo.toml
+@@ -30,6 +30,8 @@
+     "proto-ipv4",
+     "socket-raw", "socket-icmp", "socket-udp", "socket-tcp", "socket-tcp-cubic",
+     "iface-max-addr-count-8",
++    # gaps in what arrived that are remembered: with 4, one burst of losses drops the rest
++    "assembler-max-segment-count-32",
+     "log"
+ ]
+ #For debugging: "log", "verbose"
+diff --git a/netstack/src/scheme/tcp.rs b/netstack/src/scheme/tcp.rs
+--- a/netstack/src/scheme/tcp.rs
++++ b/netstack/src/scheme/tcp.rs
+@@ -18,14 +18,21 @@
+ const SO_SNDBUF: usize = 7;
+ const SO_RCVBUF: usize = 8;
+ 
++/// How much the other side may send before it hears from us again. A connection gets at most
++/// this much per round trip: 64 KB was 2.5 Mbit/s from a server 200 ms away. Memory is only
++/// used for what arrives.
++const RX_BUFFER_SIZE: usize = 2 * 1024 * 1024;
++/// How much may be sent and not yet acknowledged
++const TX_BUFFER_SIZE: usize = 512 * 1024;
++
+ /// Not connected yet: nothing to read so far, which is not the end of the stream
+ fn is_connecting(socket: &TcpSocket) -> bool {
+     matches!(socket.state(), State::SynSent | State::SynReceived)
+ }
+ 
+ fn add_listening_socket(socket_set: &mut SocketSet, endpoint: IpListenEndpoint) -> SocketHandle {
+-    let rx_buffer = TcpSocketBuffer::new(vec![0; 0xffff]);
+-    let tx_buffer = TcpSocketBuffer::new(vec![0; 0xffff]);
++    let rx_buffer = TcpSocketBuffer::new(vec![0; RX_BUFFER_SIZE]);
++    let tx_buffer = TcpSocketBuffer::new(vec![0; TX_BUFFER_SIZE]);
+     let mut socket = TcpSocket::new(rx_buffer, tx_buffer);
+     socket
+         .listen(endpoint)
+@@ -148,8 +155,8 @@
+             return Err(SyscallError::new(syscall::EACCES));
+         }
+ 
+-        let rx_packets = vec![0; 0xffff];
+-        let tx_packets = vec![0; 0xffff];
++        let rx_packets = vec![0; RX_BUFFER_SIZE];
++        let tx_packets = vec![0; TX_BUFFER_SIZE];
+         let rx_buffer = TcpSocketBuffer::new(rx_packets);
+         let tx_buffer = TcpSocketBuffer::new(tx_packets);
+         let socket = TcpSocket::new(rx_buffer, tx_buffer);

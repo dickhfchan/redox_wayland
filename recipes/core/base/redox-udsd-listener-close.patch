@@ -1,0 +1,22 @@
+--- a/udsd/src/stream.rs	2026-12-26 03:24:06.949323083 -0800
++++ b/udsd/src/stream.rs	2026-12-26 03:24:06.992546110 -0800
+@@ -555,6 +555,8 @@
+                     client.state = State::Established;
+                     return Ok(0);
+                 }
++                // The listener closed while we waited for it to accept
++                State::Closed => return Err(Error::new(ECONNREFUSED)),
+                 _ => {}
+             }
+ 
+@@ -1000,7 +1002,9 @@
+ 
+ impl Socket {
+     fn handle_listening_closure(scheme: &mut UdsScheme<Self>, socket_rc: Rc<RefCell<Socket>>) {
+-        let socket = socket_rc.borrow();
++        let mut socket = socket_rc.borrow_mut();
++        // A connect that comes later must fail, not wait for an accept
++        socket.state = State::Closed;
+ 
+         // Notify all waiting clients about listener closure
+         for client_id in &socket.awaiting {

@@ -58,6 +58,25 @@ patches = [
     # procmgr: wait again after an interrupted wait instead of giving up. Without the process
     # manager nothing can start, exit or send a message, and the desktop froze
     "redox-procmgr-interrupted.patch",
+    # smolnetd: 64 KB of receive buffer per connection was a limit of 2.5 Mbit/s from a server
+    # 200 ms away; now 2 MB (and 512 KB to send), and more gaps are remembered after losses
+    "redox-netstack-window.patch",
+    # A neighbor's address (the router's) is confirmed every minute while it stays in use. It was
+    # thrown away, and all that was sent until the answer came was lost, with a warning for each
+    # packet on the serial console: a fast download stopped for 11 s
+    "redox-netstack-neighbor.patch",
+    # /scheme/tun: a VPN program (warpd) gives the network stack a tunnel, which takes the place of
+    # the default route except for a list of networks. TCP and UDP checksums are made new when the
+    # router changes the source address
+    "redox-netstack-tunnel.patch",
+    # audiod: starts with the volume kept in /etc/audiod/volume (the Sound page of the settings
+    # writes it) instead of always 50; fstat, so that `cat /scheme/audio/volume` works
+    "redox-audiod-volume.patch",
+    # ptyd: tell the programs in a terminal that it was resized (SIGWINCH), and send Ctrl+C
+    # to the process group that is in front
+    "redox-ptyd-winch.patch",
+    # udsd: a connect waiting for a listener that closes fails (it waited for ever)
+    "redox-udsd-listener-close.patch",
 ]
 
 [build]

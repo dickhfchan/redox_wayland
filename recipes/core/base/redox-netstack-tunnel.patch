@@ -1,0 +1,979 @@
+--- a/netstack/src/link/mod.rs
++++ b/netstack/src/link/mod.rs
+@@ -1,5 +1,6 @@
+ pub mod ethernet;
+ pub mod loopback;
++pub mod tun;
+ 
+ use std::rc::Rc;
+ 
+--- a/netstack/src/link/tun.rs
++++ b/netstack/src/link/tun.rs
+@@ -0,0 +1,224 @@
++use std::cell::RefCell;
++use std::collections::VecDeque;
++use std::rc::Rc;
++
++use smoltcp::time::Instant;
++use smoltcp::wire::{
++    EthernetAddress, IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket,
++};
++
++use super::LinkDevice;
++
++/// The largest packet that goes through a tunnel
++pub const TUNNEL_MTU: usize = 1280;
++/// Without the headers of IP and TCP
++const TUNNEL_MSS: u16 = TUNNEL_MTU as u16 - 40;
++/// Packets that wait for the program: as many as one window's worth of a fast connection
++const QUEUE_LEN: usize = 1024;
++
++/// What the device and the program that holds the tunnel give each other
++#[derive(Default)]
++pub struct TunQueues {
++    /// The tunnel's own address; `None`: there is no tunnel
++    pub address: Option<Ipv4Address>,
++    pub to_program: VecDeque<Vec<u8>>,
++    pub from_program: VecDeque<Vec<u8>>,
++}
++
++impl TunQueues {
++    pub fn has_room(&self) -> bool {
++        self.from_program.len() < QUEUE_LEN
++    }
++
++    pub fn close(&mut self) {
++        *self = Self::default();
++    }
++}
++
++pub type TunQueuesRef = Rc<RefCell<TunQueues>>;
++
++/// A network whose other end is a program (a VPN): what is sent, it reads from
++/// `/scheme/tun/ADDRESS`, and what it writes there has arrived.
++pub struct TunLink {
++    name: Rc<str>,
++    queues: TunQueuesRef,
++    received: Vec<u8>,
++}
++
++impl TunLink {
++    pub fn new(name: &str, queues: TunQueuesRef) -> Self {
++        Self {
++            name: name.into(),
++            queues,
++            received: Vec::new(),
++        }
++    }
++}
++
++/// Has both sides of a connection send packets that fit the tunnel: the rest of the network
++/// stack only knows the size for Ethernet
++fn limit_segment_size(packet: &mut [u8]) {
++    let Ok(mut ip) = Ipv4Packet::new_checked(packet) else {
++        return;
++    };
++    if ip.next_header() != IpProtocol::Tcp {
++        return;
++    }
++    let (src, dst) = (ip.src_addr().into(), ip.dst_addr().into());
++    let payload = ip.payload_mut();
++    let header_len = match TcpPacket::new_checked(&*payload) {
++        Ok(tcp) if tcp.syn() => usize::from(tcp.header_len()),
++        _ => return,
++    };
++    let mut at = 20;
++    while at < header_len {
++        match payload[at] {
++            0 => return,
++            1 => at += 1,
++            2 if at + 4 <= header_len => {
++                let size = u16::from_be_bytes([payload[at + 2], payload[at + 3]]);
++                if size > TUNNEL_MSS {
++                    payload[at + 2..at + 4].copy_from_slice(&TUNNEL_MSS.to_be_bytes());
++                    TcpPacket::new_unchecked(payload).fill_checksum(&src, &dst);
++                }
++                return;
++            }
++            _ => match payload.get(at + 1) {
++                Some(&len) if len >= 2 => at += usize::from(len),
++                _ => return,
++            },
++        }
++    }
++}
++
++impl LinkDevice for TunLink {
++    fn send(&mut self, next_hop: IpAddress, packet: &[u8], _now: Instant) {
++        let mut queues = self.queues.borrow_mut();
++        // Broadcasts are for all devices, but they are not for the other end
++        if queues.address.is_none() || next_hop.is_broadcast() || packet.len() > TUNNEL_MTU {
++            return;
++        }
++        if queues.to_program.len() >= QUEUE_LEN {
++            debug!("tunnel: dropped a packet, the program does not keep up");
++            return;
++        }
++        let mut packet = packet.to_vec();
++        limit_segment_size(&mut packet);
++        queues.to_program.push_back(packet);
++    }
++
++    fn recv(&mut self, _now: Instant) -> Option<&[u8]> {
++        self.received = self.queues.borrow_mut().from_program.pop_front()?;
++        limit_segment_size(&mut self.received);
++        Some(&self.received)
++    }
++
++    fn name(&self) -> &Rc<str> {
++        &self.name
++    }
++
++    fn can_recv(&self) -> bool {
++        !self.queues.borrow().from_program.is_empty()
++    }
++
++    fn mac_address(&self) -> Option<EthernetAddress> {
++        None
++    }
++
++    fn set_mac_address(&mut self, _addr: EthernetAddress) {}
++
++    fn ip_address(&self) -> Option<IpCidr> {
++        let address = self.queues.borrow().address?;
++        Some(IpCidr::new(address.into(), 32))
++    }
++
++    /// The program that opens the tunnel sets it
++    fn set_ip_address(&mut self, _addr: IpCidr) {}
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const HERE: Ipv4Address = Ipv4Address::new(172, 16, 0, 2);
++    const THERE: Ipv4Address = Ipv4Address::new(93, 184, 216, 34);
++
++    /// A TCP packet with these flags (byte 13) and options, and right checksums
++    fn tcp(flags: u8, options: &[u8]) -> Vec<u8> {
++        let mut data = vec![0; 20 + options.len()];
++        data[1] = 80;
++        data[12] = ((data.len() / 4) << 4) as u8;
++        data[13] = flags;
++        data[20..].copy_from_slice(options);
++        TcpPacket::new_unchecked(&mut data).fill_checksum(&HERE.into(), &THERE.into());
++        let mut packet = vec![0; 20];
++        packet.extend(data);
++        let len = packet.len() as u16;
++        let mut ip = Ipv4Packet::new_unchecked(&mut packet);
++        ip.set_version(4);
++        ip.set_header_len(20);
++        ip.set_total_len(len);
++        ip.set_next_header(IpProtocol::Tcp);
++        ip.set_src_addr(HERE);
++        ip.set_dst_addr(THERE);
++        ip.fill_checksum();
++        packet
++    }
++
++    fn link() -> (TunLink, TunQueuesRef) {
++        let queues = TunQueuesRef::default();
++        queues.borrow_mut().address = Some(HERE);
++        (TunLink::new("tun0", Rc::clone(&queues)), queues)
++    }
++
++    fn valid(packet: &[u8]) -> bool {
++        let ip = Ipv4Packet::new_checked(packet).unwrap();
++        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
++        ip.verify_checksum() && tcp.verify_checksum(&HERE.into(), &THERE.into())
++    }
++
++    #[test]
++    fn new_connections_use_packets_that_fit() {
++        let (mut link, queues) = link();
++        // No-op, no-op, window scale, end; and the size after them
++        let options = [1, 3, 3, 7, 2, 4, 0x05, 0xa6, 1, 1, 1, 0];
++        for flags in [0x02, 0x12] {
++            link.send(THERE.into(), &tcp(flags, &options), Instant::ZERO);
++            let sent = queues.borrow_mut().to_program.pop_front().unwrap();
++            assert_eq!(&sent[44..48], [2, 4, 0x04, 0xd8], "1240");
++            assert!(valid(&sent));
++
++            queues.borrow_mut().from_program.push_back(tcp(flags, &options));
++            let received = link.recv(Instant::ZERO).unwrap();
++            assert_eq!(&received[44..48], [2, 4, 0x04, 0xd8]);
++            assert!(valid(received));
++        }
++    }
++
++    #[test]
++    fn other_packets_stay_as_they_are() {
++        let (mut link, queues) = link();
++        let smaller = tcp(0x02, &[2, 4, 0x02, 0x18]);
++        let data = tcp(0x10, &[2, 4, 0x05, 0xa6]);
++        let broken = tcp(0x02, &[3, 0, 0, 0]);
++        for packet in [smaller, data, broken, vec![0x45; 30]] {
++            link.send(THERE.into(), &packet, Instant::ZERO);
++            assert_eq!(queues.borrow_mut().to_program.pop_front().unwrap(), packet);
++        }
++    }
++
++    #[test]
++    fn only_what_is_for_the_tunnel_enters_it() {
++        let (mut link, queues) = link();
++        link.send(Ipv4Address::BROADCAST.into(), &[0x45; 40], Instant::ZERO);
++        link.send(THERE.into(), &[0x45; TUNNEL_MTU + 1], Instant::ZERO);
++        assert!(queues.borrow().to_program.is_empty());
++        for _ in 0..QUEUE_LEN + 5 {
++            link.send(THERE.into(), &[0x45; TUNNEL_MTU], Instant::ZERO);
++        }
++        assert_eq!(queues.borrow().to_program.len(), QUEUE_LEN);
++        queues.borrow_mut().close();
++        link.send(THERE.into(), &[0x45; 40], Instant::ZERO);
++        assert!(queues.borrow().to_program.is_empty(), "no tunnel");
++    }
++}
+--- a/netstack/src/main.rs
++++ b/netstack/src/main.rs
+@@ -81,6 +81,10 @@
+     let netcfg_fd =
+         Socket::nonblock().map_err(|e| anyhow!("failed to open netcfg scheme socket {:?}", e))?;
+ 
++    trace!("opening tun scheme socket");
++    let tun_fd =
++        Socket::nonblock().map_err(|e| anyhow!("failed to open tun scheme socket {:?}", e))?;
++
+     let time_path = format!("/scheme/time/{}", syscall::CLOCK_MONOTONIC);
+     let time_fd = Fd::open(&time_path, O_RDWR, 0).context("failed to open /scheme/time")?;
+ 
+@@ -93,6 +97,7 @@
+             TcpScheme,
+             IcmpScheme,
+             NetcfgScheme,
++            TunScheme,
+         }
+     }
+ 
+@@ -145,6 +150,14 @@
+         )
+         .context("failed to listen to netcfg scheme events")?;
+ 
++    event_queue
++        .subscribe(
++            tun_fd.inner().raw(),
++            EventSource::TunScheme,
++            EventFlags::READ,
++        )
++        .context("failed to listen to tun scheme events")?;
++
+     let mut smolnetd = Smolnetd::new(
+         network_fd,
+         hardware_addr,
+@@ -154,6 +167,7 @@
+         icmp_fd,
+         time_fd,
+         netcfg_fd,
++        tun_fd,
+     )
+     .context("smolnetd: failed to initialize smolnetd")?;
+ 
+@@ -161,7 +175,7 @@
+ 
+     let all = {
+         use EventSource::*;
+-        [Network, Time, IpScheme, UdpScheme, IcmpScheme, NetcfgScheme].map(Ok)
++        [Network, Time, IpScheme, UdpScheme, IcmpScheme, NetcfgScheme, TunScheme].map(Ok)
+     };
+ 
+     for event_res in all
+@@ -176,6 +190,7 @@
+             EventSource::TcpScheme => smolnetd.on_tcp_scheme_event(),
+             EventSource::IcmpScheme => smolnetd.on_icmp_scheme_event(),
+             EventSource::NetcfgScheme => smolnetd.on_netcfg_scheme_event(),
++            EventSource::TunScheme => smolnetd.on_tun_scheme_event(),
+         }
+         .map_err(|e| error!("Received packet error: {:?}", e));
+     }
+--- a/netstack/src/router/mod.rs
++++ b/netstack/src/router/mod.rs
+@@ -4,7 +4,7 @@
+ use smoltcp::phy::{Device, DeviceCapabilities, Medium};
+ use smoltcp::storage::PacketMetadata;
+ use smoltcp::time::Instant;
+-use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket};
++use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
+ 
+ use self::route_table::RouteTable;
+ use crate::link::DeviceList;
+@@ -142,7 +142,8 @@
+                     let IpAddress::Ipv4(src) = rule.src;
+                     if src != packet.src_addr() {
+                         packet.set_src_addr(src);
+-                        packet.fill_checksum()
++                        packet.fill_checksum();
++                        fill_payload_checksum(&mut packet);
+                     }
+ 
+                     dev.send(next_hop, packet.into_inner(), now);
+@@ -152,6 +153,22 @@
+     }
+ }
+ 
++/// The checksums of TCP and UDP include the addresses
++fn fill_payload_checksum(packet: &mut Ipv4Packet<&mut [u8]>) {
++    let (src, dst) = (packet.src_addr().into(), packet.dst_addr().into());
++    let protocol = packet.next_header();
++    let payload = packet.payload_mut();
++    match protocol {
++        IpProtocol::Tcp if TcpPacket::new_checked(&*payload).is_ok() => {
++            TcpPacket::new_unchecked(payload).fill_checksum(&src, &dst);
++        }
++        IpProtocol::Udp if UdpPacket::new_checked(&*payload).is_ok() => {
++            UdpPacket::new_unchecked(payload).fill_checksum(&src, &dst);
++        }
++        _ => {}
++    }
++}
++
+ impl Device for Router {
+     type RxToken<'a> = RxToken<'a>;
+ 
+@@ -227,3 +244,52 @@
+         f(buf)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::link::tun::{TunLink, TunQueuesRef};
++    use crate::router::route_table::Rule;
++    use smoltcp::wire::Ipv4Address;
++
++    /// A socket that is bound to no address sends with the first one of the computer, which is
++    /// not the tunnel's
++    #[test]
++    fn a_new_source_address_gets_new_checksums() {
++        let tunnel = Ipv4Address::new(172, 16, 0, 2);
++        let (src, dst) = (Ipv4Address::new(192, 168, 1, 14), Ipv4Address::new(1, 1, 1, 1));
++        let queues = TunQueuesRef::default();
++        queues.borrow_mut().address = Some(tunnel);
++        let devices = Rc::new(RefCell::new(DeviceList::default()));
++        devices.borrow_mut().push(TunLink::new("tun0", Rc::clone(&queues)));
++        let routes = Rc::new(RefCell::new(RouteTable::default()));
++        let filter = "0.0.0.0/0".parse().unwrap();
++        routes.borrow_mut().set_tunnel(Some(Rule::new(filter, None, "tun0".into(), tunnel.into())));
++        let mut router = Router::new(devices, routes);
++
++        let mut data = [0; 12];
++        let mut udp = UdpPacket::new_unchecked(&mut data);
++        udp.set_src_port(5000);
++        udp.set_dst_port(53);
++        udp.set_len(12);
++        udp.fill_checksum(&src.into(), &dst.into());
++        let packet = router.tx_buffer.enqueue(32, ()).unwrap();
++        packet[20..].copy_from_slice(&data);
++        let mut ip = Ipv4Packet::new_unchecked(packet);
++        ip.set_version(4);
++        ip.set_header_len(20);
++        ip.set_total_len(32);
++        ip.set_next_header(IpProtocol::Udp);
++        ip.set_src_addr(src);
++        ip.set_dst_addr(dst);
++        ip.fill_checksum();
++        router.dispatch(Instant::ZERO);
++
++        let sent = queues.borrow_mut().to_program.pop_front().unwrap();
++        let ip = Ipv4Packet::new_checked(&sent[..]).unwrap();
++        assert_eq!(ip.src_addr(), tunnel);
++        assert!(ip.verify_checksum());
++        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
++        assert!(udp.verify_checksum(&tunnel.into(), &dst.into()));
++    }
++}
+--- a/netstack/src/router/route_table.rs
++++ b/netstack/src/router/route_table.rs
+@@ -1,7 +1,7 @@
+ use std::fmt::Display;
+ use std::rc::Rc;
+ 
+-use smoltcp::wire::{IpAddress, IpCidr};
++use smoltcp::wire::{IpAddress, IpCidr, Ipv4Cidr};
+ 
+ #[derive(Debug)]
+ pub struct Rule {
+@@ -44,14 +44,56 @@
+ #[derive(Debug, Default)]
+ pub struct RouteTable {
+     rules: Vec<Rule>,
++    /// While a VPN is on: the way to all that would take the default route, except `direct`
++    tunnel: Option<Rule>,
++    /// First and last addresses, in order, that do not touch or overlap
++    direct: Vec<(u32, u32)>,
+ }
+ 
+ impl RouteTable {
+     pub fn lookup_rule(&self, dst: &IpAddress) -> Option<&Rule> {
+-        self.rules
++        let rule = self
++            .rules
+             .iter()
+             .rev()
+-            .find(|rule| rule.filter.contains_addr(dst))
++            .find(|rule| rule.filter.contains_addr(dst));
++        let to_local_network = rule.is_some_and(|rule| rule.filter.prefix_len() > 0);
++        match &self.tunnel {
++            Some(tunnel) if !to_local_network && !self.is_direct(dst) => Some(tunnel),
++            _ => rule,
++        }
++    }
++
++    fn is_direct(&self, dst: &IpAddress) -> bool {
++        let IpAddress::Ipv4(dst) = dst;
++        let dst = dst.to_bits();
++        let after = self.direct.partition_point(|&(first, _)| first <= dst);
++        after > 0 && dst <= self.direct[after - 1].1
++    }
++
++    /// `Some`: a VPN starts; `None`: it ended
++    pub fn set_tunnel(&mut self, tunnel: Option<Rule>) {
++        self.tunnel = tunnel;
++    }
++
++    /// The networks that are reached without the tunnel
++    pub fn set_direct(&mut self, networks: &[Ipv4Cidr]) {
++        let mut ranges: Vec<(u32, u32)> = networks
++            .iter()
++            .map(|network| {
++                let hosts = u32::MAX.checked_shr(network.prefix_len().into()).unwrap_or(0);
++                let first = network.address().to_bits() & !hosts;
++                (first, first | hosts)
++            })
++            .collect();
++        ranges.sort_unstable();
++        self.direct.clear();
++        for (first, last) in ranges {
++            match self.direct.last_mut() {
++                Some(before) if first <= before.1.saturating_add(1) => before.1 = before.1.max(last),
++                _ => self.direct.push((first, last)),
++            }
++        }
+     }
+ 
+     pub fn lookup_src_addr(&self, dst: &IpAddress) -> Option<IpAddress> {
+@@ -85,7 +127,68 @@
+         for rule in self.rules.iter() {
+             writeln!(f, "{}", rule)?;
+         }
++        if let Some(tunnel) = &self.tunnel {
++            writeln!(f, "tunnel dev {} src {}", tunnel.dev, tunnel.src)?;
++        }
+ 
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn device(table: &RouteTable, dst: &str) -> String {
++        table.lookup_rule(&dst.parse().unwrap()).unwrap().dev.to_string()
++    }
++
++    fn rule(filter: &str, dev: &str, src: &str) -> Rule {
++        Rule::new(filter.parse().unwrap(), None, dev.into(), src.parse().unwrap())
++    }
++
++    fn table() -> RouteTable {
++        let mut table = RouteTable::default();
++        table.insert_rule(rule("127.0.0.0/8", "loopback", "127.0.0.1"));
++        table.insert_rule(rule("192.168.1.0/24", "eth0", "192.168.1.14"));
++        table.insert_rule(rule("0.0.0.0/0", "eth0", "192.168.1.14"));
++        table
++    }
++
++    #[test]
++    fn a_tunnel_takes_the_place_of_the_default_route() {
++        let mut table = table();
++        assert_eq!(device(&table, "1.1.1.1"), "eth0");
++        table.set_tunnel(Some(rule("0.0.0.0/0", "tun0", "172.16.0.2")));
++        table.set_direct(&["162.159.198.0/24".parse().unwrap()]);
++        assert_eq!(device(&table, "1.1.1.1"), "tun0");
++        assert_eq!(table.lookup_src_addr(&"1.1.1.1".parse().unwrap()), "172.16.0.2".parse().ok());
++        for (dst, dev) in [("192.168.1.9", "eth0"), ("127.0.0.1", "loopback"), ("162.159.198.2", "eth0")] {
++            assert_eq!(device(&table, dst), dev, "{dst}");
++        }
++        // A new address from DHCP adds a default route: the tunnel stays
++        table.insert_rule(rule("0.0.0.0/0", "eth0", "192.168.1.15"));
++        assert_eq!(device(&table, "1.1.1.1"), "tun0");
++        table.set_tunnel(None);
++        assert_eq!(device(&table, "1.1.1.1"), "eth0");
++    }
++
++    #[test]
++    fn direct_networks_begin_and_end_where_they_should() {
++        let mut table = table();
++        table.set_tunnel(Some(rule("0.0.0.0/0", "tun0", "172.16.0.2")));
++        let networks = ["1.0.8.0/21", "1.0.2.0/23", "1.0.1.0/24", "1.0.8.128/25", "224.0.0.0/3", "9.9.9.9/32"];
++        table.set_direct(&networks.map(|network| network.parse().unwrap()));
++        assert_eq!(table.direct.len(), 4, "neighbours and parts are one");
++        for dst in ["1.0.1.0", "1.0.3.255", "1.0.8.0", "1.0.15.255", "9.9.9.9", "224.0.0.251", "255.255.255.255"] {
++            assert_eq!(device(&table, dst), "eth0", "{dst}");
++        }
++        for dst in ["1.0.0.255", "1.0.4.0", "1.0.7.255", "1.0.16.0", "9.9.9.8", "9.9.9.10", "223.255.255.255", "0.0.0.1"] {
++            assert_eq!(device(&table, dst), "tun0", "{dst}");
++        }
++        table.set_direct(&["0.0.0.0/0".parse().unwrap()]);
++        assert_eq!(device(&table, "8.8.8.8"), "eth0");
++        table.set_direct(&[]);
++        assert_eq!(device(&table, "1.0.1.1"), "tun0");
++    }
++}
+--- a/netstack/src/scheme/mod.rs
++++ b/netstack/src/scheme/mod.rs
+@@ -24,10 +24,12 @@
+ use self::ip::IpScheme;
+ use self::netcfg::NetCfgScheme;
+ use self::tcp::TcpScheme;
++use self::tun::TunScheme;
+ use self::udp::UdpScheme;
+ use crate::error::{Error, Result};
+ use crate::link::ethernet::EthernetLink;
+ use crate::link::loopback::LoopbackDevice;
++use crate::link::tun::{TunLink, TunQueuesRef};
+ use crate::link::{DeviceList, LinkDevice};
+ use crate::router::route_table::{RouteTable, Rule};
+ use crate::router::Router;
+@@ -39,6 +41,7 @@
+ mod netcfg;
+ mod socket;
+ mod tcp;
++mod tun;
+ mod udp;
+ 
+ type SocketSet = SmoltcpSocketSet<'static>;
+@@ -68,6 +71,8 @@
+     tcp_scheme: TcpScheme,
+     icmp_scheme: IcmpScheme,
+     netcfg_scheme: NetCfgScheme,
++    tun_scheme: TunScheme,
++    route_table: Rc<RefCell<RouteTable>>,
+ }
+ 
+ impl Smolnetd {
+@@ -85,6 +90,7 @@
+         icmp_file: Socket,
+         time_file: Fd,
+         netcfg_file: Socket,
++        tun_file: Socket,
+     ) -> Result<Smolnetd> {
+         let protocol_addrs = vec![
+             //This is a placeholder IP for DHCP
+@@ -126,8 +132,19 @@
+         });
+         eth0.set_mac_address(hardware_addr);
+ 
++        let tun_queues = TunQueuesRef::default();
++        let tun0 = TunLink::new("tun0", Rc::clone(&tun_queues));
++        let tun_scheme = TunScheme::new(
++            Rc::clone(&iface),
++            tun_file,
++            Rc::clone(&route_table),
++            tun_queues,
++            Rc::clone(tun0.name()),
++        )?;
++
+         devices.borrow_mut().push(loopback);
+         devices.borrow_mut().push(eth0);
++        devices.borrow_mut().push(tun0);
+ 
+         Ok(Smolnetd {
+             iface: Rc::clone(&iface),
+@@ -169,6 +186,8 @@
+                 Rc::clone(&route_table),
+                 Rc::clone(&devices),
+             )?,
++            tun_scheme,
++            route_table,
+         })
+     }
+ 
+@@ -206,6 +225,32 @@
+         self.on_network_scheme_event()
+     }
+ 
++    pub fn on_tun_scheme_event(&mut self) -> Result<()> {
++        if self.tun_scheme.on_scheme_event()? {
++            self.end_misrouted_connections();
++        }
++        self.poll_and_schedule()
++    }
++
++    /// A connection keeps the address it began with. When a tunnel starts or ends, those that
++    /// would have another one now can get no answers any more: their programs learn it at once,
++    /// and connect again, instead of waiting for a minute or more.
++    fn end_misrouted_connections(&mut self) {
++        let route_table = self.route_table.borrow();
++        for (_, socket) in self.socket_set.borrow_mut().iter_mut() {
++            let smoltcp::socket::Socket::Tcp(tcp) = socket else {
++                continue;
++            };
++            let (Some(local), Some(remote)) = (tcp.local_endpoint(), tcp.remote_endpoint()) else {
++                continue;
++            };
++            let IpAddress::Ipv4(to) = remote.addr;
++            if !to.is_loopback() && route_table.lookup_src_addr(&remote.addr) != Some(local.addr) {
++                tcp.abort();
++            }
++        }
++    }
++
+     pub fn on_netcfg_scheme_event(&mut self) -> Result<()> {
+         self.netcfg_scheme.on_scheme_event()?;
+         Ok(())
+@@ -293,7 +338,8 @@
+         self.ip_scheme.notify_sockets()?;
+         self.udp_scheme.notify_sockets()?;
+         self.tcp_scheme.notify_sockets()?;
+-        self.icmp_scheme.notify_sockets()
++        self.icmp_scheme.notify_sockets()?;
++        self.tun_scheme.notify()
+     }
+ }
+ 
+--- a/netstack/src/scheme/tun.rs
++++ b/netstack/src/scheme/tun.rs
+@@ -0,0 +1,308 @@
++//! `/scheme/tun`: a VPN's end of the network.
++//!
++//! - `ADDRESS` (IPv4): starts the tunnel; there is one at most. What would take the default route
++//!   then leaves from that address, and is read here; what is written here has arrived. A read or
++//!   write has as many whole IP packets as fit, one after the other. Never waits (EAGAIN).
++//!   Closing it, also by the end of the program, ends the tunnel.
++//! - `direct`: takes the networks that are reached without the tunnel, a.b.c.d/n in lines. They
++//!   replace those before at fsync.
++
++use std::ops::ControlFlow;
++use std::rc::Rc;
++use std::str;
++
++use redox_scheme::scheme::{register_scheme_inner, SchemeSync};
++use redox_scheme::{CallerCtx, OpenResult, Socket};
++use scheme_utils::{Blocking, HandleMap};
++use smoltcp::wire::{IpCidr, Ipv4Address, Ipv4Cidr};
++use syscall::data::Stat;
++use syscall::flag::MODE_FILE;
++use syscall::schemev2::NewFdFlags;
++use syscall::{Error as SyscallError, EventFlags, Result as SyscallResult};
++
++use std::cell::RefCell;
++
++use super::{post_fevent, Interface};
++use crate::error::{Error, Result};
++use crate::link::tun::TunQueuesRef;
++use crate::router::route_table::{RouteTable, Rule};
++
++/// More than all networks of a country
++const DIRECT_MAX_SIZE: usize = 1024 * 1024;
++
++enum Handle {
++    SchemeRoot,
++    Tunnel { wants_events: bool },
++    Direct(Vec<u8>),
++}
++
++pub struct TunScheme {
++    inner: Inner,
++    handler: Blocking<Box<Socket>>,
++}
++
++struct Inner {
++    handles: HandleMap<Handle>,
++    queues: TunQueuesRef,
++    device: Rc<str>,
++    iface: Interface,
++    route_table: Rc<RefCell<RouteTable>>,
++    routes_changed: bool,
++}
++
++impl TunScheme {
++    pub fn new(
++        iface: Interface,
++        scheme_file: Socket,
++        route_table: Rc<RefCell<RouteTable>>,
++        queues: TunQueuesRef,
++        device: Rc<str>,
++    ) -> Result<Self> {
++        let mut inner = Inner {
++            handles: HandleMap::new(),
++            queues,
++            device,
++            iface,
++            route_table,
++            routes_changed: false,
++        };
++        let cap_id = inner.handles.insert(Handle::SchemeRoot);
++        register_scheme_inner(&scheme_file, "tun", cap_id)
++            .map_err(|e| Error::from_syscall_error(e, "failed to register the tun scheme"))?;
++        Ok(Self {
++            inner,
++            handler: Blocking::new(Box::new(scheme_file), 16),
++        })
++    }
++
++    /// Whether the way to some addresses is another one now
++    pub fn on_scheme_event(&mut self) -> Result<bool> {
++        while let ControlFlow::Continue(()) = self
++            .handler
++            .process_requests_nonblocking(&mut self.inner)
++            .map_err(|e| Error::from_syscall_error(e, "failed to process tun requests"))?
++        {}
++        Ok(std::mem::take(&mut self.inner.routes_changed))
++    }
++
++    /// Tells the program about packets that wait for it
++    pub fn notify(&mut self) -> Result<()> {
++        if self.inner.queues.borrow().to_program.is_empty() {
++            return Ok(());
++        }
++        for (&id, handle) in self.inner.handles.iter() {
++            if matches!(handle, Handle::Tunnel { wants_events: true }) {
++                post_fevent(self.handler.socket(), id, syscall::EVENT_READ.bits())
++                    .map_err(|e| Error::from_syscall_error(e, "failed to post fevent"))?;
++            }
++        }
++        Ok(())
++    }
++}
++
++impl Inner {
++    fn start(&mut self, address: Ipv4Address) {
++        self.queues.borrow_mut().address = Some(address);
++        let cidr = IpCidr::new(address.into(), 32);
++        self.iface.borrow_mut().update_ip_addrs(|addrs| {
++            // Last: the first is what sockets without an address use
++            if !addrs.contains(&cidr) && addrs.push(cidr).is_err() {
++                error!("tunnel: no room for its address");
++            }
++        });
++        let everything = IpCidr::new(Ipv4Address::UNSPECIFIED.into(), 0);
++        let rule = Rule::new(everything, None, Rc::clone(&self.device), address.into());
++        self.route_table.borrow_mut().set_tunnel(Some(rule));
++        self.routes_changed = true;
++    }
++
++    fn stop(&mut self) {
++        let address = self.queues.borrow().address;
++        self.queues.borrow_mut().close();
++        self.route_table.borrow_mut().set_tunnel(None);
++        if let Some(address) = address {
++            let cidr = IpCidr::new(address.into(), 32);
++            self.iface
++                .borrow_mut()
++                .update_ip_addrs(|addrs| addrs.retain(|addr| *addr != cidr));
++        }
++        self.routes_changed = true;
++    }
++}
++
++fn parse_networks(text: &[u8]) -> SyscallResult<Vec<Ipv4Cidr>> {
++    let invalid = || SyscallError::new(syscall::EINVAL);
++    str::from_utf8(text)
++        .map_err(|_| invalid())?
++        .lines()
++        .map(str::trim)
++        .filter(|line| !line.is_empty())
++        .map(|line| line.parse().map_err(|_| invalid()))
++        .collect()
++}
++
++impl SchemeSync for Inner {
++    fn scheme_root(&mut self) -> SyscallResult<usize> {
++        Ok(self.handles.insert(Handle::SchemeRoot))
++    }
++
++    fn openat(
++        &mut self,
++        dirfd: usize,
++        path: &str,
++        _flags: usize,
++        _fcntl_flags: u32,
++        ctx: &CallerCtx,
++    ) -> SyscallResult<OpenResult> {
++        if !matches!(self.handles.get(dirfd)?, Handle::SchemeRoot) || ctx.uid != 0 {
++            return Err(SyscallError::new(syscall::EACCES));
++        }
++        let handle = match path.trim_matches('/') {
++            "direct" => Handle::Direct(Vec::new()),
++            address => {
++                let address: Ipv4Address = address
++                    .parse()
++                    .map_err(|_| SyscallError::new(syscall::ENOENT))?;
++                if IpCidr::new(address.into(), 32).address().is_unspecified()
++                    || address.is_broadcast()
++                    || address.is_multicast()
++                    || address.is_loopback()
++                {
++                    return Err(SyscallError::new(syscall::EINVAL));
++                }
++                if self.queues.borrow().address.is_some() {
++                    return Err(SyscallError::new(syscall::EBUSY));
++                }
++                self.start(address);
++                Handle::Tunnel {
++                    wants_events: false,
++                }
++            }
++        };
++        Ok(OpenResult::ThisScheme {
++            number: self.handles.insert(handle),
++            flags: NewFdFlags::empty(),
++        })
++    }
++
++    fn on_close(&mut self, id: usize) {
++        if let Some(Handle::Tunnel { .. }) = self.handles.remove(id) {
++            self.stop();
++        }
++    }
++
++    fn read(
++        &mut self,
++        id: usize,
++        buf: &mut [u8],
++        _offset: u64,
++        _fcntl_flags: u32,
++        _ctx: &CallerCtx,
++    ) -> SyscallResult<usize> {
++        let Handle::Tunnel { .. } = self.handles.get(id)? else {
++            return Err(SyscallError::new(syscall::EBADF));
++        };
++        let packets = &mut self.queues.borrow_mut().to_program;
++        let mut len = 0;
++        while let Some(packet) = packets.front() {
++            let Some(space) = buf.get_mut(len..len + packet.len()) else {
++                break;
++            };
++            space.copy_from_slice(packet);
++            len += packet.len();
++            packets.pop_front();
++        }
++        match (len, packets.is_empty()) {
++            (0, true) => Err(SyscallError::new(syscall::EAGAIN)),
++            // Not even one fits
++            (0, false) => Err(SyscallError::new(syscall::EMSGSIZE)),
++            _ => Ok(len),
++        }
++    }
++
++    fn write(
++        &mut self,
++        id: usize,
++        buf: &[u8],
++        _offset: u64,
++        _fcntl_flags: u32,
++        _ctx: &CallerCtx,
++    ) -> SyscallResult<usize> {
++        match self.handles.get_mut(id)? {
++            Handle::SchemeRoot => Err(SyscallError::new(syscall::EBADF)),
++            Handle::Direct(text) => {
++                if text.len() + buf.len() > DIRECT_MAX_SIZE {
++                    return Err(SyscallError::new(syscall::EMSGSIZE));
++                }
++                text.extend_from_slice(buf);
++                Ok(buf.len())
++            }
++            Handle::Tunnel { .. } => {
++                let mut queues = self.queues.borrow_mut();
++                let mut rest = buf;
++                while !rest.is_empty() {
++                    let whole = match rest {
++                        [first, _, high, low, ..] if first >> 4 == 4 => {
++                            usize::from(u16::from_be_bytes([*high, *low]))
++                        }
++                        _ => return Err(SyscallError::new(syscall::EINVAL)),
++                    };
++                    if whole < 20 || whole > rest.len() || whole > super::Router::MTU {
++                        return Err(SyscallError::new(syscall::EINVAL));
++                    }
++                    let (packet, after) = rest.split_at(whole);
++                    // Without room it is lost, as on any network
++                    if queues.has_room() {
++                        queues.from_program.push_back(packet.to_vec());
++                    }
++                    rest = after;
++                }
++                Ok(buf.len())
++            }
++        }
++    }
++
++    fn fsync(&mut self, id: usize, _ctx: &CallerCtx) -> SyscallResult<()> {
++        let Handle::Direct(text) = self.handles.get_mut(id)? else {
++            return Ok(());
++        };
++        let networks = parse_networks(&std::mem::take(text))?;
++        self.route_table.borrow_mut().set_direct(&networks);
++        self.routes_changed = true;
++        Ok(())
++    }
++
++    fn fevent(
++        &mut self,
++        id: usize,
++        events: EventFlags,
++        _ctx: &CallerCtx,
++    ) -> SyscallResult<EventFlags> {
++        let Handle::Tunnel { wants_events } = self.handles.get_mut(id)? else {
++            return Err(SyscallError::new(syscall::EPERM));
++        };
++        *wants_events = events.contains(syscall::EVENT_READ);
++        // Always ready to be written to
++        let mut ready = events & syscall::EVENT_WRITE;
++        if *wants_events && !self.queues.borrow().to_program.is_empty() {
++            ready |= syscall::EVENT_READ;
++        }
++        Ok(ready)
++    }
++
++    fn fstat(&mut self, id: usize, stat: &mut Stat, _ctx: &CallerCtx) -> SyscallResult<()> {
++        self.handles.get(id)?;
++        stat.st_mode = MODE_FILE | 0o600;
++        Ok(())
++    }
++
++    fn fcntl(
++        &mut self,
++        id: usize,
++        _cmd: usize,
++        _arg: usize,
++        _ctx: &CallerCtx,
++    ) -> SyscallResult<usize> {
++        self.handles.get(id).map(|_| 0)
++    }
++}
+--- a/netstack/src/scheme/udp.rs
++++ b/netstack/src/scheme/udp.rs
+@@ -16,6 +16,9 @@
+ 
+ const SO_SNDBUF: usize = 7;
+ const SO_RCVBUF: usize = 8;
++/// What can arrive before the program reads it. QUIC (HTTP/3, VPNs) gets a whole window at once:
++/// of 128 packets, bursts overflowed and it slowed down
++const RX_PACKETS: usize = 512;
+ 
+ pub type UdpScheme = SchemeWrapper<UdpSocket<'static>>;
+ 
+@@ -126,8 +129,8 @@
+         }
+ 
+         let rx_buffer = UdpSocketBuffer::new(
+-            vec![UdpPacketMetadata::EMPTY; Smolnetd::SOCKET_BUFFER_SIZE],
+-            vec![0; Router::MTU * Smolnetd::SOCKET_BUFFER_SIZE],
++            vec![UdpPacketMetadata::EMPTY; RX_PACKETS],
++            vec![0; Router::MTU * RX_PACKETS],
+         );
+         let tx_buffer = UdpSocketBuffer::new(
+             vec![UdpPacketMetadata::EMPTY; Smolnetd::SOCKET_BUFFER_SIZE],

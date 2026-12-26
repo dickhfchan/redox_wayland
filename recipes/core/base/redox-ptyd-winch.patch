@@ -1,0 +1,77 @@
+--- a/ptyd/src/pty.rs	2026-12-26 03:03:57.713591512 -0800
++++ b/ptyd/src/pty.rs	2026-12-26 03:13:19.780761142 -0800
+@@ -157,37 +157,13 @@
+ 
+             if isig {
+                 if is_cc(b, VINTR) && !is_vdisable(VINTR) {
+-                    if let Some(fd) = &self.pgrp_handle {
+-                        let _ = Pty::kill(
+-                            fd,
+-                            ProcKillTarget::ThisGroup,
+-                            libredox::flag::SIGINT as usize,
+-                        );
+-                    } else if self.pgrp != 0 {
+-                        // TODO remove fallback after cap-based migration complete
+-                        let _ = libredox::call::kill(
+-                            -(self.pgrp as isize) as usize,
+-                            libredox::flag::SIGINT as _,
+-                        );
+-                    }
++                    self.signal(libredox::flag::SIGINT);
+ 
+                     b = 0;
+                 }
+ 
+                 if is_cc(b, VQUIT) && !is_vdisable(VQUIT) {
+-                    if let Some(fd) = &self.pgrp_handle {
+-                        let _ = Pty::kill(
+-                            fd,
+-                            ProcKillTarget::ThisGroup,
+-                            libredox::flag::SIGQUIT as usize,
+-                        );
+-                    } else if self.pgrp != 0 {
+-                        // TODO remove fallback after cap-based migration complete
+-                        let _ = libredox::call::kill(
+-                            -(self.pgrp as isize) as usize,
+-                            libredox::flag::SIGQUIT as _,
+-                        );
+-                    }
++                    self.signal(libredox::flag::SIGQUIT);
+ 
+                     b = 0;
+                 }
+@@ -342,6 +318,16 @@
+         }
+     }
+ 
++    /// Sends `sig` to the programs in front: the group that was set last, or the
++    /// one the terminal was given to.
++    pub fn signal(&self, sig: i32) {
++        if self.pgrp != 0 {
++            let _ = libredox::call::kill(-(self.pgrp as isize) as usize, sig as _);
++        } else if let Some(fd) = &self.pgrp_handle {
++            let _ = Pty::kill(fd, ProcKillTarget::ThisGroup, sig as usize);
++        }
++    }
++
+     fn kill(fd: &libredox::Fd, target: ProcKillTarget, sig: usize) -> Result<()> {
+         Ok(fd
+             .call_wo(
+--- a/ptyd/src/winsize.rs	2026-12-26 03:03:57.713690060 -0800
++++ b/ptyd/src/winsize.rs	2026-12-26 03:13:19.780844947 -0800
+@@ -58,10 +58,15 @@
+             let winsize: &mut [u8] = &mut pty.winsize;
+ 
+             let mut i = 0;
++            let mut changed = false;
+             while i < buf.len() && i < winsize.len() {
++                changed |= winsize[i] != buf[i];
+                 winsize[i] = buf[i];
+                 i += 1;
+             }
++            if changed {
++                pty.signal(libredox::flag::SIGWINCH);
++            }
+             Ok(i)
+         } else {
+             Err(Error::new(EPIPE))
