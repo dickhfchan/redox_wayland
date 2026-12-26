@@ -87,8 +87,8 @@ index 00000000..e28cd8dd
 +struct State {
 +    last_scan: u128,
 +    dumped: bool,
-+    // (context pointer, switch_time) of runnable, not-running contexts seen in the last scan
-+    seen: Vec<(usize, u128)>,
++    // (id, switch_time) of runnable, not-running contexts seen in the last scan. Not the address:
++    seen: Vec<(u32, u128)>,
 +}
 +
 +static STATE: spin::Mutex<State> = spin::Mutex::new(State {
@@ -158,8 +158,8 @@ index 00000000..e28cd8dd
 +        if !c.userspace || !c.status.is_runnable() || c.running {
 +            continue;
 +        }
-+        let ptr = alloc::sync::Arc::as_ptr(&context_ref.0) as usize;
-+        let key = (ptr, c.switch_time);
++        // a new context often gets the address of one that just ended, and both have switch_time 0
++        let key = (c.debug_id, c.switch_time);
 +        if state.seen.contains(&key) {
 +            let cpu = c.cpu_id.map(|id| id.get());
 +            let (qlen, idle) = cpu

@@ -73,6 +73,10 @@ patches = [
     # the daemon went to sleep, the kernel went on with the sleeping daemon, which saw a wait
     # interrupted by no signal. That ended the process manager, and the desktop froze
     "redox-switch-back-woken.patch",
+    # An event that was waiting to be read was still reported after its file was taken out of the
+    # queue, and with the old data after that was changed. The data is often a pointer whose
+    # memory is freed by then: Chrominos (tokio) crashed
+    "redox-event-removed.patch",
 ]
 
 [build]

@@ -1,0 +1,174 @@
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -16,7 +16,7 @@
+     },
+     syscall::{
+         data::Event,
+-        error::{Error, Result, EBADF},
++        error::{Error, Result, EBADF, EFAULT, EINVAL},
+         flag::EventFlags,
+         usercopy::UserSliceWo,
+     },
+@@ -26,7 +26,8 @@
+ 
+ pub struct EventQueue {
+     id: EventQueueId,
+-    queue: WaitQueue<Event>,
++    /// Events with the file they came from
++    queue: WaitQueue<(RegKey, Event)>,
+     timeout_opt: Mutex<L1, Option<usize>>,
+ }
+ 
+@@ -52,8 +53,63 @@
+             }
+         }
+ 
+-        self.queue
+-            .receive_into_user(buf, block, "EventQueue::read", token)
++        self.receive(buf, block, "EventQueue::read", token)
++    }
++
++    /// Events wait here while the program may take their file out of the queue or give it other
++    /// data. The data is often a pointer that is freed after that, so what is reported is what is
++    /// registered now, not what was when the event came.
++    fn receive(
++        &self,
++        buf: UserSliceWo,
++        block: bool,
++        reason: &'static str,
++        token: &mut CleanLockToken,
++    ) -> Result<usize> {
++        let max = buf.len() / size_of::<Event>();
++        if max == 0 && !buf.is_empty() {
++            return Err(Error::new(EINVAL));
++        }
++        loop {
++            let mut events = self.queue.receive(max, block, reason, token)?;
++            if max == 0 {
++                return Ok(0);
++            }
++            {
++                let registry = REGISTRY.read(token.token());
++                events.retain_mut(|(reg_key, event)| {
++                    let key = QueueKey {
++                        queue: self.id,
++                        id: event.id,
++                        data: 0,
++                    };
++                    match registry
++                        .get(reg_key)
++                        .and_then(|queue_list| queue_list.get_key_value(&key))
++                    {
++                        Some((current, _)) => {
++                            event.data = current.data;
++                            true
++                        }
++                        None => false,
++                    }
++                });
++            }
++            // All of them were for files that are gone: look again
++            if events.is_empty() {
++                continue;
++            }
++            let mut rest = buf;
++            for (_, event) in &events {
++                rest.limit(size_of::<Event>())
++                    .ok_or(Error::new(EFAULT))?
++                    .copy_from_slice(event)?;
++                rest = rest
++                    .advance(size_of::<Event>())
++                    .ok_or(Error::new(EFAULT))?;
++            }
++            return Ok(events.len() * size_of::<Event>());
++        }
+     }
+ 
+     pub fn read_with_timeout(
+@@ -69,9 +125,7 @@
+             time += timeout as u128 * 1_000_000;
+             context::current().write(token.token()).wake = Some(time);
+         }
+-        let r = self
+-            .queue
+-            .receive_into_user(buf, block, "EventQueue::read_with_timeout", token);
++        let r = self.receive(buf, block, "EventQueue::read_with_timeout", token);
+         match (r, block) {
+             (Ok(r), _) => {
+                 if block {
+@@ -189,7 +243,7 @@
+     QUEUES.write(token)
+ }
+ 
+-#[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+ pub struct RegKey {
+     pub scheme: SchemeId,
+     pub number: usize,
+@@ -232,9 +286,9 @@
+ 
+     let entry = registry.entry(reg_key).or_default();
+ 
+-    if flags.is_empty() {
+-        entry.remove(&queue_key);
+-    } else {
++    // Removed first: an insert would keep the old key, and the old data in it
++    entry.remove(&queue_key);
++    if !flags.is_empty() {
+         entry.insert(queue_key, flags);
+     }
+ }
+@@ -326,7 +380,9 @@
+         };
+ 
+         todo.push(queue_key.queue);
+-        queue.queue.send_locked(event, token.token());
++        queue
++            .queue
++            .send_locked((RegKey { scheme, number }, event), token.token());
+         if let Some(queue) = Arc::into_inner(queue) {
+             queue.into_drop(token.token());
+         }
+--- a/src/sync/wait_queue.rs
++++ b/src/sync/wait_queue.rs
+@@ -1,4 +1,4 @@
+-use alloc::collections::VecDeque;
++use alloc::{collections::VecDeque, vec::Vec};
+ use syscall::{EAGAIN, EINTR};
+ 
+ use crate::{
+@@ -72,6 +72,34 @@
+         }
+     }
+ 
++    /// Take up to `max` values, for a caller that looks at them before it passes them on
++    pub fn receive(
++        &self,
++        max: usize,
++        block: bool,
++        reason: &'static str,
++        token: &mut CleanLockToken,
++    ) -> Result<Vec<T>> {
++        loop {
++            let inner = self.inner.lock(token.token());
++            let (mut inner, mut token) = inner.into_split();
++
++            if !inner.is_empty() {
++                let count = max.min(inner.len());
++                return Ok(inner.drain(..count).collect());
++            } else if block {
++                // SAFETY: As in receive_into_user
++                if !self.condition.wait_inner(inner, reason, &mut token) {
++                    return Err(Error::new(EINTR));
++                }
++            } else if max == 0 {
++                return Ok(Vec::new());
++            } else {
++                return Err(Error::new(EAGAIN));
++            }
++        }
++    }
++
+     pub fn send(&self, value: T, token: &mut CleanLockToken) -> usize {
+         self.send_locked(value, token.token().downgrade())
+     }
