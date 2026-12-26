@@ -1,0 +1,9 @@
+[unit]
+description = "Cloudflare WARP VPN"
+requires_weak = [
+    "10_smolnetd.service",
+]
+
+[service]
+cmd = "/usr/bin/warpd"
+type = "oneshot_async"

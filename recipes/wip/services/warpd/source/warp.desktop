@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=VPN
+Comment=Turn the VPN on or off
+Exec=cosmic-settings vpn
+Icon=warp-vpn
+Categories=Network;Settings;
+Keywords=VPN;WARP;Cloudflare;vpn07;Hysteria;
+Terminal=false

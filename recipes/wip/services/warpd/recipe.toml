@@ -1,0 +1,26 @@
+# warpd: a VPN for the whole system, with Cloudflare WARP (MASQUE) or the Hysteria2 servers of a
+# vpn07 account. It holds
+# /scheme/tun of the network stack (redox-netstack-tunnel.patch); the VPN page of COSMIC Settings
+# switches it. The registration (/etc/warpd/warp.json) has private keys: it is not in the package,
+# but put into the image for a run from build/warp.json (source/tools/warp-register.py makes it).
+# So is the account (/etc/warpd/vpn07.json), which source/tools/vpn07-servers.py makes.
+[package]
+description = "VPN: Cloudflare WARP and Hysteria2"
+dependencies = [
+    # asks whether requests come through the tunnel
+    "curl",
+]
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+cookbook_cargo
+mkdir -p "${COOKBOOK_STAGE}/usr/share/warpd" "${COOKBOOK_STAGE}/usr/lib/init.d"
+cp "${COOKBOOK_SOURCE}/data/"*.txt "${COOKBOOK_STAGE}/usr/share/warpd/"
+cp "${COOKBOOK_SOURCE}/30_warpd.service" "${COOKBOOK_STAGE}/usr/lib/init.d/"
+# In the app library: opens the VPN page of the settings
+mkdir -p "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor/scalable/apps"
+cp "${COOKBOOK_SOURCE}/warp.desktop" "${COOKBOOK_STAGE}/usr/share/applications/"
+cp "${COOKBOOK_SOURCE}/warp-vpn.svg" "${COOKBOOK_STAGE}/usr/share/icons/hicolor/scalable/apps/"
+"""
