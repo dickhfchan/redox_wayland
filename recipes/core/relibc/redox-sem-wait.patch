@@ -1,0 +1,28 @@
+--- a/src/sync/semaphore.rs	2026-12-26 02:36:05.174619041 -0800
++++ b/src/sync/semaphore.rs	2026-12-26 02:36:05.177204245 -0800
+@@ -69,13 +69,23 @@
+                     CLOCK_REALTIME => timespec_realtime_to_monotonic(timeout)?,
+                     _ => return Err(Errno(errno::EINVAL)),
+                 };
+-                unsafe { Sys::futex_wait(self.count.ptr(), 0, Some(&relative))? };
++                self.wait_change(Some(&relative))?;
+             } else {
+                 // Use futex to wait for the next change, without a timeout
+-                unsafe { Sys::futex_wait(self.count.ptr(), 0, None)? };
++                self.wait_change(None)?;
+             }
+         }
+     }
++
++    /// Sleeps until the count is not zero any more. EAGAIN: it changed before we
++    /// slept, so try again (libuv aborts when sem_wait fails with anything but EINTR).
++    fn wait_change(&self, deadline: Option<&timespec>) -> Result<()> {
++        match unsafe { Sys::futex_wait(self.count.ptr(), 0, deadline) } {
++            Err(Errno(errno::EAGAIN)) => Ok(()),
++            result => result,
++        }
++    }
++
+     pub fn value(&self) -> c_uint {
+         self.count.load(Ordering::SeqCst)
+     }

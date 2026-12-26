@@ -1,0 +1,12 @@
+--- a/src/header/sys_ioctl/redox/mod.rs	2026-12-26 03:13:19.727655394 -0800
++++ b/src/header/sys_ioctl/redox/mod.rs	2026-12-26 03:13:19.775527500 -0800
+@@ -196,6 +196,9 @@
+                     }
+                     // wait for child process to finish
+                     let _ = unsafe { sys_wait::waitpid(child, ptr::null_mut(), 0) };
++                    // The caller's group is in front now: the interrupt key and resizes go to
++                    // it (the handle above is of the child's group, which has ended)
++                    sys_call_write(fd, TtyCall::Pgrp, &pid)?;
+                 }
+                 // caller session already has a controlling terminal
+                 Ok(pgrpobj_handle) => {

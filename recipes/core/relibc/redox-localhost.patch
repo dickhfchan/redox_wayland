@@ -1,0 +1,24 @@
+--- a/src/header/netdb/lookup.rs
++++ b/src/header/netdb/lookup.rs
+@@ -68,7 +68,21 @@
+     map.insert(key, (val, now.saturating_add(i64::from(ttl))));
+ }
+ 
++/// `localhost` and the names below it (RFC 6761, 6.3)
++fn is_localhost(host: &str) -> bool {
++    let host = host.strip_suffix('.').unwrap_or(host);
++    let last = host.rsplit('.').next().unwrap_or(host);
++    last.eq_ignore_ascii_case("localhost")
++}
++
+ pub fn lookup_host(host: &str) -> Result<LookupHost, Errno> {
++    // This computer: never a question for a name server. Public ones say that there is no such name
++    if is_localhost(host) {
++        return Ok(vec![in_addr {
++            s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
++        }]);
++    }
++
+     let now = time_monotonic();
+     {
+         let mut cache = HOST_CACHE.borrow_mut();

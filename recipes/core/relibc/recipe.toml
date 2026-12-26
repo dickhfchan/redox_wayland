@@ -38,6 +38,13 @@ patches = [
     # DNS: ask again after 2, 4 and 8 s (a lost query or a slow upstream), and skip
     # replies to other queries
     "redox-dns-retry.patch",
+    # localhost is this computer, without asking a name server (which may say no such name)
+    "redox-localhost.patch",
+    # sem_wait: a post just before it slept made it fail with EAGAIN (Node.js aborted)
+    "redox-sem-wait.patch",
+    # TIOCSCTTY: put the caller's process group in front of the terminal, so that Ctrl+C
+    # reaches the programs in cosmic-term
+    "redox-ctty-pgrp.patch",
     # fork: copy the file table under the same lock as the address space snapshot; a
     # file closed by another thread in between left the child's kernel table holding a
     # slot its relibc table thought free, and its next open/dup there failed with EEXIST
