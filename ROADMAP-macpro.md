@@ -53,6 +53,39 @@ SSD.** Pop keeps the whole SSD. Order:
 Not needed: Ethernet (decided), Thunderbolt (stays quiet with no driver),
 MEI, IOAT, SMBus, LPC, gmux, uncore, VT-d.
 
+### 1b. Permanent installation and ISO disc installation
+
+Added by the user on 2026-12-26: how to set up a permanent installation on the
+Mac Pro 2013, and how to install from an ISO disc. Today Redox runs only in a
+QEMU virtual machine with the GPU and Wi-Fi card passed through
+(`cosmic-test.sh`), from a disk image that every build replaces.
+
+What is known (checked 2026-12-26):
+- The internal SSD is one 234 GB SATA disk (`APPLE SSD SM0256G`), all of it Pop.
+- The Mac has 64 GB of memory, enough for live mode, which loads the whole
+  image (8 GB now) into RAM.
+- `make live` makes `redox-live.iso`, but in spite of its name it is a **disk
+  image with a GPT**, not an ISO 9660 file system. Written to a USB stick it
+  should boot; burned to a disc it is not expected to, as it has no El Torito
+  boot entry.
+- The Mac has no optical drive: a disc needs an external USB one.
+- Redox's installer makes a new partition table, so it **erases the whole disk**
+  it is given. It cannot install beside Pop yet.
+
+| # | Step | Status | Notes |
+|---|---|---|---|
+| P1 | Live USB stick boots on the bare Mac | planned | `make live CONFIG_NAME=cosmic-amdgpu`, write it to a stick, hold Option at power-on. Settles B1 (USB keyboard and mouse), B4 (Apple EFI 1.1, display) and B5 (Wi-Fi interrupt). Nothing on the SSD is touched |
+| P2 | Storage that Redox can write to | planned | Either USB storage (`usbscsid`, off now: "causes XHCI errors") or the internal SSD (`ahcid` with MSI, B3) |
+| P3 | Permanent installation on an **external USB SSD** | planned, first choice | Keeps the 2026-12-13 decision that Pop keeps the internal SSD. Install to it from Linux with the installer, no Redox storage driver needed for that; P2 (USB) is needed to run from it. Test first in QEMU (xHCI + usb-storage) |
+| P4 | Permanent installation on the **internal SSD** | later, needs the user's decision | Beside Pop: shrink Pop's partition, teach the installer to use a given partition, add Redox's boot loader to an EFI partition. Or in place of Pop. **Back up first**; a way back to Pop must be tried before this |
+| P5 | Settings, logins and files survive updates | planned | Updating now means a new image: logins (YouTube, Claude), settings and files are lost. Needs `/home` kept, or packages updated in place with `pkg` |
+| P6 | Wi-Fi password, VPN registration and account | planned | They are put into the image for each test run and removed afterwards; a permanent system needs them stored safely, set up from the settings |
+| P7 | Real ISO disc image | planned | ISO 9660 with an El Torito EFI entry for the boot loader (and a GPT, so that the same file works on a stick). The boot loader must read the image from a disc with 2048-byte sectors. Test as a CD-ROM in QEMU with OVMF, then with a USB optical drive on the Mac |
+| P8 | Installing from the live system | planned | `installer-gui` (in `desktop.toml`, not in `cosmic-amdgpu.toml`) or the text installer; it must show the disk's name and size and ask before erasing. Needs P2 |
+| P9 | Written instructions | planned | Making the stick or disc, starting it, installing, and going back to Pop |
+
+Order: P1, P2 (USB), P3, P5 and P6; then P7 to P9. P4 only after the user decides.
+
 ## 2. COSMIC desktop: catch up to the host (1.12)
 
 | Item | Status | Notes |
@@ -84,14 +117,19 @@ MEI, IOAT, SMBus, LPC, gmux, uncore, VT-d.
 | Item | Status | Notes |
 |---|---|---|
 | git, ripgrep | done | recipes exist |
+| Claude Code 2.1.112 | in progress | `recipes/wip/dev/claude-code`, on `nodejs-21`: the last version for Node.js (later ones are Linux, macOS and Windows programs). Its tools work; signing in failed on `localhost` (2026-12-26, fixed in relibc, to be tried again) |
+| herdr 0.9.5 (workspaces for coding agents) | done, to be tried on the Mac | `recipes/wip/dev/herdr`. Panes, workspaces and recognising Claude Code work. Not on Redox: plugins (no file locks), pictures in panes, live update |
+| Job control in terminals (Ctrl+Z, `fg`, `bg`) | planned | `/dev/tty` in relibc follows `$TTY`, not the controlling terminal, so bash says "no job control". Ctrl+C and window resizing work since 2026-12-26 |
+| Chrominos as the default browser | done, to be tried on the Mac | `/usr/bin/launcher` opens links from COSMIC's apps in the browser chosen in Settings. Open: links that ask for a new tab replace the page or do nothing, and there is no right-click menu (a patch for both was taken out on 2026-12-26); claude.ai refuses Chrominos as out of date (Claude Code signs in through Firefox); documents a script writes into an empty frame are not shown |
+| Rare stall right after login | open, cause unknown | Seen once in a VM on 2026-12-26: the shell, the desktop and the log script all stopped at the same second, perhaps in file access. 258 more boots (24 of them of the image before) did not show it. Log: `build/boot-hang-2026-12-26.log`; `build/watchdog-dump-all.diff` makes the kernel print what every thread waits for 45 s after the start |
 | **Native Rust Claude agent** | planned | see below |
 
 ### Native Rust Claude agent
 
 A small terminal coding agent for Redox, written from scratch in Rust against
 the **public** Claude API (Messages API with tool use), using only the official
-documentation. It is not a port of Claude Code: the official CLI needs
-Node.js/Bun, which Redox does not have, and leak-derived ports are off the
+documentation. It is not a port of Claude Code: only an old version of the
+official CLI runs on Redox (see above), and leak-derived ports are off the
 table for legal and credential-safety reasons.
 
 Scope, first version:

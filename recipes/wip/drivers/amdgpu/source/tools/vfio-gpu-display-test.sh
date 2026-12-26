@@ -103,7 +103,13 @@ WIFI_TAKEN=""           # the Wi-Fi card is with VFIO
 WIFI_IFACE=""
 WIFI_CONN=""            # NetworkManager's connection on it before the run
 WIFI_ARGS=()
+SOUND_DEV=0000:00:1b.0  # the Mac Pro's own sound chip (headphones, line out, speaker)
+SOUND_CARD=""           # its ALSA name, while the guest plays through it
+SOUND_BEFORE=""         # its Master level before the run
+SOUND_ARGS=()
 WIFI_CONF="${WIFI_CONF:-${ROOT}/build/wifi.conf}"   # the network to join at boot, if the file is there
+WARP_CONF="${WARP_CONF:-${ROOT}/build/warp.json}"   # the VPN's registration (Cloudflare WARP), if the file is there
+VPN07_CONF="${VPN07_CONF:-${ROOT}/build/vpn07.json}"   # and the vpn07 account, likewise
 WIFI_PRESET=""          # it was put into the image for this run
 KLOG_PID=""
 GIVEN_BACK=""
@@ -260,6 +266,41 @@ wifi_take() {
     WIFI_ARGS=(-device "vfio-pci,host=${WIFI_DEV}")
 }
 
+# Gives the guest a sound card that plays on the host's (unless SOUND=0). The
+# host keeps the device; QEMU has it open for the run.
+sound_take() {
+    local c pcm="" i
+    for c in /proc/asound/card[0-9]*; do
+        [ "$(readlink -f "/sys/class/sound/${c##*/}/device")" = "$(readlink -f "$(sysdev "${SOUND_DEV}")")" ] || continue
+        SOUND_CARD="$(cat "$c/id")"
+        pcm="/dev/snd/pcmC${c##*card}D0p"
+    done
+    [ -n "${SOUND_CARD}" ] || { say "sound: no card at ${SOUND_DEV}: the guest gets no sound"; return; }
+    # The host's sound server outlives the desktop, and lets go of the card a few
+    # seconds after the last sound
+    for i in $(seq 15); do [ -n "$(fuser "${pcm}" 2>/dev/null)" ] || break; sleep 1; done
+    [ -z "$(fuser "${pcm}" 2>/dev/null)" ] || say "sound: ${pcm} is still in use on the host: the guest may be silent"
+    SOUND_ARGS=(-audiodev "alsa,id=snd,out.dev=plughw:${SOUND_CARD},out.buffer-length=80000,out.period-length=10000"
+        -device ich9-intel-hda -device "hda-output,audiodev=snd")
+    say "sound: the guest plays on ${SOUND_CARD} (SOUND=0 for none)"
+}
+# Redox starts at volume 50, which audiod plays 18 dB down: the host's Master goes
+# up by as much for the run, so that 50 in Redox is as loud as the host was. Only
+# once QEMU has the card: the change wakes the host's sound server, which then
+# opens the card itself for a few seconds.
+sound_level_up() {
+    [ -n "${SOUND_CARD}" ] || return 0
+    local level
+    level="$(amixer -c "${SOUND_CARD}" cget name='Master Playback Volume' 2>/dev/null | sed -n 's/^ *: values=\([0-9]*\).*/\1/p')" || true
+    if [ -n "${level}" ] && amixer -q -c "${SOUND_CARD}" sset Master 18dB+ > /dev/null 2>&1; then SOUND_BEFORE="${level}"; fi
+}
+sound_give_back() {
+    [ -n "${SOUND_BEFORE}" ] || return 0
+    amixer -q -c "${SOUND_CARD}" cset name='Master Playback Volume' "${SOUND_BEFORE}" > /dev/null 2>&1 \
+        || say "sound: could not set ${SOUND_CARD}'s Master level back to ${SOUND_BEFORE}"
+    SOUND_BEFORE=""
+}
+
 wl_rebind() {   # wl cannot re-probe a device it was unbound from: reload it
     modprobe -r wl 2>/dev/null
     modprobe wl
@@ -367,7 +408,28 @@ wifi_conf_save() {
         say "could not save the Wi-Fi network to ${WIFI_CONF}: join it again in the next run"
     fi
 }
-wifi_conf_collect() { wifi_conf_save "$1"; wifi_conf_remove "$1"; }
+wifi_conf_collect() { wifi_conf_save "$1"; wifi_conf_remove "$1"; warp_conf_remove "$1"; }
+
+# The VPN's registration (warpd's tools/warp-register.py makes it) and account
+# (tools/vpn07-servers.py) are secrets: they go into the image for the run only,
+# as the Wi-Fi password does
+warp_conf_install() {
+    local conf
+    for conf in "${WARP_CONF}" "${VPN07_CONF}"; do
+        [ ! -s "${conf}" ] || install -D -m 600 "${conf}" "$1/etc/warpd/$(basename "${conf}")" || return 1
+    done
+}
+warp_conf_remove() { rm -f "$1/etc/warpd/warp.json" "$1/etc/warpd/vpn07.json"; }
+warp_preset_in_image() {
+    [ -s "${WARP_CONF}" ] || [ -s "${VPN07_CONF}" ] || { say "no ${WARP_CONF} or ${VPN07_CONF}: the VPN cannot be switched on"; return 0; }
+    local ret=0
+    with_image_mounted warp_conf_install || ret=$?
+    case "${ret}" in
+        0) say "VPN registration and account set in the image from ${WARP_CONF%/*}" ;;
+        2) say "${IMG} is still mounted on the host: not starting the guest on it"; return 1 ;;
+        *) say "could not put the VPN's registration and account into ${IMG}: the VPN cannot be switched on" ;;
+    esac
+}
 
 # A network kept on the host (WIFI_CONF, wl-kpid's wifi.conf format: ssid=
 # and psk= lines) goes into the image for the run, so the guest joins it at
@@ -388,9 +450,9 @@ wifi_preset_in_image() {
 # password: keep it on the host for the next run, and take it out
 wifi_forget_in_image() {
     if with_image_mounted wifi_conf_collect; then
-        say "Wi-Fi network removed from the image"
+        say "Wi-Fi network, VPN registration and account removed from the image"
     else
-        say "could not mount ${IMG}: a Wi-Fi network (with its password) may still be in it"
+        say "could not mount ${IMG}: a Wi-Fi network (with its password) and the VPN's registration and account may still be in it"
     fi
 }
 
@@ -427,6 +489,7 @@ give_back() {
     set +e
     say "giving ${FUNCS} back to Linux"
     [ -n "${QEMU_PID}" ] && kill "${QEMU_PID}" 2>/dev/null && sleep 2 && kill -9 "${QEMU_PID}" 2>/dev/null
+    sound_give_back
     wifi_give_back
     local f gone=""
     # A failed reset can drop the card off the bus (pciehp "Card not present")
@@ -562,7 +625,7 @@ done
 say "VFIO has ${FUNCS}"
 
 if [ "${STAGE}" = cosmic ] && [ "${WIFI:-1}" != 0 ]; then wifi_take; fi
-[ -z "${WIFI_TAKEN}" ] || wifi_preset_in_image || exit 1   # the EXIT trap hands the cards back
+[ -z "${WIFI_TAKEN}" ] || { wifi_preset_in_image && warp_preset_in_image; } || exit 1   # the EXIT trap hands the cards back
 
 if [ "${DURATION}" = 0 ]; then say "hand-back test: no VM"; sleep 3; exit 0; fi
 
@@ -598,16 +661,18 @@ hold() {
     done
 }
 
+if [ "${STAGE}" = cosmic ] && [ "${SOUND:-1}" != 0 ]; then sound_take; fi
+
 say "step: starting QEMU (it resets the buses of the cards it opens)"
 qemu-system-x86_64 -name "redox amdgpu test" -machine q35 -enable-kvm -cpu host ${VM} \
     -bios /usr/share/ovmf/OVMF.fd -serial "file:${SERIAL}" -display none -vga std -nic none \
     -drive "file=${IMG},format=raw,if=none,id=drv0" -device nvme,drive=drv0,serial=NVME_SERIAL \
     -monitor "unix:${OUT}/monitor.sock,server,nowait" \
     -acpitable "file=${VFCT}" \
-    -device "vfio-pci,host=${GPU},bus=pcie.0,addr=${GUEST_SLOT}.0,romfile=${ROM}" ${VM_DEV:-} "${INPUT_ARGS[@]}" "${WIFI_ARGS[@]}" > "${OUT}/qemu.log" 2>&1 &
+    -device "vfio-pci,host=${GPU},bus=pcie.0,addr=${GUEST_SLOT}.0,romfile=${ROM}" ${VM_DEV:-} "${INPUT_ARGS[@]}" "${WIFI_ARGS[@]}" "${SOUND_ARGS[@]}" > "${OUT}/qemu.log" 2>&1 &
 QEMU_PID=$!
 sleep 3
-if kill -0 "${QEMU_PID}" 2>/dev/null; then say "QEMU is up and has the cards"; fi
+if kill -0 "${QEMU_PID}" 2>/dev/null; then say "QEMU is up and has the cards"; sound_level_up; fi
 menu_done=""
 for _ in $(seq "${DURATION}"); do
     kill -0 "${QEMU_PID}" 2>/dev/null || break

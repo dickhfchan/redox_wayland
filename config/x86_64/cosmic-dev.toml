@@ -15,6 +15,8 @@ cosmic-notifications = "source"
 pop-launcher = "source"
 cosmic-launcher = "source"
 cosmic-settings = "source"
+# Cloudflare WARP; its switch is in the settings
+warpd = "source"
 cosmic-randr = "source"
 cosmic-workspaces = "source"
 tokio-pipe-test = "ignore"  # local: source never committed
@@ -39,6 +41,8 @@ icon-names = "source"
 cosmic-viewer = "source"
 # Media player (decoding by GStreamer over FFmpeg)
 cosmic-player = "source"
+# Its sound output (GStreamer has none for Redox)
+gst-redoxaudio = "source"
 # virgl (virtio-gpu 3D) smoke test
 virgl-test = "source"
 # Broadcom wl Wi-Fi (BCM4360) on linux-kpi: starts only when pcid finds the card
@@ -101,6 +105,9 @@ cosmic-notifications > /tmp/cosmic-notifications.log 2>&1 &
 cosmic-launcher > /tmp/cosmic-launcher.log 2>&1 &
 # The workspaces overview starts hidden; Super+W toggles the running instance
 cosmic-workspaces > /tmp/cosmic-workspaces.log 2>&1 &
+# GStreamer lists its plugins the first time it is used, which takes 20 s: the first
+# video on a new image looked hung. Done ahead here, once.
+[ -e "$HOME/.cache/gstreamer-1.0" ] || (sleep 5; gst-inspect-1.0 > /dev/null 2>&1) &
 # Restarted if it exits, as upstream cosmic-session does (without the panel
 # there is no dock or App Library button)
 # Its log (with the applets') goes to a file. All but the INFO lines also go to
@@ -137,6 +144,90 @@ Comment=Open and save dialog of COSMIC apps
 Icon=com.system76.CosmicFiles
 Exec=cosmic-files
 NoDisplay=true
+"""
+
+# The app that opens each type of file (Files, and Settings > Default applications, which
+# saves the user's own choices in ~/.config/mimeapps.list)
+[[files]]
+path = "/usr/share/applications/mimeapps.list"
+data = """
+[Default Applications]
+text/html=chrominos.desktop
+application/xhtml+xml=chrominos.desktop
+x-scheme-handler/http=chrominos.desktop
+x-scheme-handler/https=chrominos.desktop
+video/3gp=com.system76.CosmicPlayer.desktop
+video/3gpp=com.system76.CosmicPlayer.desktop
+video/3gpp2=com.system76.CosmicPlayer.desktop
+video/dv=com.system76.CosmicPlayer.desktop
+video/divx=com.system76.CosmicPlayer.desktop
+video/fli=com.system76.CosmicPlayer.desktop
+video/flv=com.system76.CosmicPlayer.desktop
+video/mp2t=com.system76.CosmicPlayer.desktop
+video/mp4=com.system76.CosmicPlayer.desktop
+video/mp4v-es=com.system76.CosmicPlayer.desktop
+video/mpeg=com.system76.CosmicPlayer.desktop
+video/mpeg-system=com.system76.CosmicPlayer.desktop
+video/msvideo=com.system76.CosmicPlayer.desktop
+video/ogg=com.system76.CosmicPlayer.desktop
+video/quicktime=com.system76.CosmicPlayer.desktop
+video/vivo=com.system76.CosmicPlayer.desktop
+video/vnd.divx=com.system76.CosmicPlayer.desktop
+video/vnd.mpegurl=com.system76.CosmicPlayer.desktop
+video/vnd.rn-realvideo=com.system76.CosmicPlayer.desktop
+video/vnd.vivo=com.system76.CosmicPlayer.desktop
+video/webm=com.system76.CosmicPlayer.desktop
+video/x-anim=com.system76.CosmicPlayer.desktop
+video/x-avi=com.system76.CosmicPlayer.desktop
+video/x-flc=com.system76.CosmicPlayer.desktop
+video/x-fli=com.system76.CosmicPlayer.desktop
+video/x-flic=com.system76.CosmicPlayer.desktop
+video/x-flv=com.system76.CosmicPlayer.desktop
+video/x-m4v=com.system76.CosmicPlayer.desktop
+video/x-matroska=com.system76.CosmicPlayer.desktop
+video/x-mjpeg=com.system76.CosmicPlayer.desktop
+video/x-mpeg=com.system76.CosmicPlayer.desktop
+video/x-mpeg2=com.system76.CosmicPlayer.desktop
+video/x-ms-asf=com.system76.CosmicPlayer.desktop
+video/x-ms-asf-plugin=com.system76.CosmicPlayer.desktop
+video/x-ms-asx=com.system76.CosmicPlayer.desktop
+video/x-msvideo=com.system76.CosmicPlayer.desktop
+video/x-ms-wm=com.system76.CosmicPlayer.desktop
+video/x-ms-wmv=com.system76.CosmicPlayer.desktop
+video/x-ms-wmx=com.system76.CosmicPlayer.desktop
+video/x-ms-wvx=com.system76.CosmicPlayer.desktop
+video/x-nsv=com.system76.CosmicPlayer.desktop
+video/x-ogm+ogg=com.system76.CosmicPlayer.desktop
+video/x-theora=com.system76.CosmicPlayer.desktop
+video/x-theora+ogg=com.system76.CosmicPlayer.desktop
+video/x-totem-stream=com.system76.CosmicPlayer.desktop
+audio/aac=com.system76.CosmicPlayer.desktop
+audio/flac=com.system76.CosmicPlayer.desktop
+audio/mp4=com.system76.CosmicPlayer.desktop
+audio/mpeg=com.system76.CosmicPlayer.desktop
+audio/ogg=com.system76.CosmicPlayer.desktop
+audio/x-wav=com.system76.CosmicPlayer.desktop
+audio/vnd.wave=com.system76.CosmicPlayer.desktop
+image/jpeg=com.system76.CosmicViewer.desktop
+image/png=com.system76.CosmicViewer.desktop
+image/gif=com.system76.CosmicViewer.desktop
+image/webp=com.system76.CosmicViewer.desktop
+image/bmp=com.system76.CosmicViewer.desktop
+image/tiff=com.system76.CosmicViewer.desktop
+image/x-icon=com.system76.CosmicViewer.desktop
+image/avif=com.system76.CosmicViewer.desktop
+image/heif=com.system76.CosmicViewer.desktop
+image/heic=com.system76.CosmicViewer.desktop
+image/jxl=com.system76.CosmicViewer.desktop
+image/svg+xml=com.system76.CosmicViewer.desktop
+image/x-portable-pixmap=com.system76.CosmicViewer.desktop
+image/x-portable-graymap=com.system76.CosmicViewer.desktop
+image/x-portable-bitmap=com.system76.CosmicViewer.desktop
+image/x-portable-anymap=com.system76.CosmicViewer.desktop
+image/x-qoi=com.system76.CosmicViewer.desktop
+image/vnd.radiance=com.system76.CosmicViewer.desktop
+text/plain=com.system76.CosmicEdit.desktop
+inode/directory=com.system76.CosmicFiles.desktop
 """
 
 # Panel: upstream's layout less the applets that need Linux services (status
@@ -365,6 +456,8 @@ pre)
     run pipe-end 60 pipe-end-test
     # The process manager survives many messages over Unix sockets (the desktop froze)
     run procmgr-wait 60 procmgr-wait-test 20
+    run thread-start 60 thread-start-test 5
+    run epoll-stale 30 epoll-stale-test
     # FFmpeg and GStreamer decode an MP4
     run mp4 90 mp4-test
     # A process finishes exiting while its other threads are going to sleep

@@ -40,6 +40,10 @@ libuv = "source"
 libstdcxx = "source"
 nodejs-21 = "binary"
 rust = "binary"
+# The coding agent (`claude`), and the ripgrep it searches with
+claude-code = "source"
+herdr = "source"
+ripgrep = "binary"
 gcc13 = "binary"
 "gcc13.cxx" = "binary"
 gnu-make = "binary"
@@ -71,6 +75,7 @@ python-certifi = "source"
 lang-test = "source"
 # Web browsers: Firefox (the published build) and Chrominos
 firefox = "binary"
+firefox-redoxaudio = "source"
 nspr = "binary"
 chrominos = "source"
 # Chinese (also Japanese and Korean) and emoji, for the desktop and the browsers
@@ -147,6 +152,24 @@ path = "/usr/lib/firefox/dummy"
 data = "firefox"
 symlink = true
 
+# The libraries it loads: the package's list, and at the end the one that adds sound
+# (firefox-redoxaudio), as the published build has none
+[[files]]
+path = "/usr/lib/firefox/dependentlibs.list"
+data = """
+libgkcodecs.so
+liblgpllibs.so
+libnssutil3.so
+libnss3.so
+libsmime3.so
+libmozsqlite3.so
+libssl3.so
+libmozgtk.so
+libmozwayland.so
+libxul.so
+libredoxaudio.so
+"""
+
 [[files]]
 path = "/usr/lib/firefox/defaults/pref/redox.js"
 data = """
@@ -156,9 +179,11 @@ pref("dom.ipc.forkserver.enable", false);
 // Software rendering, in the main process
 pref("layers.gpu-process.enabled", false);
 pref("gfx.webrender.software", true);
-// No codecs or GPU to keep apart
+// No sandbox to keep decoders in, so no processes for them: pages decode themselves. Without
+// the last one of these they do not, and no video or sound plays.
 pref("media.rdd-process.enabled", false);
 pref("media.utility-process.enabled", false);
+pref("media.allow-audio-non-utility", true);
 pref("dom.ipc.processPrelaunch.enabled", false);
 pref("browser.shell.checkDefaultBrowser", false);
 pref("browser.aboutwelcome.enabled", false);
@@ -181,12 +206,36 @@ StartupNotify=false
 StartupWMClass=firefox-default
 """
 
+# The default browser, by the name COSMIC's apps start to open a link: the one chosen in
+# Settings > Default applications, else the image's (mimeapps.list in cosmic-dev.toml)
+[[files]]
+path = "/usr/bin/launcher"
+mode = 0o755
+data = """
+#!/usr/bin/env bash
+for list in "$HOME/.config/mimeapps.list" /usr/share/applications/mimeapps.list; do
+    [ -r "$list" ] || continue
+    while IFS= read -r line; do
+        [[ "$line" == x-scheme-handler/https=* ]] || continue
+        app="${line#*=}"
+        entry="/usr/share/applications/${app%%;*}"
+        [ -r "$entry" ] || continue
+        while IFS= read -r line; do
+            [[ "$line" == Exec=* ]] || continue
+            read -ra command <<< "${line#Exec=}"
+            exec "${command[0]}" "$@"
+        done < "$entry"
+    done < "$list"
+done
+exec chrominos "$@"
+"""
+
 # Dock favorites: cosmic-dev's and the web browsers
 [[files]]
 path = "/home/root/.config/cosmic/com.system76.CosmicAppList/v1/favorites"
 data = """[
-    "firefox",
     "chrominos",
+    "firefox",
     "com.system76.CosmicFiles",
     "com.system76.CosmicEdit",
     "com.system76.CosmicTerm",

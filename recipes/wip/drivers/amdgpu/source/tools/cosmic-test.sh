@@ -9,6 +9,9 @@
 # and reconnects after. The network joined in Settings > Wi-Fi is remembered
 # for the next runs (in build/wifi.conf). With --no-wifi the host keeps its
 # card and its network, and Redox has none.
+# Sound from Redox plays on the host's own sound chip (where the host's desktop
+# plays it); its volume is in Settings > Sound. SOUND=0 in vfio-gpu-display-test.sh
+# leaves it out.
 # With --no-vm the cards are taken from Linux and given straight back, with no
 # VM in between (the screen is dark for about 20 seconds, the network away for
 # up to two minutes; --no-wifi for the GPU alone): a test of the takeover.
