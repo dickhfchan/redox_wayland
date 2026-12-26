@@ -1,0 +1,79 @@
+--- a/cosmic-settings/Cargo.toml
++++ b/cosmic-settings/Cargo.toml
+@@ -185,6 +185,8 @@
+ page-power = ["dep:upower-zbus", "dep:zbus"]
+ # Wi-Fi on Redox: the page of the Wi-Fi daemon's `wifi` scheme (no NetworkManager)
+ page-wifi-redox = []
++# VPN on Redox: Cloudflare WARP (warpd)
++page-vpn-redox = []
+ # Sound on Redox: the volume of audiod (no PipeWire)
+ page-sound-redox = []
+ page-region = [
+--- a/cosmic-settings/src/app.rs
++++ b/cosmic-settings/src/app.rs
+@@ -148,6 +148,8 @@
+             PageCommands::Users => self.pages.page_id::<system::users::Page>(),
+             #[cfg(feature = "page-networking")]
+             PageCommands::Vpn => self.pages.page_id::<networking::vpn::Page>(),
++            #[cfg(all(feature = "page-vpn-redox", not(feature = "page-networking")))]
++            PageCommands::Vpn => self.pages.page_id::<crate::pages::vpn_redox::Page>(),
+             PageCommands::Wallpaper => self.pages.page_id::<desktop::wallpaper::Page>(),
+             #[cfg(feature = "page-window-management")]
+             PageCommands::WindowManagement => {
+@@ -240,6 +242,8 @@
+         app.insert_page::<bluetooth::Page>();
+         #[cfg(feature = "page-wifi-redox")]
+         app.insert_page::<crate::pages::wifi_redox::Page>();
++        #[cfg(feature = "page-vpn-redox")]
++        app.insert_page::<crate::pages::vpn_redox::Page>();
+         #[cfg(feature = "page-accessibility")]
+         app.insert_page::<accessibility::Page>();
+         crate::startup_log("accessibility page in");
+@@ -764,6 +768,16 @@
+                         return page
+                             .update(message)
+                             .map(crate::app::Message::from)
++                            .map(Into::into);
++                    }
++                }
++
++                #[cfg(feature = "page-vpn-redox")]
++                crate::pages::Message::VpnRedox(message) => {
++                    if let Some(page) = self.pages.page_mut::<crate::pages::vpn_redox::Page>() {
++                        return page
++                            .update(message)
++                            .map(crate::app::Message::from)
+                             .map(Into::into);
+                     }
+                 }
+--- a/cosmic-settings/src/main.rs
++++ b/cosmic-settings/src/main.rs
+@@ -166,7 +166,7 @@
+     #[cfg(feature = "page-users")]
+     Users,
+     /// VPN settings page
+-    #[cfg(feature = "page-networking")]
++    #[cfg(any(feature = "page-networking", feature = "page-vpn-redox"))]
+     Vpn,
+     /// Wallpaper settings page
+     Wallpaper,
+--- a/cosmic-settings/src/pages/mod.rs
++++ b/cosmic-settings/src/pages/mod.rs
+@@ -23,6 +23,8 @@
+ pub mod sound_redox;
+ pub mod system;
+ pub mod time;
++#[cfg(feature = "page-vpn-redox")]
++pub mod vpn_redox;
+ #[cfg(feature = "page-wifi-redox")]
+ pub mod wifi_redox;
+ /// The `wifi` scheme's protocol: the Wi-Fi daemon's own file
+@@ -123,6 +125,8 @@
+     WiFi(networking::wifi::Message),
+     #[cfg(feature = "page-sound-redox")]
+     SoundRedox(sound_redox::Message),
++    #[cfg(feature = "page-vpn-redox")]
++    VpnRedox(vpn_redox::Message),
+     #[cfg(feature = "page-wifi-redox")]
+     WifiRedox(wifi_redox::Message),
+     #[cfg(feature = "page-window-management")]

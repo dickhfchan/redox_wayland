@@ -1,0 +1,79 @@
+--- a/cosmic-settings/Cargo.toml
++++ b/cosmic-settings/Cargo.toml
+@@ -186,6 +186,8 @@
+ page-power = ["dep:upower-zbus", "dep:zbus"]
+ # Wi-Fi on Redox: the page of the Wi-Fi daemon's `wifi` scheme (no NetworkManager)
+ page-wifi-redox = []
++# Sound on Redox: the volume of audiod (no PipeWire)
++page-sound-redox = []
+ page-region = [
+     "gettext",
+     "dep:locales-rs",
+--- a/cosmic-settings/src/app.rs
++++ b/cosmic-settings/src/app.rs
+@@ -135,6 +135,8 @@
+             PageCommands::RegionLanguage => self.pages.page_id::<time::region::Page>(),
+             #[cfg(feature = "page-sound")]
+             PageCommands::Sound => self.pages.page_id::<sound::Page>(),
++            #[cfg(all(feature = "page-sound-redox", not(feature = "page-sound")))]
++            PageCommands::Sound => self.pages.page_id::<crate::pages::sound_redox::Page>(),
+             PageCommands::StartupApps => self.pages.page_id::<applications::startup_apps::Page>(),
+             PageCommands::System => self.pages.page_id::<system::Page>(),
+             PageCommands::Time => self.pages.page_id::<time::Page>(),
+@@ -247,6 +249,8 @@
+         app.insert_page::<display::Page>();
+         #[cfg(feature = "page-sound")]
+         app.insert_page::<sound::Page>();
++        #[cfg(feature = "page-sound-redox")]
++        app.insert_page::<crate::pages::sound_redox::Page>();
+         #[cfg(feature = "page-power")]
+         app.insert_page::<power::Page>();
+         #[cfg(feature = "page-input")]
+@@ -754,6 +758,16 @@
+                     }
+                 }
+ 
++                #[cfg(feature = "page-sound-redox")]
++                crate::pages::Message::SoundRedox(message) => {
++                    if let Some(page) = self.pages.page_mut::<crate::pages::sound_redox::Page>() {
++                        return page
++                            .update(message)
++                            .map(crate::app::Message::from)
++                            .map(Into::into);
++                    }
++                }
++
+                 #[cfg(feature = "page-wifi-redox")]
+                 crate::pages::Message::WifiRedox(message) => {
+                     if let Some(page) = self.pages.page_mut::<crate::pages::wifi_redox::Page>() {
+--- a/cosmic-settings/src/main.rs
++++ b/cosmic-settings/src/main.rs
+@@ -151,7 +151,7 @@
+     #[cfg(feature = "page-region")]
+     RegionLanguage,
+     /// Sound settings page
+-    #[cfg(feature = "page-sound")]
++    #[cfg(any(feature = "page-sound", feature = "page-sound-redox"))]
+     Sound,
+     /// Startup applications settings page
+     StartupApps,
+--- a/cosmic-settings/src/pages/mod.rs
++++ b/cosmic-settings/src/pages/mod.rs
+@@ -19,6 +19,8 @@
+ pub mod power;
+ #[cfg(feature = "page-sound")]
+ pub mod sound;
++#[cfg(feature = "page-sound-redox")]
++pub mod sound_redox;
+ pub mod system;
+ pub mod time;
+ #[cfg(feature = "page-wifi-redox")]
+@@ -119,6 +121,8 @@
+     Vpn(networking::vpn::Message),
+     #[cfg(feature = "page-networking")]
+     WiFi(networking::wifi::Message),
++    #[cfg(feature = "page-sound-redox")]
++    SoundRedox(sound_redox::Message),
+     #[cfg(feature = "page-wifi-redox")]
+     WifiRedox(wifi_redox::Message),
+     #[cfg(feature = "page-window-management")]

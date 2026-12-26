@@ -1,6 +1,6 @@
 # COSMIC Settings, with only the pages that don't need Linux services (udev,
 # NetworkManager, BlueZ, PipeWire, UPower, accounts, timedated, ...).
-# Plus a Wi-Fi page of our own (redox-wifi-page.rs).
+# Plus Wi-Fi, Sound and VPN pages of our own (redox-{wifi,sound,vpn}-page.rs).
 # COSMIC 1.12 (epoch-1.12.0).
 [source]
 git = "https://github.com/pop-os/cosmic-settings"
@@ -28,6 +28,12 @@ patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-display-page.patch"
 # Debugging: start-up phases on the serial console (Settings takes about
 # twice as long to show as the other apps on the real machine)
 patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-startup-log.patch"
+# Sound page for Redox: upstream's talks to PipeWire; this one sets audiod's volume
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-sound-page.patch"
+cp "${COOKBOOK_RECIPE}/redox-sound-page.rs" ./src/cosmic-settings/src/pages/sound_redox.rs
+# VPN page: the switch of Cloudflare WARP (warpd)
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-vpn-page.patch"
+cp "${COOKBOOK_RECIPE}/redox-vpn-page.rs" ./src/cosmic-settings/src/pages/vpn_redox.rs
 # cosmic-comp-config's default "input" feature (libinput, udev) is only for the
 # input page, which isn't built
 python3 - ./src/Cargo.toml <<'PY'
@@ -57,7 +63,7 @@ redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
 # "systemd": 1.12 requires a service manager feature; it only runs systemctl
 # when /run/systemd/system exists (never on Redox), and pulls in no crates
-COOKBOOK_CARGO_FLAGS=(--no-default-features --features a11y,single-instance,systemd,wgpu,wayland,cosmic-comp-config,page-window-management,page-workspaces,page-default-apps,page-accessibility,page-wifi-redox,page-display)
+COOKBOOK_CARGO_FLAGS=(--no-default-features --features a11y,single-instance,systemd,wgpu,wayland,cosmic-comp-config,page-window-management,page-workspaces,page-default-apps,page-accessibility,page-wifi-redox,page-sound-redox,page-vpn-redox,page-display)
 cookbook_cargo_packages cosmic-settings
 
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications" "${COOKBOOK_STAGE}/usr/share/icons/hicolor"

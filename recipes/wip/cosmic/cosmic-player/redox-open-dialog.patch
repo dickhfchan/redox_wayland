@@ -1,0 +1,90 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -37,6 +37,8 @@
+ #[cfg(feature = "mpris-server")]
+ mod mpris;
+ mod project;
++#[cfg(target_os = "redox")]
++mod redox_dialog;
+ mod thumbnail;
+ mod video;
+ #[cfg(feature = "xdg-portal")]
+@@ -1110,6 +1112,14 @@
+             }
+             Message::FileOpen => {
+                 //TODO: embed cosmic-files dialog (after libcosmic rebase works)
++                #[cfg(target_os = "redox")]
++                return Task::perform(
++                    crate::redox_dialog::open(fl!("open-media"), false),
++                    |path_opt| match path_opt.map(url::Url::from_file_path) {
++                        Some(Ok(url)) => action::app(Message::FileLoad(url)),
++                        _ => action::none(),
++                    },
++                );
+                 #[cfg(feature = "xdg-portal")]
+                 return Task::perform(
+                     async move {
+@@ -1174,6 +1184,14 @@
+             }
+             Message::FolderOpen => {
+                 //TODO: embed cosmic-files dialog (after libcosmic rebase works)
++                #[cfg(target_os = "redox")]
++                return Task::perform(
++                    crate::redox_dialog::open(fl!("open-media-folder"), true),
++                    |path_opt| match path_opt {
++                        Some(path) => action::app(Message::FolderLoad(path)),
++                        None => action::none(),
++                    },
++                );
+                 #[cfg(feature = "xdg-portal")]
+                 return Task::perform(
+                     async move {
+--- a/src/redox_dialog.rs
++++ b/src/redox_dialog.rs
+@@ -0,0 +1,46 @@
++//! The open dialog on Redox, which has no desktop portal: cosmic-files' dialog, run as a
++//! program (cosmic-file-dialog, in the cosmic-files-wayland package).
++
++use std::ffi::OsString;
++use std::os::unix::ffi::OsStringExt;
++use std::path::PathBuf;
++use std::process::{Command, Stdio};
++use std::thread;
++use tokio::sync::oneshot;
++
++/// The file or folder the user chose
++pub async fn open(title: String, folder: bool) -> Option<PathBuf> {
++    let (tx, rx) = oneshot::channel();
++    thread::spawn(move || {
++        let _ = tx.send(run(&title, folder));
++    });
++    rx.await.ok().flatten()
++}
++
++fn run(title: &str, folder: bool) -> Option<PathBuf> {
++    let mut command = Command::new("cosmic-file-dialog");
++    command.args(["--title", title]);
++    // Where the videos are, if there is such a folder
++    let videos = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Videos"));
++    if let Some(videos) = videos.filter(|videos| videos.is_dir()) {
++        command.arg("--path").arg(videos);
++    }
++    if folder {
++        command.arg("--folder");
++    } else {
++        command.args(["--filter", "Media=video/*,audio/*", "--filter", "All files=*/*"]);
++    }
++    let output = match command.stdin(Stdio::null()).stderr(Stdio::inherit()).output() {
++        Ok(output) => output,
++        Err(err) => {
++            log::error!("failed to run cosmic-file-dialog: {err}");
++            return None;
++        }
++    };
++    let mut path = output.stdout;
++    if path.pop() != Some(b'\n') || !output.status.success() {
++        log::info!("no file chosen: {}", output.status);
++        return None;
++    }
++    Some(PathBuf::from(OsString::from_vec(path)))
++}

@@ -2,7 +2,8 @@
 # COSMIC 1.12, the revision Pop!_OS ships, with upstream's Cargo.lock and the
 # shared Redox crate patches (../redox-cosmic/redox-cosmic.sh). Decoding is
 # GStreamer's (gst-libav over ffmpeg6). Built without MPRIS and the desktop
-# portal (no such services on Redox).
+# portal (no such services on Redox); redox-open-dialog.patch: its Open buttons, which
+# ask the portal, run cosmic-file-dialog (cosmic-files-wayland) instead.
 [source]
 git = "https://github.com/pop-os/cosmic-player.git"
 rev = "5f699c943cfe350cf66a730854e435dd41cd42f2"
@@ -29,6 +30,7 @@ HOST_TRIPLE="${COOKBOOK_HOST_TARGET//-/_}"
 export "CC_${HOST_TRIPLE}=cc" "AR_${HOST_TRIPLE}=ar" "CFLAGS_${HOST_TRIPLE}="
 
 rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
+patch -d ./src -p1 < "${COOKBOOK_RECIPE}/redox-open-dialog.patch"
 . "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
 redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
@@ -44,6 +46,8 @@ cp -rv "${COOKBOOK_SOURCE}/res/icons/hicolor/" "${COOKBOOK_STAGE}/usr/share/icon
 [package]
 description = "Media player from COSMIC desktop (Wayland)"
 dependencies = [
+    # cosmic-file-dialog
+    "cosmic-files-wayland",
     # libEGL/libGLESv2 for wgpu (loaded at run time)
     "mesa",
     "ffmpeg6",

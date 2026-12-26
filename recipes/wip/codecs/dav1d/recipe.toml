@@ -1,10 +1,15 @@
-#TODO not compiled or tested
 # build instructions: https://code.videolan.org/videolan/dav1d#compile
+# Used by chrominos for AVIF images. A static library, without the assembly code (which needs
+# nasm): for pictures it is fast enough.
 [source]
 tar = "https://downloads.videolan.org/videolan/dav1d/1.5.3/dav1d-1.5.3.tar.xz"
-shallow_clone = true
+blake3 = "33b5e7ec59dc0466a16c4cfb843c6c6969ad70ffa82fe8a1dce43c36b3f62bd8"
+
 [build]
 template = "meson"
 mesonflags = [
+    "-Ddefault_library=static",
+    "-Denable_asm=false",
+    "-Denable_tools=false",
     "-Denable_tests=false",
 ]

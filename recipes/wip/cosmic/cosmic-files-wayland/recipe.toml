@@ -31,7 +31,10 @@ rsync -a --delete --exclude target "${COOKBOOK_SOURCE}/" ./src/
 . "${COOKBOOK_RECIPE}/../redox-cosmic/redox-cosmic.sh"
 redox_cosmic ./src/Cargo.toml
 COOKBOOK_SOURCE="${PWD}/src"
-cookbook_cargo --no-default-features --features wayland,wgpu
+# The open dialog as a program, for apps that ask the desktop portal for it (cosmic-player)
+install -D "${COOKBOOK_RECIPE}/cosmic-file-dialog.rs" ./src/src/bin/cosmic-file-dialog.rs
+# desktop: which app opens which type of file (desktop entries, mimeapps.list)
+cookbook_cargo --no-default-features --features desktop,wayland,wgpu
 
 APPID="com.system76.CosmicFiles"
 mkdir -pv "${COOKBOOK_STAGE}/usr/share/applications/" "${COOKBOOK_STAGE}/usr/share/metainfo/" "${COOKBOOK_STAGE}/usr/share/icons/"
