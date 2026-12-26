@@ -23,13 +23,13 @@ GREEN_SECONDS = 10
 
 
 class Guest:
-    def __init__(self, image, work):
+    def __init__(self, image, work, devices=("-nic", "none")):
         self.work = work
         self.log = open(work + "/qemu.log", "w")
         self.qemu = subprocess.Popen(
             ["qemu-system-x86_64", "-machine", "q35", "-enable-kvm", "-cpu", "host", "-smp", "4",
              "-m", "4096", "-bios", "/usr/share/ovmf/OVMF.fd", "-display", "none", "-vga", "std",
-             "-nic", "none", "-snapshot",
+             "-snapshot", *devices,
              "-drive", f"file={image},format=raw,if=none,id=drv0",
              "-device", "nvme,drive=drv0,serial=NVME_SERIAL",
              "-chardev", f"socket,id=ser,path={work}/ser,server=on,wait=off,logfile={work}/serial.log",
@@ -45,6 +45,22 @@ class Guest:
         self.console.settimeout(0.5)
         self.seen = b""
         self.runs = 0
+
+    def boot(self):
+        """Gets through the bootloader, logs in and waits for the desktop"""
+        # Enter in the bootloader menu, until the kernel writes to the console
+        for _ in range(30):
+            self.wait(2)
+            if os.path.getsize(self.work + "/serial.log") > 2000:
+                break
+            self.monitor("sendkey ret")
+        if not self.login(120):
+            print("boot: FAIL, no login prompt")
+            return False
+        # The desktop's socket comes up a little after the login prompt
+        status, _ = self.run("for i in {1..60}; do test -S /tmp/run/user/0/wayland-1 && exit 0; sleep 1; done; exit 1", 70)
+        print("desktop:", "OK" if status == 0 else "FAIL", flush=True)
+        return status == 0
 
     def monitor(self, command):
         with socket.socket(socket.AF_UNIX) as mon:
@@ -150,19 +166,7 @@ def main():
     guest = Guest(IMAGE, work)
     ok = True
     try:
-        # Enter in the bootloader menu, until the kernel writes to the console
-        for _ in range(30):
-            guest.wait(2)
-            if os.path.getsize(work + "/serial.log") > 2000:
-                break
-            guest.monitor("sendkey ret")
-        if not guest.login(120):
-            print("boot: FAIL, no login prompt")
-            return 1
-        # The desktop's socket comes up a little after the login prompt
-        status, _ = guest.run("for i in {1..60}; do test -S /tmp/run/user/0/wayland-1 && exit 0; sleep 1; done; exit 1", 70)
-        ok = status == 0
-        print("desktop:", "OK" if ok else "FAIL", flush=True)
+        ok = guest.boot()
         status, out = guest.run("mp4-test", 90)
         for line in re.findall(r"mp4-test \w+ \w+: (?:OK|FAIL).*", out):
             print(line)
@@ -178,4 +182,5 @@ def main():
     return 0 if ok else 1
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

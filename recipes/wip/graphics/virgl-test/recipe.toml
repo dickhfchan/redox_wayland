@@ -56,11 +56,17 @@ ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/stale-table-test" "${COOKBOOK_SOUR
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/thread-memory-test" "${COOKBOOK_SOURCE}/thread-memory-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/pipe-end-test" "${COOKBOOK_SOURCE}/pipe-end-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/procmgr-wait-test" "${COOKBOOK_SOURCE}/procmgr-wait-test.c"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/thread-start-test" "${COOKBOOK_SOURCE}/thread-start-test.c"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/epoll-stale-test" "${COOKBOOK_SOURCE}/epoll-stale-test.c"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/sem-wait-test" "${COOKBOOK_SOURCE}/sem-wait-test.c"
+${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/connect-close-test" "${COOKBOOK_SOURCE}/connect-close-test.c"
 ${CC} -O2 -Wall -shared -fPIC -DLIB -o "${COOKBOOK_STAGE}/usr/lib/dlopen-tls-test/libgnu-unique.so" "${COOKBOOK_SOURCE}/gnu-unique-test.c"
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/gnu-unique-test" "${COOKBOOK_SOURCE}/gnu-unique-test.c"
 # MP4 decoding; headless-mp4-test.py (run on the host) also plays the clip on the desktop
 install -m 0755 "${COOKBOOK_SOURCE}/mp4-test.sh" "${COOKBOOK_STAGE}/usr/bin/mp4-test"
 install -Dm 0644 "${COOKBOOK_SOURCE}/mp4-test.mp4" "${COOKBOOK_STAGE}/usr/share/mp4-test/mp4-test.mp4"
+# A clip to look at and listen to: moving time, colour bars, and a tick every second
+install -Dm 0644 "${COOKBOOK_SOURCE}/test-video.mp4" "${COOKBOOK_STAGE}/home/root/Videos/test-video.mp4"
 # Desktop notification test client (libdbus)
 ${CC} -O2 -Wall -o "${COOKBOOK_STAGE}/usr/bin/notify-send" "${COOKBOOK_SOURCE}/notify-send.c" \\
     ${CPPFLAGS} -I"${COOKBOOK_SYSROOT}/include/dbus-1.0" -I"${COOKBOOK_SYSROOT}/lib/dbus-1.0/include" ${LDFLAGS} -ldbus-1
