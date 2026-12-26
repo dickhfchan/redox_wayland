@@ -1,0 +1,15 @@
+[package]
+description = "GStreamer sound output for Redox (redoxaudiosink, writes to /scheme/audio)"
+
+[build]
+template = "custom"
+dependencies = ["gstreamer", "glib", "libffi", "libiconv", "pcre2", "zlib"]
+script = """
+DYNAMIC_INIT
+mkdir -p "${COOKBOOK_STAGE}/usr/lib/gstreamer-1.0"
+# CC may be "sccache <compiler>": leave it unquoted
+${CC} -O2 -Wall -Wextra -fPIC -shared -o "${COOKBOOK_STAGE}/usr/lib/gstreamer-1.0/libgstredoxaudio.so" \
+    "${COOKBOOK_SOURCE}/gstredoxaudiosink.c" ${CPPFLAGS} \
+    $("${TARGET}-pkg-config" --cflags gstreamer-audio-1.0) ${LDFLAGS} \
+    -lgstaudio-1.0 -lgstbase-1.0 -lgstreamer-1.0 -lgobject-2.0 -lglib-2.0
+"""

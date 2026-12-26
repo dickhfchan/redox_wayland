@@ -1,0 +1,18 @@
+# Sound for the published Firefox, which is built without: see source/hook.c. The image's
+# config adds the library to /usr/lib/firefox/dependentlibs.list.
+#
+# source/libxul.h is for one build of Firefox. After an update of the firefox package:
+#   source/find-cubeb-init.py ../../web/firefox/target/x86_64-unknown-redox/stage/usr/lib/firefox/libxul.so > source/libxul.h
+[package]
+description = "Sound output for Firefox on Redox (writes to /scheme/audio)"
+
+[build]
+template = "custom"
+script = """
+DYNAMIC_INIT
+mkdir -p "${COOKBOOK_STAGE}/usr/lib/firefox"
+# CC may be "sccache <compiler>": leave it unquoted
+${CC} -O2 -Wall -Wextra -fPIC -fvisibility=hidden -shared -I. -I"${COOKBOOK_SOURCE}" \
+    -o "${COOKBOOK_STAGE}/usr/lib/firefox/libredoxaudio.so" \
+    "${COOKBOOK_SOURCE}/hook.c" "${COOKBOOK_SOURCE}/cubeb-audiod.c" ${LDFLAGS} -lm
+"""
